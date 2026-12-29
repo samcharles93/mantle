@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 #[cfg(feature = "cuda")]
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(feature = "cuda")]
@@ -2156,11 +2156,29 @@ fn resolve_candidate_tokens(
 #[derive(Clone, Debug)]
 pub(crate) struct SlotPoolConfig {
     pub main_opts: ServeLoadOpts,
+    pub model_opts: BTreeMap<String, ServeLoadOpts>,
+    pub model_sampling: BTreeMap<String, SamplerOverrides>,
+    pub default_sampling: SamplerOverrides,
     pub preload_model: Option<ResolvedModel>,
     pub decide_opts: Option<ServeLoadOpts>,
     pub decide_model: Option<ResolvedModel>,
     pub idle_unload: Option<Duration>,
     pub queue_limit: usize,
+}
+
+fn resolve_for_model<'a, T>(target: &ResolvedModel, map: &'a BTreeMap<String, T>) -> Option<&'a T> {
+    map.get(&target.id.to_ascii_lowercase()).or_else(|| {
+        let stem = crate::catalog::model_name(&target.path).to_ascii_lowercase();
+        map.get(&stem)
+    })
+}
+
+fn opts_for_model<'a>(
+    target: &ResolvedModel,
+    default_opts: &'a ServeLoadOpts,
+    model_opts: &'a BTreeMap<String, ServeLoadOpts>,
+) -> &'a ServeLoadOpts {
+    resolve_for_model(target, model_opts).unwrap_or(default_opts)
 }
 
 pub(crate) type ResolvedLookupIndex = (Arc<mantle_engine::lookup::LookupIndex>, String, bool);
@@ -2198,6 +2216,10 @@ pub(crate) struct SlotPool {
     main_tx: Mutex<Option<SyncSender<WorkerCommand>>>,
     decide_tx: Mutex<Option<SyncSender<WorkerCommand>>>,
     decide_model: Option<ResolvedModel>,
+    default_opts: ServeLoadOpts,
+    model_opts: BTreeMap<String, ServeLoadOpts>,
+    model_sampling: BTreeMap<String, SamplerOverrides>,
+    default_sampling: SamplerOverrides,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -2254,7 +2276,8 @@ impl SlotPool {
         let (main_ready_tx, main_ready_rx) = mpsc::sync_channel::<Result<(), ApiError>>(1);
         let main_status = Arc::clone(&status);
         let main_loader = Arc::clone(&loader);
-        let main_opts = config.main_opts;
+        let main_opts = config.main_opts.clone();
+        let worker_model_opts = config.model_opts.clone();
         let preload = config.preload_model;
         let idle_unload = config.idle_unload;
         let main_handle = std::thread::Builder::new()
@@ -2262,6 +2285,7 @@ impl SlotPool {
             .spawn(move || {
                 run_main_worker(
                     main_opts,
+                    worker_model_opts,
                     preload,
                     idle_unload,
                     main_loader,
@@ -2296,8 +2320,18 @@ impl SlotPool {
             main_tx: Mutex::new(Some(main_tx)),
             decide_tx: Mutex::new(decide_tx),
             decide_model,
+            default_opts: config.main_opts,
+            model_opts: config.model_opts,
+            model_sampling: config.model_sampling,
+            default_sampling: config.default_sampling,
             workers: Mutex::new(workers),
         })
+    }
+
+    pub(crate) fn draft_model_for(&self, model_id: &str) -> Option<String> {
+        let key = super::models::model_stem(model_id.trim()).to_ascii_lowercase();
+        let opts = self.model_opts.get(&key).unwrap_or(&self.default_opts);
+        opts.draft_model.as_deref().map(crate::catalog::model_name)
     }
 
     pub(crate) fn snapshot(&self) -> SlotStatusSnapshot {
@@ -2309,8 +2343,12 @@ impl SlotPool {
 
     /// Submits a generation job to the Main Slot and returns a cancellable
     /// event stream. Dropping the stream cancels generation immediately.
-    pub(crate) fn generate(&self, job: GenerateJob) -> Result<EventStream, ApiError> {
+    pub(crate) fn generate(&self, mut job: GenerateJob) -> Result<EventStream, ApiError> {
         let target = self.resolve_main_target(job.model.as_deref())?;
+        let sampling_defaults = resolve_for_model(&target, &self.model_sampling)
+            .copied()
+            .unwrap_or(self.default_sampling);
+        job.sampling = job.sampling.or(sampling_defaults);
         let model_id = target.id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) =
@@ -2563,6 +2601,7 @@ fn run_decide_worker(
 
 fn run_main_worker(
     opts: ServeLoadOpts,
+    model_opts: BTreeMap<String, ServeLoadOpts>,
     preload: Option<ResolvedModel>,
     idle_unload: Option<Duration>,
     loader: Arc<dyn SlotLoader>,
@@ -2572,7 +2611,8 @@ fn run_main_worker(
 ) {
     let mut active: Option<Box<dyn SlotSession>> = None;
     if let Some(target) = preload {
-        match loader.load(&target.id, &target.path, &opts) {
+        let effective = opts_for_model(&target, &opts, &model_opts);
+        match loader.load(&target.id, &target.path, effective) {
             Ok(session) => {
                 set_main_status(&status, Some(session.as_ref()));
                 active = Some(session);
@@ -2629,7 +2669,13 @@ fn run_main_worker(
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                if let Err(err) = ensure_loaded(
+                    &mut active,
+                    &target,
+                    opts_for_model(&target, &opts, &model_opts),
+                    &loader,
+                    &status,
+                ) {
                     let _ = tx.blocking_send(StreamEvent::Error(err));
                     continue;
                 }
@@ -2693,7 +2739,13 @@ fn run_main_worker(
                 }
             }
             WorkerCommand::Decide { target, job, reply } => {
-                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                if let Err(err) = ensure_loaded(
+                    &mut active,
+                    &target,
+                    opts_for_model(&target, &opts, &model_opts),
+                    &loader,
+                    &status,
+                ) {
                     let _ = reply.send(Err(err));
                     continue;
                 }
@@ -2705,7 +2757,13 @@ fn run_main_worker(
                 let _ = reply.send(outcome);
             }
             WorkerCommand::SystemOne { target, job, reply } => {
-                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                if let Err(err) = ensure_loaded(
+                    &mut active,
+                    &target,
+                    opts_for_model(&target, &opts, &model_opts),
+                    &loader,
+                    &status,
+                ) {
                     let _ = reply.send(Err(err));
                     continue;
                 }
@@ -2723,7 +2781,13 @@ fn run_main_worker(
                 cache,
                 reply,
             } => {
-                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                if let Err(err) = ensure_loaded(
+                    &mut active,
+                    &target,
+                    opts_for_model(&target, &opts, &model_opts),
+                    &loader,
+                    &status,
+                ) {
                     let _ = reply.send(Err(err));
                     continue;
                 }
@@ -3032,6 +3096,7 @@ pub(crate) mod tests {
         pub recorded_jobs: Arc<Mutex<Vec<GenerateJob>>>,
         pub recorded_decides: Arc<Mutex<Vec<DecideJob>>>,
         pub recorded_system_one: Arc<Mutex<Vec<SystemOneJob>>>,
+        pub recorded_loads: Arc<Mutex<Vec<(String, ServeLoadOpts)>>>,
     }
 
     impl MockLoader {
@@ -3044,6 +3109,7 @@ pub(crate) mod tests {
                 recorded_jobs: Arc::new(Mutex::new(Vec::new())),
                 recorded_decides: Arc::new(Mutex::new(Vec::new())),
                 recorded_system_one: Arc::new(Mutex::new(Vec::new())),
+                recorded_loads: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -3053,12 +3119,16 @@ pub(crate) mod tests {
             &self,
             model_id: &str,
             _path: &Path,
-            _opts: &ServeLoadOpts,
+            opts: &ServeLoadOpts,
         ) -> Result<Box<dyn SlotSession>, ApiError> {
             self.events
                 .lock()
                 .unwrap()
                 .push(LifecycleEvent::Load(model_id.to_string()));
+            self.recorded_loads
+                .lock()
+                .unwrap()
+                .push((model_id.to_string(), opts.clone()));
             Ok(Box::new(MockSession {
                 id: model_id.to_string(),
                 events: Arc::clone(&self.events),
@@ -3136,6 +3206,9 @@ pub(crate) mod tests {
             let pool = SlotPool::start(
                 SlotPoolConfig {
                     main_opts: stub_opts(),
+                    model_opts: BTreeMap::new(),
+                    model_sampling: BTreeMap::new(),
+                    default_sampling: SamplerOverrides::default(),
                     preload_model: Some(catalog.resolve("model-a").unwrap()),
                     decide_opts: None,
                     decide_model: None,
@@ -3187,6 +3260,9 @@ pub(crate) mod tests {
             let pool = SlotPool::start(
                 SlotPoolConfig {
                     main_opts: stub_opts(),
+                    model_opts: BTreeMap::new(),
+                    model_sampling: BTreeMap::new(),
+                    default_sampling: SamplerOverrides::default(),
                     preload_model: Some(catalog.resolve("big-main").unwrap()),
                     decide_opts: Some(stub_opts()),
                     decide_model: Some(catalog.resolve("small-decide").unwrap()),
@@ -3300,6 +3376,9 @@ pub(crate) mod tests {
             let pool = SlotPool::start(
                 SlotPoolConfig {
                     main_opts: stub_opts(),
+                    model_opts: BTreeMap::new(),
+                    model_sampling: BTreeMap::new(),
+                    default_sampling: SamplerOverrides::default(),
                     preload_model: Some(catalog.resolve("model-a").unwrap()),
                     decide_opts: None,
                     decide_model: None,
@@ -3341,6 +3420,9 @@ pub(crate) mod tests {
             let pool = SlotPool::start(
                 SlotPoolConfig {
                     main_opts: stub_opts(),
+                    model_opts: BTreeMap::new(),
+                    model_sampling: BTreeMap::new(),
+                    default_sampling: SamplerOverrides::default(),
                     preload_model: Some(catalog.resolve("model-a").unwrap()),
                     decide_opts: None,
                     decide_model: None,
@@ -3398,6 +3480,9 @@ pub(crate) mod tests {
             let pool = SlotPool::start(
                 SlotPoolConfig {
                     main_opts: stub_opts(),
+                    model_opts: BTreeMap::new(),
+                    model_sampling: BTreeMap::new(),
+                    default_sampling: SamplerOverrides::default(),
                     preload_model: Some(catalog.resolve("model-a").unwrap()),
                     decide_opts: None,
                     decide_model: None,
@@ -3761,6 +3846,9 @@ pub(crate) mod tests {
         let pool = SlotPool::start(
             SlotPoolConfig {
                 main_opts,
+                model_opts: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
+                default_sampling: SamplerOverrides::default(),
                 preload_model: Some(resolved),
                 decide_opts: None,
                 decide_model: None,
@@ -3827,6 +3915,7 @@ pub(crate) mod tests {
         drop(tx);
         run_main_worker(
             stub_opts(),
+            BTreeMap::new(),
             None,
             None,
             Arc::new(TinyFixtureLoader),
@@ -4528,7 +4617,16 @@ pub(crate) mod tests {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 
         let handle = std::thread::spawn(move || {
-            run_main_worker(stub_opts(), None, None, loader, status, rx, ready_tx);
+            run_main_worker(
+                stub_opts(),
+                BTreeMap::new(),
+                None,
+                None,
+                loader,
+                status,
+                rx,
+                ready_tx,
+            );
         });
         ready_rx.recv().expect("ready").expect("init ok");
 
@@ -4582,5 +4680,100 @@ pub(crate) mod tests {
 
         drop(tx);
         handle.join().expect("join worker");
+    }
+
+    #[test]
+    fn slot_pool_applies_per_model_opts_aliases_and_sampling_defaults() {
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("mantle-serve-profiles-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let base_path = dir.join("base.mcf");
+            let draft_path = dir.join("draft.mcf");
+            std::fs::write(&base_path, b"stub").expect("write");
+            std::fs::write(&draft_path, b"stub").expect("write");
+
+            let mut catalog = ModelCatalog::new(Some(dir.clone()));
+            catalog
+                .register_alias("base-draft".to_string(), base_path.clone())
+                .expect("alias");
+            let catalog = Arc::new(catalog);
+
+            let mut draft_opts = stub_opts();
+            draft_opts.draft_model = Some(draft_path);
+            let mut model_opts = BTreeMap::new();
+            model_opts.insert("base-draft".to_string(), draft_opts);
+
+            let mut model_sampling = BTreeMap::new();
+            model_sampling.insert(
+                "base-draft".to_string(),
+                SamplerOverrides {
+                    temperature: Some(0.6),
+                    top_k: Some(20),
+                    min_p: Some(0.05),
+                    ..SamplerOverrides::default()
+                },
+            );
+
+            let loader = Arc::new(MockLoader::new());
+            let pool = SlotPool::start(
+                SlotPoolConfig {
+                    main_opts: stub_opts(),
+                    model_opts,
+                    model_sampling,
+                    default_sampling: SamplerOverrides {
+                        temperature: Some(0.9),
+                        ..SamplerOverrides::default()
+                    },
+                    preload_model: None,
+                    decide_opts: None,
+                    decide_model: None,
+                    idle_unload: None,
+                    queue_limit: 4,
+                },
+                Arc::clone(&catalog),
+                Arc::clone(&loader) as Arc<dyn SlotLoader>,
+            )
+            .expect("start");
+
+            let mut s1 = pool
+                .generate(GenerateJob {
+                    model: Some("base".to_string()),
+                    ..GenerateJob::default()
+                })
+                .expect("gen base");
+            while s1.next_event().await.is_some() {}
+
+            let mut s2 = pool
+                .generate(GenerateJob {
+                    model: Some("base-draft".to_string()),
+                    sampling: SamplerOverrides {
+                        temperature: Some(0.2),
+                        ..SamplerOverrides::default()
+                    },
+                    ..GenerateJob::default()
+                })
+                .expect("gen alias");
+            while s2.next_event().await.is_some() {}
+
+            let loads = loader.recorded_loads.lock().unwrap().clone();
+            assert_eq!(loads.len(), 2);
+            assert_eq!(loads[0].0, "base");
+            assert!(loads[0].1.draft_model.is_none());
+            assert_eq!(loads[1].0, "base-draft");
+            assert!(loads[1].1.draft_model.is_some());
+
+            let jobs = loader.recorded_jobs.lock().unwrap().clone();
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0].sampling.temperature, Some(0.9));
+            assert_eq!(jobs[1].sampling.temperature, Some(0.2));
+            assert_eq!(jobs[1].sampling.top_k, Some(20));
+            assert_eq!(jobs[1].sampling.min_p, Some(0.05));
+            assert_eq!(pool.draft_model_for("base-draft").as_deref(), Some("draft"));
+
+            pool.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

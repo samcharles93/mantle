@@ -261,6 +261,10 @@ const ADVANCED: &str = "Advanced";
 /// Arguments for `mantle run`.
 #[derive(Clone, Args, Debug)]
 struct RunArgs {
+    /// Path to YAML config file with global defaults and `models:` profiles
+    #[arg(long = "config", value_name = "PATH", env = "MANTLE_CONFIG", help_heading = ADVANCED)]
+    config: Option<PathBuf>,
+
     /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(index = 1, value_name = "MODEL")]
     model_pos: Option<String>,
@@ -790,18 +794,26 @@ pub(crate) struct SpecacheArgs {
     pub(crate) specache: bool,
 
     /// Top-K middle positions attended per KV head
-    #[arg(long = "specache-k", value_name = "N", default_value_t = 128)]
+    #[arg(
+        long = "specache-k",
+        value_name = "N",
+        default_value_t = SpecacheCliOpts::DEFAULT_TOP_K
+    )]
     pub(crate) specache_k: usize,
 
     /// VRAM CLOCK/LRU exact cache slots per KV head
-    #[arg(long = "specache-cache", value_name = "N", default_value_t = 1024)]
+    #[arg(
+        long = "specache-cache",
+        value_name = "N",
+        default_value_t = SpecacheCliOpts::DEFAULT_HOT_CACHE_SLOTS
+    )]
     pub(crate) specache_cache: usize,
 
     /// Key proxy bit width (1 or 2)
     #[arg(
         long = "specache-bits",
         value_name = "1|2",
-        default_value_t = 2,
+        default_value_t = SpecacheCliOpts::DEFAULT_BITS,
         value_parser = clap::value_parser!(u8).range(1..=2)
     )]
     pub(crate) specache_bits: u8,
@@ -827,6 +839,9 @@ pub(crate) struct SpecacheCliOpts {
 }
 
 impl SpecacheCliOpts {
+    pub(crate) const DEFAULT_TOP_K: usize = 128;
+    pub(crate) const DEFAULT_HOT_CACHE_SLOTS: usize = 1024;
+    pub(crate) const DEFAULT_BITS: u8 = 2;
     pub(crate) const DEFAULT_SINKS: usize = 4;
     pub(crate) const DEFAULT_RECENT: usize = 128;
 
@@ -1319,7 +1334,8 @@ pub(crate) fn random_seed() -> i64 {
 
 /// `mantle run`: one answer, a conversation, or one prompt to several models.
 fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = config::load_config();
+    let (cfg, config_dir) =
+        config::load_config_optional(cli.config.as_deref()).map_err(paths::Usage)?;
     config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
     style::set_quiet(cli.quiet);
     if cli.verbose {
@@ -1335,7 +1351,14 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     let mode = prompt_mode(&mut cli, stdin_tty, stdout_tty, &mut std::io::stdin())?;
     let seed = cli.seed.unwrap_or_else(random_seed);
 
-    let models = resolve_run_models(&cli, &cfg, &names, matches!(mode, Mode::Once(_)))?;
+    let resolved = resolve_run_models(
+        &cli,
+        &cfg,
+        config_dir.as_deref(),
+        &names,
+        matches!(mode, Mode::Once(_)),
+    )?;
+    let models = configure_run_targets(resolved, &cli, matches, &cfg, config_dir.as_deref())?;
     let media = load_media(&cli)?;
     if cli.no_template && !media.is_empty() {
         return Err(paths::Usage(
@@ -1352,21 +1375,21 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     }
     match mode {
         Mode::Chat => {
-            let [model] = models.as_slice() else {
+            let [(model, model_cli, model_cfg)] = models.as_slice() else {
                 return Err(paths::Usage(
                     "a conversation takes one model; give a prompt to put it to several"
                         .to_string(),
                 )
                 .into());
             };
-            let start = match (cli.continue_chat, &cli.messages_json) {
+            let start = match (model_cli.continue_chat, &model_cli.messages_json) {
                 (true, _) => chat::latest(model)?
                     .map(|(path, messages)| (Some(path), messages))
                     .unwrap_or_default(),
                 (false, Some(path)) => (None, load_messages_json(path)?),
                 (false, None) => (None, Vec::new()),
             };
-            chat::run(model, &cli, &cfg, seed, start, media, agent_cfg)
+            chat::run(model, model_cli, model_cfg, seed, start, media, agent_cfg)
         }
         Mode::Once(prompt) if models.len() > 1 => {
             if agent_cfg.enabled() {
@@ -1375,38 +1398,122 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 )
                 .into());
             }
-            chat::side_by_side(&models, &cli, &cfg, seed, &prompt, &media)
+            chat::side_by_side_with(&models, &cli, seed, &prompt, &media)
         }
-        Mode::Once(prompt) => once(&models[0], &cli, &cfg, seed, &prompt, &media, &agent_cfg),
+        Mode::Once(prompt) => {
+            let (model, model_cli, model_cfg) = &models[0];
+            once(
+                model, model_cli, model_cfg, seed, &prompt, &media, &agent_cfg,
+            )
+        }
     }
+}
+
+fn configure_run_targets(
+    resolved: Vec<(PathBuf, Option<String>)>,
+    cli: &RunArgs,
+    matches: &ArgMatches,
+    cfg: &config::Config,
+    config_dir: Option<&Path>,
+) -> Result<Vec<(PathBuf, RunArgs, config::Config)>, Box<dyn std::error::Error>> {
+    let models_dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
+    let mut out = Vec::with_capacity(resolved.len());
+    for (path, profile_key) in resolved {
+        let mut model_cli = cli.clone();
+        let mut model_cfg = config::Config {
+            min_p: cfg.min_p,
+            models_dir: cfg.models_dir.clone(),
+            backend: cfg.backend.clone(),
+            default_model: cfg.default_model.clone(),
+            temperature: cfg.temperature,
+            top_k: cfg.top_k,
+            top_p: cfg.top_p,
+            repeat_penalty: cfg.repeat_penalty,
+            max_context: cfg.max_context,
+            steps: cfg.steps,
+            seed: cfg.seed,
+            models: Default::default(),
+        };
+        let matched = profile_key
+            .as_deref()
+            .and_then(|key| cfg.find_model_profile(key))
+            .or_else(|| cfg.find_model_profile(&catalog::model_name(&path)));
+        if let Some((prof_name, profile)) = matched {
+            profile.validate(prof_name).map_err(paths::Usage)?;
+            config::apply_model_profile_to_run(
+                &mut model_cli,
+                profile,
+                models_dir.as_deref(),
+                config_dir,
+                |id| config::was_set(matches, id),
+            )
+            .map_err(paths::Usage)?;
+            if profile.min_p.is_some() {
+                model_cfg.min_p = profile.min_p;
+            }
+        }
+        out.push((path, model_cli, model_cfg));
+    }
+    Ok(out)
 }
 
 /// Resolves every model named, or asks for one when none was.
 fn resolve_run_models(
     cli: &RunArgs,
     cfg: &config::Config,
+    config_dir: Option<&Path>,
     names: &[String],
     allow_all: bool,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<Vec<(PathBuf, Option<String>)>, Box<dyn std::error::Error>> {
     let dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
     let mut terminal = paths::Terminal;
     let interactive = paths::interactive();
     let mut lookup = paths::Lookup {
         name: None,
-        dir,
+        dir: dir.clone(),
         default_model: cfg.default_model.as_deref(),
         allow_all,
         context: crate::fit::picker_context(cli.max_context),
     };
     if names.is_empty() {
+        if let Some(default_name) = cfg.default_model.as_deref()
+            && let Some((key, profile)) = cfg.find_model_profile(default_name)
+            && let Some(target) = &profile.model
+        {
+            let resolved = config::resolve_profile_path(target, dir.as_deref(), config_dir, true);
+            if resolved.is_file() {
+                return Ok(vec![(resolved, Some(key.to_string()))]);
+            }
+        }
         let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
-        return paths::resolve_models(&lookup, chooser);
+        return Ok(paths::resolve_models(&lookup, chooser)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect());
     }
     let mut models = Vec::new();
     for name in names {
+        if let Some((key, profile)) = cfg.find_model_profile(name)
+            && let Some(target) = &profile.model
+        {
+            let direct = config::resolve_profile_path(target, dir.as_deref(), config_dir, true);
+            if direct.is_file() {
+                models.push((direct, Some(key.to_string())));
+                continue;
+            }
+            lookup.name = Some(target);
+            let chooser: Option<&mut dyn paths::Chooser> =
+                interactive.then_some(&mut terminal as _);
+            for path in paths::resolve_models(&lookup, chooser)? {
+                models.push((path, Some(key.to_string())));
+            }
+            continue;
+        }
         lookup.name = Some(name);
         let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
-        models.extend(paths::resolve_models(&lookup, chooser)?);
+        for path in paths::resolve_models(&lookup, chooser)? {
+            models.push((path, None));
+        }
     }
     Ok(models)
 }
@@ -1718,7 +1825,7 @@ fn video_frames(path: &Path) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>>
 }
 
 /// Sampling parameter overrides layered over a model's `generation_config`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SamplerOverrides {
     pub temperature: Option<f32>,
     pub top_k: Option<i32>,
@@ -1726,6 +1833,20 @@ pub(crate) struct SamplerOverrides {
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
     pub seed: Option<i64>,
+}
+
+impl SamplerOverrides {
+    /// Fills any unset field in `self` from `fallback`.
+    pub(crate) fn or(self, fallback: Self) -> Self {
+        Self {
+            temperature: self.temperature.or(fallback.temperature),
+            top_k: self.top_k.or(fallback.top_k),
+            top_p: self.top_p.or(fallback.top_p),
+            min_p: self.min_p.or(fallback.min_p),
+            repeat_penalty: self.repeat_penalty.or(fallback.repeat_penalty),
+            seed: self.seed.or(fallback.seed),
+        }
+    }
 }
 
 /// Builds sampler settings from per-request/CLI overrides, falling back to

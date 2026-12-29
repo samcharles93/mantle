@@ -12,8 +12,9 @@ pub(crate) mod store;
 pub(crate) mod tool_stream;
 pub(crate) mod wire;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +49,15 @@ const MAX_PORT_SCAN: u16 = 100;
 /// Arguments for `mantle serve`.
 #[derive(Clone, Args, Debug)]
 pub(crate) struct ServeArgs {
+    /// Path to YAML config file with global defaults and `models:` profiles
+    #[arg(
+        long = "config",
+        value_name = "PATH",
+        env = "MANTLE_CONFIG",
+        help_heading = "Server"
+    )]
+    pub config: Option<PathBuf>,
+
     /// Bind address
     #[arg(long, default_value = "127.0.0.1", help_heading = "Server")]
     pub host: String,
@@ -514,52 +524,62 @@ fn bind_listener(
     ))
 }
 
-fn validate_args(args: &ServeArgs) -> Result<(), String> {
-    if args.queue_limit == 0 {
-        return Err("--queue-limit must be at least 1".to_string());
+fn validate_load_flags(
+    backend: &str,
+    loops: Option<usize>,
+    mtp: bool,
+    mtp_steps: Option<usize>,
+    draft_model: Option<&PathBuf>,
+    lookup: usize,
+    lookup_index: Option<&PathBuf>,
+    label: &str,
+) -> Result<(), String> {
+    if loops == Some(0) {
+        return Err(format!("{label}: loops must be at least 1"));
     }
-    if args.max_body_bytes == 0 {
-        return Err("--max-body-bytes must be at least 1".to_string());
+    if mtp && draft_model.is_some() {
+        return Err(format!(
+            "{label}: --mtp and --draft-model cannot be combined"
+        ));
     }
-    if args.loops == Some(0) {
-        return Err("--loops must be at least 1".to_string());
+    if lookup > 0 && (mtp || draft_model.is_some()) {
+        return Err(format!(
+            "{label}: --lookup cannot be combined with --mtp or --draft-model"
+        ));
     }
-    if args.mtp && args.draft_model.is_some() {
-        return Err("--mtp and --draft-model cannot be combined".to_string());
+    if mtp_steps.is_some() && !mtp {
+        return Err(format!("{label}: --mtp-steps requires --mtp"));
     }
-    if args.lookup > 0 && (args.mtp || args.draft_model.is_some()) {
-        return Err("--lookup cannot be combined with --mtp or --draft-model".to_string());
+    if mtp_steps == Some(0) {
+        return Err(format!("{label}: --mtp-steps must be at least 1"));
     }
-    if args.mtp_steps.is_some() && !args.mtp {
-        return Err("--mtp-steps requires --mtp".to_string());
-    }
-    if args.mtp_steps == Some(0) {
-        return Err("--mtp-steps must be at least 1".to_string());
-    }
-    if let Some(draft) = &args.draft_model {
+    if let Some(draft) = draft_model
+        && backend != "auto"
+    {
         match crate::inspect_draft_model_kind(draft)? {
             crate::DraftModelKind::DSpark => {
-                if !matches!(args.backend.as_str(), "auto" | "cpu") {
-                    return Err("--draft-model runs on the CPU backend only".to_string());
+                if backend != "cpu" {
+                    return Err(format!(
+                        "{label}: --draft-model runs on the CPU backend only"
+                    ));
                 }
             }
             crate::DraftModelKind::Sidecar(_) => {
-                if !matches!(args.backend.as_str(), "auto" | "cuda") {
+                if backend != "cuda" {
                     return Err(format!(
-                        "sidecar --draft-model requires CUDA, not --backend {}",
-                        args.backend
+                        "{label}: sidecar --draft-model requires CUDA, not --backend {backend}"
                     ));
                 }
             }
         }
     }
-    if let Some(dir) = &args.lookup_index {
-        if args.lookup == 0 {
-            return Err("--lookup-index requires --lookup".to_string());
+    if let Some(dir) = lookup_index {
+        if lookup == 0 {
+            return Err(format!("{label}: --lookup-index requires --lookup"));
         }
         if !dir.is_dir() {
             return Err(format!(
-                "--lookup-index {} is not an existing directory",
+                "{label}: --lookup-index {} is not an existing directory",
                 dir.display()
             ));
         }
@@ -567,12 +587,96 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_serve_load_opts(opts: &ServeLoadOpts, label: &str) -> Result<(), String> {
+    validate_load_flags(
+        &opts.backend,
+        opts.loops,
+        opts.mtp,
+        opts.mtp_steps,
+        opts.draft_model.as_ref(),
+        opts.lookup,
+        opts.lookup_index.as_ref(),
+        label,
+    )
+}
+
+fn validate_args(args: &ServeArgs) -> Result<(), String> {
+    if args.queue_limit == 0 {
+        return Err("--queue-limit must be at least 1".to_string());
+    }
+    if args.max_body_bytes == 0 {
+        return Err("--max-body-bytes must be at least 1".to_string());
+    }
+    validate_load_flags(
+        &args.backend,
+        args.loops,
+        args.mtp,
+        args.mtp_steps,
+        args.draft_model.as_ref(),
+        args.lookup,
+        args.lookup_index.as_ref(),
+        "serve",
+    )
+}
+
+fn resolve_profile_target_path(
+    target: &str,
+    catalog: &ModelCatalog,
+    models_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let direct = config::resolve_profile_path(target, models_dir, config_dir, true);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Ok(resolved) = catalog.resolve(target) {
+        return Ok(resolved.path);
+    }
+    Err(format!("target model not found: {}", direct.display()))
+}
+
+fn build_model_profiles(
+    cfg: &config::Config,
+    main_opts: &ServeLoadOpts,
+    catalog: &mut ModelCatalog,
+    models_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Result<
+    (
+        BTreeMap<String, ServeLoadOpts>,
+        BTreeMap<String, crate::SamplerOverrides>,
+    ),
+    String,
+> {
+    let mut model_opts = BTreeMap::new();
+    let mut model_sampling = BTreeMap::new();
+    for (key, profile) in &cfg.models {
+        profile.validate(key)?;
+        let stem_key = models::model_stem(key.trim()).to_ascii_lowercase();
+        if let Some(target_raw) = &profile.model {
+            let target_path =
+                resolve_profile_target_path(target_raw, catalog, models_dir, config_dir)
+                    .map_err(|err| format!("models.{key}: {err}"))?;
+            catalog
+                .register_alias(key.clone(), target_path)
+                .map_err(|err| format!("models.{key}: {err}"))?;
+        }
+        let resolved_opts =
+            config::resolve_serve_load_opts(main_opts, profile, models_dir, config_dir)?;
+        validate_serve_load_opts(&resolved_opts, &format!("models.{key}"))?;
+        model_opts.insert(stem_key.clone(), resolved_opts);
+        model_sampling.insert(stem_key, profile.sampler_overrides(cfg));
+    }
+    Ok((model_opts, model_sampling))
+}
+
 /// Entrypoint for `mantle serve`.
 pub(crate) fn run(
     mut args: ServeArgs,
     matches: &ArgMatches,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = config::load_config();
+    let (cfg, config_dir) =
+        config::load_config_optional(args.config.as_deref()).map_err(paths::Usage)?;
     if !cfg.models_dir.is_empty() && !config::was_set(matches, "models_path") {
         args.models_path = Some(cfg.models_dir.clone());
     }
@@ -604,14 +708,6 @@ pub(crate) fn run(
         }
         None => None,
     };
-    let preload_model = match args.model.as_deref() {
-        Some(name) => {
-            let path = slots::resolve_startup_path(name, models_dir)?;
-            let id = catalog.register_startup_model(&path);
-            Some(ResolvedModel { id, path })
-        }
-        None => None,
-    };
 
     // Unset `--cache-type` uses `"f32"`, which maps to f16 on CUDA and f32 on CPU.
     let cache_type = args.cache_type.unwrap_or_else(|| "f32".to_string());
@@ -636,6 +732,27 @@ pub(crate) fn run(
         max_parked_sequences: args.max_parked_sequences,
         specache: args.specache.options(),
         sigma,
+    };
+    let (model_opts, model_sampling) = build_model_profiles(
+        &cfg,
+        &main_opts,
+        &mut catalog,
+        models_dir.as_deref(),
+        config_dir.as_deref(),
+    )
+    .map_err(paths::Usage)?;
+
+    let preload_model = match args.model.as_deref() {
+        Some(name) => {
+            if let Some(alias) = catalog.lookup_alias(name) {
+                Some(alias)
+            } else {
+                let path = slots::resolve_startup_path(name, models_dir.clone())?;
+                let id = catalog.register_startup_model(&path);
+                Some(ResolvedModel { id, path })
+            }
+        }
+        None => None,
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
         backend: args.decide_backend,
@@ -664,10 +781,15 @@ pub(crate) fn run(
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
-    let lookup_enabled = args.lookup > 0;
+    let lookup_enabled = args.lookup > 0 || model_opts.values().any(|opts| opts.lookup > 0);
     let mut allowed_lookup_roots = args.lookup_index_allow.clone();
     if let Some(ref static_root) = args.lookup_index {
         allowed_lookup_roots.push(static_root.clone());
+    }
+    for opts in model_opts.values() {
+        if let Some(ref dir) = opts.lookup_index {
+            allowed_lookup_roots.push(dir.clone());
+        }
     }
     let lookup_cache = Arc::new(
         LookupIndexCache::new(args.lookup_index_max_repos, allowed_lookup_roots)
@@ -678,6 +800,9 @@ pub(crate) fn run(
     let slots = Arc::new(SlotPool::start(
         SlotPoolConfig {
             main_opts,
+            model_opts,
+            model_sampling,
+            default_sampling: cfg.global_sampler_overrides(),
             preload_model,
             decide_opts,
             decide_model,
@@ -901,6 +1026,9 @@ mod tests {
                 SlotPool::start(
                     SlotPoolConfig {
                         main_opts: opts.clone(),
+                        model_opts: BTreeMap::new(),
+                        model_sampling: BTreeMap::new(),
+                        default_sampling: crate::SamplerOverrides::default(),
                         preload_model: Some(catalog.resolve("granite-4.2-3b.k4").unwrap()),
                         decide_opts: Some(opts),
                         decide_model: Some(catalog.resolve("gemma-3-270m-it.k4").unwrap()),
@@ -3481,5 +3609,67 @@ mod tests {
             }
             disabled_server.shutdown().await;
         });
+    }
+
+    #[test]
+    fn build_model_profiles_registers_aliases_and_sampling_overrides() {
+        let root = std::env::temp_dir().join(format!("mantle-serve-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models_dir = root.join("models");
+        std::fs::create_dir_all(models_dir.join("drafters")).expect("mkdir");
+        std::fs::write(models_dir.join("base.mcf"), b"stub").expect("write");
+        std::fs::write(models_dir.join("drafters/d.mcf"), b"stub").expect("write");
+
+        let yaml = r#"
+models_dir: /unused
+temperature: 0.9
+models:
+  base-draft:
+    model: base
+    draft_model: drafters/d.mcf
+    temperature: 0.6
+    top_k: 20
+    min_p: 0.05
+    repeat_penalty: 1.05
+    seed: 123
+"#;
+        let cfg: config::Config = serde_yaml_ng::from_str(yaml).expect("parse");
+        let base_opts = ServeLoadOpts {
+            backend: "auto".into(),
+            cache_type: "q8".into(),
+            max_context: Some(4096),
+            loops: None,
+            verify: "auto".into(),
+            verify_key: None,
+            mtp: false,
+            mtp_steps: None,
+            draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
+            draft_model: None,
+            draft_tokens: 0,
+            draft_confidence: 0.0,
+            lookup: 0,
+            lookup_index: None,
+            prefix_cache_tokens: 1024,
+            max_parked_sequences: 16,
+            specache: None,
+            sigma: crate::sigma::Request::default(),
+        };
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let (model_opts, model_sampling) =
+            build_model_profiles(&cfg, &base_opts, &mut catalog, Some(&models_dir), None)
+                .expect("build profiles");
+
+        assert!(catalog.lookup_alias("base-draft").is_some());
+        assert_eq!(
+            model_opts["base-draft"].draft_model,
+            Some(models_dir.join("drafters/d.mcf"))
+        );
+        assert_eq!(model_sampling["base-draft"].temperature, Some(0.6));
+        assert_eq!(model_sampling["base-draft"].top_k, Some(20));
+        assert_eq!(model_sampling["base-draft"].min_p, Some(0.05));
+        assert_eq!(model_sampling["base-draft"].repeat_penalty, Some(1.05));
+        assert_eq!(model_sampling["base-draft"].seed, Some(123));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

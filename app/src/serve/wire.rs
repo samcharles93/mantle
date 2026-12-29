@@ -165,12 +165,20 @@ pub(crate) fn parse_reasoning_effort(effort: Option<&str>) -> (Option<String>, b
     }
 }
 
+/// Per-request sampling inputs accepted on `/v1/chat/completions` and `/v1/responses`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SamplingInput {
+    pub temperature: Option<f32>,
+    pub top_k: Option<i32>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub seed: Option<i64>,
+}
+
 /// Validates and converts per-request sampling parameters.
-pub(crate) fn validate_sampling(
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-) -> Result<SamplerOverrides, ApiError> {
-    if let Some(t) = temperature
+pub(crate) fn validate_sampling(input: SamplingInput) -> Result<SamplerOverrides, ApiError> {
+    if let Some(t) = input.temperature
         && (!t.is_finite() || t < 0.0)
     {
         return Err(ApiError::invalid_request(
@@ -178,7 +186,15 @@ pub(crate) fn validate_sampling(
             "temperature must be a finite number >= 0",
         ));
     }
-    if let Some(p) = top_p
+    if let Some(k) = input.top_k
+        && k < 0
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_top_k",
+            "top_k must be >= 0",
+        ));
+    }
+    if let Some(p) = input.top_p
         && (!p.is_finite() || p <= 0.0 || p > 1.0)
     {
         return Err(ApiError::invalid_request(
@@ -186,10 +202,29 @@ pub(crate) fn validate_sampling(
             "top_p must be a finite number in (0, 1]",
         ));
     }
+    if let Some(p) = input.min_p
+        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_min_p",
+            "min_p must be a finite number in [0, 1]",
+        ));
+    }
+    if let Some(rp) = input.repeat_penalty
+        && (!rp.is_finite() || rp <= 0.0)
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_repeat_penalty",
+            "repeat_penalty must be a finite number > 0",
+        ));
+    }
     Ok(SamplerOverrides {
-        temperature,
-        top_p,
-        ..SamplerOverrides::default()
+        temperature: input.temperature,
+        top_k: input.top_k,
+        top_p: input.top_p,
+        min_p: input.min_p,
+        repeat_penalty: input.repeat_penalty,
+        seed: input.seed,
     })
 }
 

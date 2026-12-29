@@ -27,6 +27,7 @@ pub(crate) struct ResolvedModel {
 pub(crate) struct ModelCatalog {
     models_dir: Option<PathBuf>,
     explicit: BTreeMap<String, PathBuf>,
+    aliases: BTreeMap<String, (String, PathBuf)>,
 }
 
 impl ModelCatalog {
@@ -34,6 +35,7 @@ impl ModelCatalog {
         Self {
             models_dir,
             explicit: BTreeMap::new(),
+            aliases: BTreeMap::new(),
         }
     }
 
@@ -43,6 +45,24 @@ impl ModelCatalog {
         let id = catalog::model_name(path);
         self.explicit.insert(id.clone(), path.to_path_buf());
         id
+    }
+
+    /// Registers a named model profile alias pointing to `path`.
+    pub(crate) fn register_alias(&mut self, id: String, path: PathBuf) -> Result<(), String> {
+        let clean = validate_model_id(&id).map_err(|err| err.message)?;
+        let key = model_stem(clean).to_ascii_lowercase();
+        let canonical_id = clean.to_string();
+        self.aliases.insert(key, (canonical_id, path));
+        Ok(())
+    }
+
+    /// Returns an alias target if `name` matches a registered profile alias.
+    pub(crate) fn lookup_alias(&self, name: &str) -> Option<ResolvedModel> {
+        let key = model_stem(name.trim()).to_ascii_lowercase();
+        self.aliases.get(&key).map(|(id, path)| ResolvedModel {
+            id: id.clone(),
+            path: path.clone(),
+        })
     }
 
     // Keep discovery live without opening every container for every request.
@@ -63,24 +83,53 @@ impl ModelCatalog {
         by_key
     }
 
+    fn is_explicit_id(&self, id: &str) -> bool {
+        self.explicit
+            .keys()
+            .any(|explicit| explicit.eq_ignore_ascii_case(id))
+    }
+
     pub(crate) fn list(&self) -> Vec<ModelInfo> {
-        self.paths()
-            .into_values()
-            .map(|path| catalog::describe(&path))
-            .collect()
+        let mut entries = BTreeMap::new();
+        for (key, path) in self.paths() {
+            let info = catalog::describe(&path);
+            if info.is_drafter && !self.is_explicit_id(&info.name) {
+                continue;
+            }
+            entries.insert(key, info);
+        }
+        for (key, (alias_id, path)) in &self.aliases {
+            let mut info = catalog::describe(path);
+            info.name = alias_id.clone();
+            entries.insert(key.clone(), info);
+        }
+        entries.into_values().collect()
     }
 
     /// Resolves an HTTP-supplied model ID strictly against discovered `.mcf`
-    /// files and explicit startup models. Rejects path separators and `..`
-    /// with `400` so HTTP clients cannot read arbitrary host files.
+    /// files, explicit startup models, and configured aliases. Rejects path
+    /// separators and `..` with `400`, and rejects standalone draft `.mcf`
+    /// files so HTTP clients cannot accidentally load drafters directly.
     pub(crate) fn resolve(&self, requested: &str) -> Result<ResolvedModel, ApiError> {
         let clean = validate_model_id(requested)?;
         let key = model_stem(clean).to_ascii_lowercase();
-        if let Some(path) = self.paths().remove(&key) {
+        if let Some((alias_id, path)) = self.aliases.get(&key) {
             return Ok(ResolvedModel {
-                id: catalog::model_name(&path),
-                path,
+                id: alias_id.clone(),
+                path: path.clone(),
             });
+        }
+        if let Some(path) = self.paths().remove(&key) {
+            let id = catalog::model_name(&path);
+            if !self.is_explicit_id(&id) && catalog::is_drafter_file(&path) {
+                return Err(ApiError::invalid_request(
+                    "invalid_model_id",
+                    format!(
+                        "{id} is a draft model and cannot be served standalone; attach it via draft_model in config.yaml or --draft-model"
+                    ),
+                ));
+            }
+            return Ok(ResolvedModel { id, path });
         }
         Err(ApiError::not_found(
             "model_not_found",
@@ -148,6 +197,8 @@ struct MantleModelMeta {
     slot: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_model: Option<String>,
 }
 
 fn slot_assignment(
@@ -183,6 +234,7 @@ pub(crate) async fn list_models(State(state): State<ServeState>) -> Json<serde_j
         .into_iter()
         .map(|info| {
             let (slot, backend) = slot_assignment(&info.name, &snapshot);
+            let draft_model = state.slots.draft_model_for(&info.name);
             ModelEntry {
                 id: info.name,
                 object: "model",
@@ -201,6 +253,7 @@ pub(crate) async fn list_models(State(state): State<ServeState>) -> Json<serde_j
                     audio: info.audio,
                     slot,
                     backend,
+                    draft_model,
                 },
             }
         })
@@ -270,6 +323,55 @@ mod tests {
 
         let traversal = catalog.resolve("../gemma-3-270m-it.k4").expect_err("400");
         assert_eq!(traversal.status, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drafters_are_hidden_from_catalog_and_rejected_standalone_while_aliases_resolve() {
+        let dir = temp_models_dir("drafter-filter", &[]);
+        let write_mcf = |name: &str, cfg: &[u8]| {
+            let p = dir.join(format!("{name}.mcf"));
+            let out = std::fs::File::create(&p).expect("create");
+            let mut w = mcf::Writer::new(out).expect("writer");
+            w.write_section(mcf::SectionType::HF_CONFIG_JSON, 1, cfg)
+                .expect("cfg");
+            w.finalise().expect("finalise");
+            p
+        };
+        let target = write_mcf(
+            "Qwen4-35B",
+            br#"{"architectures":["Qwen3MoeForCausalLM"],"model_type":"qwen3_moe"}"#,
+        );
+        let _dflash = write_mcf(
+            "Qwen4-DFlash2",
+            br#"{"architectures":["DFlash2DraftModel"],"model_type":"dflash2"}"#,
+        );
+        let _dspine = write_mcf(
+            "Qwen4-DSpine2",
+            br#"{"architectures":["Qwen4DSpine2DraftModel"],"model_type":"qwen4_dspine2"}"#,
+        );
+
+        let mut catalog = ModelCatalog::new(Some(dir.clone()));
+        catalog
+            .register_alias("qwen4-dspine2".to_string(), target.clone())
+            .expect("alias");
+
+        let ids: Vec<String> = catalog.list().into_iter().map(|m| m.name).collect();
+        assert_eq!(
+            ids,
+            vec!["Qwen4-35B".to_string(), "qwen4-dspine2".to_string()]
+        );
+
+        let err = catalog
+            .resolve("Qwen4-DFlash2")
+            .expect_err("standalone drafter must fail");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("draft model"), "{}", err.message);
+
+        let alias = catalog.resolve("qwen4-dspine2").expect("alias");
+        assert_eq!(alias.id, "qwen4-dspine2");
+        assert_eq!(alias.path, target);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

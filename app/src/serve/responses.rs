@@ -21,7 +21,7 @@ use super::error::ApiError;
 use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
 use super::store::{ResponseRecord, ResponseStore};
 use super::wire::{
-    MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_instructions,
+    MantleRunMeta, MappedSseStream, SamplingInput, StopInput, StreamEncoder, apply_instructions,
     apply_tool_choice, assistant_message_from_outcome, collect_outcome, extract_text_from_content,
     is_unsupported_media_type, make_tool_call, message_content, normalize_optional_model,
     normalize_role, normalize_tools, parse_reasoning_effort, parse_response_format_responses,
@@ -48,7 +48,15 @@ pub(crate) struct CreateResponseRequest {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_k: Option<i32>,
+    #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repeat_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<i64>,
     #[serde(default)]
     stop: Option<StopInput>,
     #[serde(default)]
@@ -149,7 +157,14 @@ pub(crate) async fn create_response(
 
     let normalized_tools = normalize_tools(&req.tools)?;
     let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
-    let sampling = validate_sampling(req.temperature, req.top_p)?;
+    let sampling = validate_sampling(SamplingInput {
+        temperature: req.temperature,
+        top_k: req.top_k,
+        top_p: req.top_p,
+        min_p: req.min_p,
+        repeat_penalty: req.repeat_penalty,
+        seed: req.seed,
+    })?;
     let response_format = parse_response_format_responses(req.text.as_ref())?;
     let (reasoning_effort, disable_thinking) =
         parse_reasoning_effort(req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));

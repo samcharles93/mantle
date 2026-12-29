@@ -18,11 +18,11 @@ use super::ServeState;
 use super::error::ApiError;
 use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
 use super::wire::{
-    MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_tool_choice, collect_outcome,
-    finish_reason_for, make_tool_call, message_content, normalize_optional_model, normalize_role,
-    normalize_tools, parse_reasoning_effort, parse_response_format_chat, parse_tool_arguments,
-    resolve_tool_name, sse_keepalive, tool_call_arguments_json, unix_timestamp_secs,
-    validate_sampling,
+    MantleRunMeta, MappedSseStream, SamplingInput, StopInput, StreamEncoder, apply_tool_choice,
+    collect_outcome, finish_reason_for, make_tool_call, message_content, normalize_optional_model,
+    normalize_role, normalize_tools, parse_reasoning_effort, parse_response_format_chat,
+    parse_tool_arguments, resolve_tool_name, sse_keepalive, tool_call_arguments_json,
+    unix_timestamp_secs, validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -42,7 +42,15 @@ pub(crate) struct ChatCompletionRequest {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_k: Option<i32>,
+    #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repeat_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<i64>,
     #[serde(default)]
     stop: Option<StopInput>,
     #[serde(default)]
@@ -220,7 +228,14 @@ pub(crate) async fn create_chat_completion(
     let messages = convert_messages(&req.messages, &mut media)?;
     let normalized_tools = normalize_tools(&req.tools)?;
     let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
-    let sampling = validate_sampling(req.temperature, req.top_p)?;
+    let sampling = validate_sampling(SamplingInput {
+        temperature: req.temperature,
+        top_k: req.top_k,
+        top_p: req.top_p,
+        min_p: req.min_p,
+        repeat_penalty: req.repeat_penalty,
+        seed: req.seed,
+    })?;
     let response_format = parse_response_format_chat(req.response_format.as_ref())?;
     let (reasoning_effort, disable_thinking) =
         parse_reasoning_effort(req.reasoning_effort.as_deref());
