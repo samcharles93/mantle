@@ -1141,6 +1141,48 @@ pub fn deltanet_conv_silu_batch(
     channels: usize,
     klen: usize,
 ) -> Result<(), CudaError> {
+    deltanet_conv_silu_batch_impl(cuda, input, conv_w, state, out, None, n, channels, klen)
+}
+
+/// Same as [`deltanet_conv_silu_batch`] while writing each step's post-update
+/// conv window to `state_snaps` (`[n, klen - 1, channels]` f32).
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_conv_silu_batch_snaps(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: &mut DeviceBuffer,
+    n: usize,
+    channels: usize,
+    klen: usize,
+) -> Result<(), CudaError> {
+    deltanet_conv_silu_batch_impl(
+        cuda,
+        input,
+        conv_w,
+        state,
+        out,
+        Some(state_snaps),
+        n,
+        channels,
+        klen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deltanet_conv_silu_batch_impl(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: Option<&mut DeviceBuffer>,
+    n: usize,
+    channels: usize,
+    klen: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDeltaNetConvSiLUBatchF32";
     let io_elems = n
         .checked_mul(channels)
@@ -1162,23 +1204,50 @@ pub fn deltanet_conv_silu_batch(
     let weight_ptr = conv_w.f32_const(OP)?;
     let state_ptr = state.f32_ptr(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: input/out cover n*channels, conv_w covers channels*klen, state
-    // covers at least max(1, channels*(klen-1)) elements on a live stream.
-    check(
-        unsafe {
-            ffi::mantleCudaDeltaNetConvSiLUBatchF32(
-                input_ptr,
-                weight_ptr,
-                state_ptr,
-                out_ptr,
-                n_cuda,
-                channels_cuda,
-                klen_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    if let Some(snaps) = state_snaps {
+        let snap_elems = n
+            .checked_mul(state_elems)
+            .ok_or_else(|| CudaError::invalid(OP, "n * state_elems overflows"))?;
+        if snap_elems > 0 {
+            require(OP, snaps, snap_elems, "state_snaps")?;
+        }
+        let snaps_ptr = snaps.f32_ptr(OP)?;
+        // SAFETY: all buffers cover their checked shapes on a live stream.
+        check(
+            unsafe {
+                ffi::mantleCudaDeltaNetConvSiLUBatchSnapsF32(
+                    input_ptr,
+                    weight_ptr,
+                    state_ptr,
+                    out_ptr,
+                    snaps_ptr,
+                    n_cuda,
+                    channels_cuda,
+                    klen_cuda,
+                    cuda.stream,
+                )
+            },
+            "mantleCudaDeltaNetConvSiLUBatchSnapsF32",
+        )
+    } else {
+        // SAFETY: input/out cover n*channels, conv_w covers channels*klen, state
+        // covers at least max(1, channels*(klen-1)) elements on a live stream.
+        check(
+            unsafe {
+                ffi::mantleCudaDeltaNetConvSiLUBatchF32(
+                    input_ptr,
+                    weight_ptr,
+                    state_ptr,
+                    out_ptr,
+                    n_cuda,
+                    channels_cuda,
+                    klen_cuda,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )
+    }
 }
 
 /// Batched DeltaNet recurrent scan over `[n, conv_dim]` convolved+SiLU'd `[Q | K | V]`.
@@ -1192,6 +1261,86 @@ pub fn deltanet_prefill_batch(
     delta_b: &DeviceBuffer,
     dt_bias: &DeviceBuffer,
     out: &mut DeviceBuffer,
+    scale: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    deltanet_prefill_batch_impl(
+        cuda,
+        state,
+        conv_out,
+        a_log,
+        delta_a,
+        delta_b,
+        dt_bias,
+        out,
+        None,
+        scale,
+        n,
+        head_key_dim,
+        head_value_dim,
+        n_value_heads,
+        n_key_heads,
+        group_size,
+    )
+}
+
+/// Same as [`deltanet_prefill_batch`] while saving each step's post-update
+/// recurrent state to `state_snaps` (`[n, n_value_heads, head_key_dim, head_value_dim]` f32).
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_prefill_batch_snaps(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: &mut DeviceBuffer,
+    scale: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    deltanet_prefill_batch_impl(
+        cuda,
+        state,
+        conv_out,
+        a_log,
+        delta_a,
+        delta_b,
+        dt_bias,
+        out,
+        Some(state_snaps),
+        scale,
+        n,
+        head_key_dim,
+        head_value_dim,
+        n_value_heads,
+        n_key_heads,
+        group_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deltanet_prefill_batch_impl(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: Option<&mut DeviceBuffer>,
     scale: f32,
     n: usize,
     head_key_dim: usize,
@@ -1249,29 +1398,61 @@ pub fn deltanet_prefill_batch(
     let db_ptr = delta_b.f32_const(OP)?;
     let dt_ptr = dt_bias.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: all buffers cover their documented batched shapes and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaDeltaNetPrefillF32(
-                state_ptr,
-                conv_ptr,
-                a_ptr,
-                da_ptr,
-                db_ptr,
-                dt_ptr,
-                out_ptr,
-                scale,
-                n_cuda,
-                key_dim_cuda,
-                value_dim_cuda,
-                n_value_cuda,
-                n_key_cuda,
-                group_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    if let Some(snaps) = state_snaps {
+        let snap_elems = n
+            .checked_mul(state_elems)
+            .ok_or_else(|| CudaError::invalid(OP, "n * state_elems overflows"))?;
+        require(OP, snaps, snap_elems, "state_snaps")?;
+        let snaps_ptr = snaps.f32_ptr(OP)?;
+        // SAFETY: all buffers cover their documented batched shapes and the stream is live.
+        check(
+            unsafe {
+                ffi::mantleCudaDeltaNetPrefillSnapsF32(
+                    state_ptr,
+                    conv_ptr,
+                    a_ptr,
+                    da_ptr,
+                    db_ptr,
+                    dt_ptr,
+                    out_ptr,
+                    snaps_ptr,
+                    scale,
+                    n_cuda,
+                    key_dim_cuda,
+                    value_dim_cuda,
+                    n_value_cuda,
+                    n_key_cuda,
+                    group_cuda,
+                    cuda.stream,
+                )
+            },
+            "mantleCudaDeltaNetPrefillSnapsF32",
+        )
+    } else {
+        // SAFETY: all buffers cover their documented batched shapes and the stream is live.
+        check(
+            unsafe {
+                ffi::mantleCudaDeltaNetPrefillF32(
+                    state_ptr,
+                    conv_ptr,
+                    a_ptr,
+                    da_ptr,
+                    db_ptr,
+                    dt_ptr,
+                    out_ptr,
+                    scale,
+                    n_cuda,
+                    key_dim_cuda,
+                    value_dim_cuda,
+                    n_value_cuda,
+                    n_key_cuda,
+                    group_cuda,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )
+    }
 }
 
 /// Tensor-core chunked WY DeltaNet prefill for `head_key_dim == 128` and

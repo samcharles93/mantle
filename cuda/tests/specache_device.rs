@@ -18,7 +18,8 @@ use std::path::PathBuf;
 
 use mantle_cuda::{
     Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, DeviceSequenceState,
-    DeviceSpecacheOptions, FIT_HEADROOM, PinnedChunkPool, SpecacheProxyBits,
+    DeviceSpecacheOptions, FIT_HEADROOM, PinnedChunkPool, SpecacheProxyBits, VerifyRollbackMode,
+    VerifyRollbackPolicy,
 };
 use mantle_engine::kv::{AttnCache, KvDtype};
 use mantle_engine::model::Mat;
@@ -1578,4 +1579,124 @@ fn fp4_specache_prefill_decode_beyond_window_and_rewind() {
             );
         }
     }
+}
+
+#[test]
+fn qsa_specache_recent_window_verify_block_partial_accept_parity() {
+    let Some(_) = device_or_skip() else { return };
+    let _gpu = mantle_testkit::gpu_lock();
+
+    let vocab = 64;
+    let max_ctx = 128;
+    let sinks = 4;
+    let recent = 8;
+    let sc_opts = DeviceOptions {
+        max_context: max_ctx,
+        kv_type: DeviceKvType::F16,
+        specache: Some(DeviceSpecacheOptions {
+            top_k: 32,
+            sinks,
+            recent,
+            hot_cache_slots: 32,
+            bits: SpecacheProxyBits::TwoBit,
+            calibrate_channels: false,
+        }),
+        ..DeviceOptions::default()
+    };
+    let mut sc = DeviceModel::from_instance(
+        Cuda::new().expect("cuda"),
+        synthetic_qsa_instance(2, 64, 128, 4, 2, 32, vocab, max_ctx, 2, 32, 32, 4),
+        &sc_opts,
+    )
+    .expect("QSA SpeCache load");
+
+    // Start past sinks + recent (4 + 8 = 12) so rewinding SpeCache to block.start
+    // instead of block.start + keep overwrites accepted recent-ring slots.
+    let prefix = make_tokens(17, 16, vocab);
+    let block = make_tokens(41, 6, vocab);
+    let follow = make_tokens(73, 6, vocab);
+    for (policy, expected_mode) in [
+        (
+            VerifyRollbackPolicy::Replay,
+            VerifyRollbackMode::HybridReplay,
+        ),
+        (
+            VerifyRollbackPolicy::Snapshot,
+            VerifyRollbackMode::HybridSnapshot,
+        ),
+    ] {
+        sc.set_verify_rollback_policy(policy);
+        for keep in [0usize, 1, 3, 5, 6] {
+            sc.reset().expect("reset ref");
+            let mut ref_tokens = prefix.clone();
+            ref_tokens.extend_from_slice(&block[..keep]);
+            let _ = sc.prefill(&ref_tokens).expect("ref prefill");
+            let mut want = Vec::new();
+            for &tok in &follow {
+                want = sc.forward_token(tok).expect("ref follow");
+            }
+
+            sc.reset().expect("reset test");
+            let _ = sc.prefill(&prefix).expect("test prefix");
+            let _ = sc
+                .forward_block(&block)
+                .expect("forward_block supported")
+                .expect("forward_block ok");
+            assert_eq!(sc.last_verify_rollback_mode(), expected_mode);
+            sc.commit_block(keep).expect("commit_block ok");
+            let mut got = Vec::new();
+            for &tok in &follow {
+                got = sc.forward_token(tok).expect("test follow");
+            }
+            let (abs, _) = rel_err(&got, &want);
+            assert!(
+                abs < 1e-4,
+                "SpeCache recent-window {policy:?} keep={keep} diverged: abs={abs:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn qsa_take_from_after_uncommitted_verify_block_keeps_rollback_off_seq() {
+    let Some(_) = device_or_skip() else { return };
+    let _gpu = mantle_testkit::gpu_lock();
+
+    let vocab = 64;
+    let max_ctx = 64;
+    let opts = DeviceOptions {
+        max_context: max_ctx,
+        kv_type: DeviceKvType::F16,
+        draft_verify_rollback: VerifyRollbackPolicy::Replay,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::from_instance(
+        Cuda::new().expect("cuda"),
+        synthetic_qsa_instance(2, 64, 128, 4, 2, 32, vocab, max_ctx, 2, 32, 8, 4),
+        &opts,
+    )
+    .expect("QSA load");
+    let prefix = make_tokens(5, 6, vocab);
+    let block = make_tokens(19, 4, vocab);
+    let _ = model.prefill(&prefix).expect("prefix");
+    let _ = model
+        .forward_block(&block)
+        .expect("forward_block supported")
+        .expect("forward_block ok");
+    assert_eq!(
+        model.last_verify_rollback_mode(),
+        VerifyRollbackMode::HybridReplay
+    );
+    let mut seq = DeviceSequenceState::take_from(&mut model).expect("take_from");
+    assert!(
+        model.commit_block(2).is_err(),
+        "take_from must clear pending verify block"
+    );
+    let _ = model
+        .prefill(&make_tokens(29, 16, vocab))
+        .expect("post-take_from prefill must not see armed rollback");
+    let mut seqs = [&mut seq];
+    let _ = model
+        .step_batch(&mut seqs, &[3u32])
+        .expect("step_batch on moved sequence");
 }

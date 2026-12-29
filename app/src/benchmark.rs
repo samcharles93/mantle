@@ -193,6 +193,15 @@ pub struct BenchmarkArgs {
     )]
     pub mtp_steps: Option<usize>,
 
+    /// Hybrid verify-block rollback mode: auto, snapshot, or replay
+    #[arg(
+        long = "draft-verify-rollback",
+        value_enum,
+        default_value_t = crate::DraftVerifyRollbackArg::Auto,
+        help_heading = "Acceleration"
+    )]
+    pub draft_verify_rollback: crate::DraftVerifyRollbackArg,
+
     #[command(flatten, next_help_heading = "Acceleration")]
     pub specache: crate::SpecacheArgs,
 
@@ -543,6 +552,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             profile: args.profile,
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
+            draft_verify_rollback: args.draft_verify_rollback,
             specache,
             fp4_kv: args.cache_type == "fp4",
         },

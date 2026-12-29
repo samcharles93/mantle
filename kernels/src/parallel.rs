@@ -729,7 +729,8 @@ struct MoeWorkerPool {
     park_lock: Mutex<()>,
     park_cv: Condvar,
     spin_us: u64,
-    spin_armed: AtomicBool,
+    prewake_seq: AtomicU64,
+    spin_armed: AtomicU64,
 }
 
 struct LeakedMoePool(&'static MoeWorkerPool);
@@ -749,7 +750,8 @@ fn moe_pool(threads: usize) -> &'static MoeWorkerPool {
             park_lock: Mutex::new(()),
             park_cv: Condvar::new(),
             spin_us,
-            spin_armed: AtomicBool::new(false),
+            prewake_seq: AtomicU64::new(0),
+            spin_armed: AtomicU64::new(0),
         }));
         for id in 0..workers {
             let p: &'static MoeWorkerPool = pool;
@@ -782,7 +784,8 @@ impl MoeWorkerPool {
         if self.workers == 0 {
             return;
         }
-        self.spin_armed.store(true, Ordering::SeqCst);
+        let seq = self.prewake_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.spin_armed.store(seq, Ordering::SeqCst);
         if self.parked.load(Ordering::SeqCst) > 0 {
             let _guard = self.park_lock.lock().expect("moe park lock");
             self.park_cv.notify_all();
@@ -794,7 +797,8 @@ impl MoeWorkerPool {
         loop {
             let mut cur_gen = self.generation.load(Ordering::Acquire);
             while cur_gen == my_gen {
-                let budget_us = if self.spin_armed.load(Ordering::Acquire) {
+                let armed_seq = self.spin_armed.load(Ordering::Acquire);
+                let budget_us = if armed_seq != 0 {
                     self.spin_us.max(250)
                 } else {
                     self.spin_us
@@ -810,12 +814,20 @@ impl MoeWorkerPool {
                         std::hint::spin_loop();
                         spins += 1;
                         if spins.is_multiple_of(64) {
-                            let cur_budget = if self.spin_armed.load(Ordering::Relaxed) {
+                            let cur_budget = if self.spin_armed.load(Ordering::Relaxed) != 0 {
                                 self.spin_us.max(250)
                             } else {
                                 self.spin_us
                             };
                             if start.elapsed().as_micros() as u64 >= cur_budget {
+                                if armed_seq != 0 {
+                                    let _ = self.spin_armed.compare_exchange(
+                                        armed_seq,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                                 break;
                             }
                         }
@@ -826,7 +838,7 @@ impl MoeWorkerPool {
                     let mut guard = self.park_lock.lock().expect("moe park lock");
                     loop {
                         cur_gen = self.generation.load(Ordering::Acquire);
-                        if cur_gen != my_gen || self.spin_armed.load(Ordering::Acquire) {
+                        if cur_gen != my_gen || self.spin_armed.load(Ordering::Acquire) != 0 {
                             break;
                         }
                         guard = self.park_cv.wait(guard).expect("moe park wait");
@@ -863,7 +875,7 @@ impl MoeWorkerPool {
             invoke: call::<F>,
             data: (f as *const F).cast(),
         };
-        self.spin_armed.store(false, Ordering::Release);
+        self.spin_armed.store(0, Ordering::Release);
         self.done.store(0, Ordering::Release);
         self.job.store(&raw mut slot, Ordering::Release);
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1329,5 +1341,36 @@ mod pool_tests {
             );
             println!("this host: {physical} physical, {logical} logical");
         }
+    }
+
+    #[test]
+    fn prewake_disarms_and_reparks_when_no_job_follows() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        super::init();
+        let threads = rayon::current_num_threads().max(1);
+        if threads <= 1 {
+            return;
+        }
+        let pool = super::moe_pool(threads);
+        let _guard = pool.run_lock.lock().expect("moe run lock");
+        pool.prewake();
+        assert_ne!(pool.spin_armed.load(Ordering::Acquire), 0);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if pool.spin_armed.load(Ordering::Acquire) == 0
+                && pool.parked.load(Ordering::Acquire) == pool.workers
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!(
+            "prewake left workers spinning without a job: spin_armed={}, parked={}/{}",
+            pool.spin_armed.load(Ordering::Acquire),
+            pool.parked.load(Ordering::Acquire),
+            pool.workers
+        );
     }
 }

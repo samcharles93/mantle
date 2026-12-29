@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
+use mantle_cuda::{Cuda, DeviceModel, DeviceOptions, VerifyRollbackMode, VerifyRollbackPolicy};
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator};
 use mantle_engine::loader::{LoadOptions, load_model};
@@ -195,5 +195,267 @@ fn qwen4_nextn_mtp_cuda_matches_cpu_and_supports_reset_and_checkpoints() {
         cont_ids[2..],
         first_ids[prompt.len()..],
         "checkpoint rewind left stale nextn_mtp state"
+    );
+}
+
+#[test]
+fn qwen4_hybrid_replay_commit_block_matches_fresh_prefill() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _guard = mantle_testkit::gpu_lock();
+    let path = tiny_qwen4_path();
+    let opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::load(cuda, &path, &opts).expect("load qwen4 cuda");
+
+    let prefix = [5u32, 12, 3, 27, 8];
+    let block = [19u32, 1, 15, 22, 7, 11, 2, 29];
+    let probe = 9u32;
+    let tail_follow = [13u32, 17, 23, 6, 14, 21];
+
+    // Confirm Auto selects HybridSnapshot when VRAM headroom permits.
+    let mut auto_dev = DeviceModel::load(Cuda::new().expect("cuda"), &path, &opts)
+        .expect("load qwen4 auto rollback");
+    let _ = auto_dev.prefill(&prefix).expect("auto prefix");
+    let _ = auto_dev
+        .forward_block(&block)
+        .expect("auto forward_block")
+        .expect("auto forward_block ok");
+    assert_eq!(
+        auto_dev.last_verify_rollback_mode(),
+        VerifyRollbackMode::HybridSnapshot
+    );
+    auto_dev.commit_block(2).expect("auto commit 2");
+    drop(auto_dev);
+
+    for (policy, expected_mode) in [
+        (
+            VerifyRollbackPolicy::Replay,
+            VerifyRollbackMode::HybridReplay,
+        ),
+        (
+            VerifyRollbackPolicy::Snapshot,
+            VerifyRollbackMode::HybridSnapshot,
+        ),
+    ] {
+        device.set_verify_rollback_policy(policy);
+        let mut prev_logits: Option<Vec<f32>> = None;
+        let mut prev_sparse_logits: Option<Vec<f32>> = None;
+        for keep in 0..=block.len() {
+            device.reset().expect("reset ref");
+            let mut ref_tokens = prefix.to_vec();
+            ref_tokens.extend_from_slice(&block[..keep]);
+            let _ = device.prefill(&ref_tokens).expect("ref prefill");
+            let want = device.forward_token(probe).expect("ref probe");
+
+            // For keep in {0, 1, 2} from prefix.len() == 5 (5 % 4 == 1), continue
+            // decoding past pos >= 11 so restored VerifyDeviceState.qsa_tail[0]
+            // (pos 4) is compressed into qsa_blocks[1] and scored sparsely.
+            let want_sparse = if keep <= 2 {
+                let mut last = want.clone();
+                for &tok in &tail_follow {
+                    last = device.forward_token(tok).expect("ref sparse follow");
+                }
+                Some(last)
+            } else {
+                None
+            };
+
+            device.reset().expect("reset test");
+            let _ = device.prefill(&prefix).expect("test prefix");
+            let _ = device
+                .forward_block(&block)
+                .expect("forward_block supported on qwen4")
+                .expect("forward_block ok");
+            assert_eq!(
+                device.last_verify_rollback_mode(),
+                expected_mode,
+                "policy {policy:?} did not engage {expected_mode:?}"
+            );
+            device.commit_block(keep).expect("commit_block ok");
+            let got = device.forward_token(probe).expect("test probe");
+
+            let max_diff = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let wrong_diff = prev_logits
+                .as_ref()
+                .map(|prev| {
+                    want.iter()
+                        .zip(prev)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max)
+                })
+                .unwrap_or(0.0);
+            eprintln!(
+                "qwen4 {policy:?} keep={keep}/{}: max_diff={max_diff:.3e} wrong_prev_keep_diff={wrong_diff:.3e}",
+                block.len()
+            );
+            assert!(
+                max_diff < 1e-4,
+                "{policy:?} keep={keep} diverged from fresh prefill: max_diff={max_diff}"
+            );
+            if keep > 0 {
+                assert!(
+                    wrong_diff > 1e-2,
+                    "discrimination failed for {policy:?} keep={keep}: wrong_prev_keep_diff={wrong_diff}"
+                );
+            }
+            if let Some(want_s) = want_sparse {
+                let mut got_s = got;
+                for &tok in &tail_follow {
+                    got_s = device.forward_token(tok).expect("test sparse follow");
+                }
+                let sparse_diff = want_s
+                    .iter()
+                    .zip(&got_s)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    sparse_diff < 1e-4,
+                    "{policy:?} keep={keep} sparse QSA tail follow diverged: max_diff={sparse_diff}"
+                );
+                if let Some(prev_s) = &prev_sparse_logits {
+                    let s_wrong = want_s
+                        .iter()
+                        .zip(prev_s)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        s_wrong > 1e-2,
+                        "sparse discrimination failed for {policy:?} keep={keep}: {s_wrong}"
+                    );
+                }
+                prev_sparse_logits = Some(want_s);
+            }
+            prev_logits = Some(want);
+        }
+
+        // Verify a second consecutive block works cleanly after partial rollback
+        // (no leaked armed flags or stale replay rows).
+        device.reset().expect("reset consecutive");
+        let _ = device.prefill(&prefix).expect("prefix 2");
+        let _ = device
+            .forward_block(&block)
+            .expect("block 1")
+            .expect("block 1 ok");
+        assert_eq!(device.last_verify_rollback_mode(), expected_mode);
+        device.commit_block(3).expect("commit 3");
+        let block2 = [22u32, 7, 11, 2, 29, 6];
+        let _ = device
+            .forward_block(&block2)
+            .expect("block 2")
+            .expect("block 2 ok");
+        assert_eq!(device.last_verify_rollback_mode(), expected_mode);
+        device.commit_block(2).expect("commit 2");
+        let got2 = device.forward_token(probe).expect("probe 2");
+
+        device.reset().expect("reset ref 2");
+        let mut seq = prefix.to_vec();
+        seq.extend_from_slice(&block[..3]);
+        seq.extend_from_slice(&block2[..2]);
+        let _ = device.prefill(&seq).expect("ref prefill 2");
+        let want2 = device.forward_token(probe).expect("ref probe 2");
+        let diff2 = want2
+            .iter()
+            .zip(&got2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("qwen4 {policy:?} consecutive blocks: max_diff={diff2:.3e}");
+        assert!(diff2 < 1e-4, "consecutive {policy:?} diverged: {diff2}");
+    }
+
+    // Confirm EOS token (id 1) in block[1] alters logits vs non-EOS id 4.
+    device.set_verify_rollback_policy(VerifyRollbackPolicy::Replay);
+    device.reset().expect("reset eos check");
+    let _ = device.prefill(&prefix).expect("eos prefix");
+    let _ = device
+        .forward_block(&[19, 1, 15, 22])
+        .expect("eos block")
+        .expect("eos block ok");
+    device.commit_block(2).expect("eos commit");
+    let eos_logits = device.forward_token(probe).expect("eos probe");
+    device.reset().expect("reset non-eos check");
+    let _ = device.prefill(&prefix).expect("non-eos prefix");
+    let _ = device
+        .forward_block(&[19, 4, 15, 22])
+        .expect("non-eos block")
+        .expect("non-eos block ok");
+    device.commit_block(2).expect("non-eos commit");
+    let non_eos_logits = device.forward_token(probe).expect("non-eos probe");
+    let eos_diff = eos_logits
+        .iter()
+        .zip(&non_eos_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        eos_diff > 1e-2,
+        "EOS vs non-EOS token in block did not discriminate: {eos_diff}"
+    );
+}
+
+#[test]
+fn qwen4_verify_alloc_failure_and_rewind_clear_rollback_state() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _guard = mantle_testkit::gpu_lock();
+    let path = tiny_qwen4_path();
+    let opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        draft_verify_rollback: VerifyRollbackPolicy::Replay,
+        ..DeviceOptions::default()
+    };
+
+    // Finding 4: failing `take_decode_batch` on a fresh model must not leak `armed = true`.
+    let mut fresh = DeviceModel::load(cuda, &path, &opts).expect("load fresh qwen4");
+    let _ = fresh.prefill(&[5, 12, 3, 27]).expect("prefix");
+    fresh.inject_batch_alloc_failure(true);
+    let err = fresh
+        .forward_block(&[19, 4, 15, 22])
+        .expect("forward_block supported");
+    assert!(err.is_err(), "expected injected batch alloc failure");
+    fresh.inject_batch_alloc_failure(false);
+    let _ = fresh
+        .prefill(&[1u32; 16])
+        .expect("prefill after failed verify block must not hit leaked armed flag");
+
+    // Finding 6: rewind and direct forward_token invalidate pending verify blocks.
+    let prefix = [5u32, 12, 3, 27, 8];
+    let block_a = [19u32, 4, 15, 22, 7, 11, 2, 29];
+    let block_b = [3u32, 6, 9, 12, 15, 18, 21, 24];
+    fresh.reset().expect("reset");
+    let _ = fresh.prefill(&prefix).expect("prefix");
+    fresh.checkpoint().expect("checkpoint");
+    let _ = fresh
+        .forward_block(&block_a)
+        .expect("block_a")
+        .expect("block_a ok");
+    assert!(fresh.rewind(prefix.len()), "rewind to checkpoint");
+    let _ = fresh.prefill(&block_b).expect("block_b");
+    assert!(
+        fresh.commit_block(4).is_err(),
+        "commit_block must fail after rewind + new prefill"
+    );
+
+    fresh.reset().expect("reset 2");
+    let _ = fresh.prefill(&prefix).expect("prefix 2");
+    let _ = fresh
+        .forward_block(&block_a)
+        .expect("block_a 2")
+        .expect("block_a 2 ok");
+    let _ = fresh.forward_token(3).expect("abandon with forward_token");
+    assert!(
+        fresh.commit_block(2).is_err(),
+        "commit_block must fail after abandoning via forward_token"
     );
 }

@@ -563,6 +563,15 @@ struct RunArgs {
     #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS", help_heading = ADVANCED)]
     mtp_steps: Option<usize>,
 
+    /// Hybrid verify-block rollback mode: auto, snapshot, or replay
+    #[arg(
+        long = "draft-verify-rollback",
+        value_enum,
+        default_value_t = DraftVerifyRollbackArg::Auto,
+        help_heading = ADVANCED
+    )]
+    draft_verify_rollback: DraftVerifyRollbackArg,
+
     /// Draft up to N tokens per step by copying from earlier in the context.
     /// Faster when the reply repeats it, as code edits do. 0 turns it off
     #[arg(long = "lookup", default_value_t = 0, help_heading = ADVANCED)]
@@ -588,6 +597,26 @@ struct RunArgs {
     /// Trusted Ed25519 public key (path or hex) required to verify the container signature
     #[arg(long = "verify-key", env = "MANTLE_VERIFY_KEY", help_heading = ADVANCED)]
     verify_key: Option<String>,
+}
+
+/// Verify-block rollback strategy on hybrid CUDA models.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DraftVerifyRollbackArg {
+    #[default]
+    Auto,
+    Snapshot,
+    Replay,
+}
+
+#[cfg(feature = "cuda")]
+impl DraftVerifyRollbackArg {
+    pub(crate) fn to_device_policy(self) -> mantle_cuda::VerifyRollbackPolicy {
+        match self {
+            Self::Auto => mantle_cuda::VerifyRollbackPolicy::Auto,
+            Self::Snapshot => mantle_cuda::VerifyRollbackPolicy::Snapshot,
+            Self::Replay => mantle_cuda::VerifyRollbackPolicy::Replay,
+        }
+    }
 }
 
 /// CLI flags for SpeCache 1-2 bit key-proxy KV with host-RAM exact tiering.
@@ -940,6 +969,9 @@ pub(crate) struct BackendRequest<'a> {
     /// Optional MTP draft steps override.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) mtp_steps: Option<usize>,
+    /// Hybrid verify-block rollback policy.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) draft_verify_rollback: DraftVerifyRollbackArg,
     /// Optional SpeCache 1-2 bit key-proxy KV configuration.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) specache: Option<SpecacheCliOpts>,
@@ -1818,6 +1850,7 @@ fn load_cuda(
         mtp: req.mtp,
         mtp_steps: req.mtp_steps,
         specache: req.specache.map(SpecacheCliOpts::to_device_options),
+        draft_verify_rollback: req.draft_verify_rollback.to_device_policy(),
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -2578,6 +2611,7 @@ mod tests {
             profile: false,
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
+            draft_verify_rollback: args.draft_verify_rollback,
             specache: args.specache.options(),
             fp4_kv: args.cache_type == "fp4",
         }
@@ -3117,6 +3151,7 @@ for line in sys.stdin:
             profile: false,
             mtp: false,
             mtp_steps: None,
+            draft_verify_rollback: DraftVerifyRollbackArg::Auto,
             specache: None,
             fp4_kv: false,
         };
@@ -3211,6 +3246,61 @@ for line in sys.stdin:
         assert_eq!(defaults.specache.specache_cache, 1024);
         assert_eq!(defaults.specache.specache_bits, 2);
         assert_eq!(defaults.specache.options(), None);
+        assert_eq!(defaults.draft_verify_rollback, DraftVerifyRollbackArg::Auto);
+
+        for (raw, expected) in [
+            ("auto", DraftVerifyRollbackArg::Auto),
+            ("snapshot", DraftVerifyRollbackArg::Snapshot),
+            ("replay", DraftVerifyRollbackArg::Replay),
+        ] {
+            let Commands::Run(run) = parse_cli_no_env(&[
+                "mantle",
+                "run",
+                "--draft-verify-rollback",
+                raw,
+                "m.mcf",
+                "hi",
+            ])
+            .expect("run rollback")
+            .command
+            .unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!(run.draft_verify_rollback, expected);
+            let Commands::Benchmark(bench) = parse_cli_no_env(&[
+                "mantle",
+                "benchmark",
+                "--draft-verify-rollback",
+                raw,
+                "m.mcf",
+            ])
+            .expect("bench rollback")
+            .command
+            .unwrap() else {
+                panic!("expected Benchmark");
+            };
+            assert_eq!(bench.draft_verify_rollback, expected);
+            let Commands::Serve(serve) =
+                parse_cli_no_env(&["mantle", "serve", "--draft-verify-rollback", raw])
+                    .expect("serve rollback")
+                    .command
+                    .unwrap()
+            else {
+                panic!("expected Serve");
+            };
+            assert_eq!(serve.draft_verify_rollback, expected);
+        }
+        assert!(
+            parse_cli_no_env(&[
+                "mantle",
+                "run",
+                "--draft-verify-rollback",
+                "bogus",
+                "m.mcf",
+                "hi"
+            ])
+            .is_err()
+        );
 
         // Enabled + custom values + orthogonal --cache-type q8.
         let Commands::Run(custom) = parse_cli_no_env(&[

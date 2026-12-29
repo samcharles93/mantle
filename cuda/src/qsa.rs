@@ -702,6 +702,68 @@ pub fn qsa_compress_blocks_batch(
     )
 }
 
+/// Captures the exact post-step `qsa_tail` ring after each of the `n_rows`
+/// rows starting at `start_pos` into `tail_snaps` (`[n_rows, ratio, head_dim]`
+/// f32). Must run before `qsa_update_tail_batch` mutates `tail`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_snapshot_tail_batch(
+    cuda: &Cuda,
+    tail_snaps: &mut DeviceBuffer,
+    tail: &DeviceBuffer,
+    qk_batch: &DeviceBuffer,
+    start_pos: usize,
+    n_rows: usize,
+    heads: usize,
+    head_dim: usize,
+    ratio: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaSnapshotTailBatchF32";
+    if n_rows == 0 {
+        return Ok(());
+    }
+    let tail_need = ratio
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "ratio * head_dim overflows"))?;
+    let snap_need = n_rows
+        .checked_mul(tail_need)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * ratio * head_dim overflows"))?;
+    let qk_stride = heads
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "qk_stride overflows"))?;
+    let qk_need = n_rows
+        .checked_mul(qk_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * qk_stride overflows"))?;
+    tail_snaps.require_len(snap_need, OP)?;
+    tail.require_len(tail_need, OP)?;
+    qk_batch.require_len(qk_need, OP)?;
+    let start_c = count(OP, "start_pos", start_pos)?;
+    let rows_c = dim(OP, "n_rows", n_rows)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let hd_c = dim(OP, "head_dim", head_dim)?;
+    let ratio_c = dim(OP, "ratio", ratio)?;
+    let snaps_ptr = tail_snaps.f32_ptr(OP)?;
+    let tail_ptr = tail.f32_const(OP)?;
+    let qk_ptr = qk_batch.f32_const(OP)?;
+    // SAFETY: all buffers cover their checked ranges on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaSnapshotTailBatchF32(
+                snaps_ptr,
+                tail_ptr,
+                qk_ptr,
+                start_c,
+                rows_c,
+                heads_c,
+                hd_c,
+                ratio_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Copies the trailing incomplete-block raw indexer keys from `qk_batch` into
 /// `tail` after `qsa_compress_blocks_batch` has read the prior tail.
 #[allow(clippy::too_many_arguments)]

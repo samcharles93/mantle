@@ -218,6 +218,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             profile: false,
             mtp: false,
             mtp_steps: None,
+            draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
             specache: None,
             fp4_kv: args.cache_type == "fp4",
         },

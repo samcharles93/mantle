@@ -7563,3 +7563,488 @@ fn mistral5_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
         }
     }
 }
+
+#[test]
+fn host_routed_small_nonstream_batch_seeds_hot_pool() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+    let moe = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut cache = std::collections::HashMap::new();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("pooled HostRoutedFfn");
+    let mut cpu = super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache)
+        .expect("cpu HostRoutedFfn");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut pooled_scratch = super::MoeBatchScratch::default();
+    let mut cpu_scratch = super::MoeBatchScratch::default();
+
+    // Prompt prefill (`stream = true`) records routing counts without uploading hot slots.
+    let prefill_n = 10usize;
+    let pf_xs: Vec<f32> = (0..prefill_n * hidden)
+        .map(|i| ((i as f32) * 0.041 - 0.7).sin() * 0.5)
+        .collect();
+    let pf_dev = cuda.alloc_from(&pf_xs).expect("pf_dev");
+    let mut pf_out = cuda.alloc_f32(prefill_n * hidden).expect("pf_out");
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &pf_dev,
+            &mut pf_out,
+            prefill_n,
+            true,
+        )
+        .expect("stream prefill");
+    assert!(
+        !pooled.pool.as_ref().expect("pool").table.is_hot(),
+        "stream prefill must leave hot pool unseeded"
+    );
+
+    // Small non-stream verify block (`stream = false`) must lazily seed the hot pool.
+    let verify_n = 4usize;
+    let v_xs: Vec<f32> = (0..verify_n * hidden)
+        .map(|i| ((i as f32) * 0.073 + 0.3).cos() * 0.5)
+        .collect();
+    let v_dev = cuda.alloc_from(&v_xs).expect("v_dev");
+    let mut got_dev = cuda.alloc_f32(verify_n * hidden).expect("got_dev");
+    let mut want_dev = cuda.alloc_f32(verify_n * hidden).expect("want_dev");
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &v_dev,
+            &mut got_dev,
+            verify_n,
+            false,
+        )
+        .expect("verify block");
+    assert!(
+        pooled.pool.as_ref().expect("pool").table.is_hot(),
+        "small non-stream verify batch must seed and activate the VRAM hot pool"
+    );
+    cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &v_dev, &mut want_dev, verify_n)
+        .expect("cpu ref");
+    let mut got = vec![0.0f32; verify_n * hidden];
+    let mut want = vec![0.0f32; verify_n * hidden];
+    got_dev.download(&cuda, &mut got).expect("dl got");
+    want_dev.download(&cuda, &mut want).expect("dl want");
+    let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "seeded verify batch");
+    assert!(diff < 2e-2, "seeded verify batch diverged: diff={diff:.3e}");
+}
+
+#[test]
+fn deltanet_conv_silu_batch_snaps_matches_batch_for_k4_and_general_klen() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let channels = 48usize;
+    let n = 6usize;
+    for klen in [3usize, 4, 5] {
+        let hist = klen - 1;
+        let xs: Vec<f32> = (0..n * channels)
+            .map(|i| ((i as f32) * 0.113 - 0.9).sin() * 0.8)
+            .collect();
+        let ws: Vec<f32> = (0..channels * klen)
+            .map(|i| ((i as f32) * 0.067 + 0.4).cos() * 0.6)
+            .collect();
+        let init_state: Vec<f32> = (0..hist * channels)
+            .map(|i| ((i as f32) * 0.091 - 0.3).sin() * 0.5)
+            .collect();
+
+        let x_dev = cuda.alloc_from(&xs).expect("x_dev");
+        let w_dev = cuda.alloc_from(&ws).expect("w_dev");
+        let mut state_ref = cuda.alloc_from(&init_state).expect("state_ref");
+        let mut state_snap = cuda.alloc_from(&init_state).expect("state_snap");
+        let mut out_ref = cuda.alloc_f32(n * channels).expect("out_ref");
+        let mut out_snap = cuda.alloc_f32(n * channels).expect("out_snap");
+        let mut snaps_dev = cuda.alloc_f32(n * hist * channels).expect("snaps_dev");
+
+        crate::deltanet_conv_silu_batch(
+            &cuda,
+            &x_dev,
+            &w_dev,
+            &mut state_ref,
+            &mut out_ref,
+            n,
+            channels,
+            klen,
+        )
+        .expect("batch ref");
+        crate::deltanet_conv_silu_batch_snaps(
+            &cuda,
+            &x_dev,
+            &w_dev,
+            &mut state_snap,
+            &mut out_snap,
+            &mut snaps_dev,
+            n,
+            channels,
+            klen,
+        )
+        .expect("batch snaps");
+
+        let mut got_out = vec![0.0f32; n * channels];
+        let mut want_out = vec![0.0f32; n * channels];
+        out_snap.download(&cuda, &mut got_out).expect("dl out_snap");
+        out_ref.download(&cuda, &mut want_out).expect("dl out_ref");
+        let out_diff =
+            mantle_testkit::max_abs_diff_checked(&got_out, &want_out, "conv_silu_snaps out");
+        assert_eq!(
+            out_diff, 0.0,
+            "klen={klen} conv_silu_batch_snaps output must be bit-identical: diff={out_diff:.3e}"
+        );
+
+        let mut all_snaps = vec![0.0f32; n * hist * channels];
+        snaps_dev.download(&cuda, &mut all_snaps).expect("dl snaps");
+        for step in 1..=n {
+            let mut prefix_state = cuda.alloc_from(&init_state).expect("prefix_state");
+            let mut prefix_out = cuda.alloc_f32(step * channels).expect("prefix_out");
+            crate::deltanet_conv_silu_batch(
+                &cuda,
+                &x_dev,
+                &w_dev,
+                &mut prefix_state,
+                &mut prefix_out,
+                step,
+                channels,
+                klen,
+            )
+            .expect("prefix ref");
+            let mut want_state = vec![0.0f32; hist * channels];
+            prefix_state
+                .download(&cuda, &mut want_state)
+                .expect("dl prefix_state");
+            let got_slot = &all_snaps[(step - 1) * hist * channels..step * hist * channels];
+            let s_diff =
+                mantle_testkit::max_abs_diff_checked(got_slot, &want_state, "conv_silu snap slot");
+            assert_eq!(
+                s_diff, 0.0,
+                "klen={klen} step={step} conv_silu snapshot diverged: diff={s_diff:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn verify_rollback_reuses_device_buffers_and_evicts_cleanly() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let qwen4_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+    let opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        draft_verify_rollback: super::VerifyRollbackPolicy::Replay,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::load(cuda, &qwen4_path, &opts).expect("load tiny qwen4");
+    let _ = model.prefill(&[5, 12, 3, 27]).expect("prefix");
+    let _ = model
+        .forward_block(&[19, 4, 15, 22])
+        .expect("block 1 supported")
+        .expect("block 1 ok");
+
+    let vds_ptr_1 = model
+        .verify_device_state
+        .as_ref()
+        .expect("vds allocated")
+        .delta_net[0]
+        .2
+        .address();
+    let rb_ptr_1 = match &model
+        .hybrid_rollback
+        .as_ref()
+        .expect("rb allocated")
+        .delta_net[0]
+        .bufs
+    {
+        super::prefill::DeltaNetBufs::Replay { qkv, .. } => qkv.address(),
+        super::prefill::DeltaNetBufs::Snapshot { state_snaps, .. } => state_snaps.address(),
+    };
+
+    // Partial accept + reset + second verify block must reuse both device allocations
+    // rather than freeing and reallocating across rounds.
+    model.commit_block(2).expect("partial commit");
+    assert!(
+        !model
+            .verify_device_state
+            .as_ref()
+            .expect("vds retained")
+            .valid,
+        "commit_block must disarm verify_device_state"
+    );
+    assert!(
+        model.restore_verify_device_state(None).is_err(),
+        "disarmed verify_device_state must reject stale restore"
+    );
+    model.reset().expect("reset");
+    let _ = model.prefill(&[5, 12, 3, 27]).expect("prefix 2");
+    let _ = model
+        .forward_block(&[19, 4, 15, 22])
+        .expect("block 2 supported")
+        .expect("block 2 ok");
+    let vds_ptr_2 = model
+        .verify_device_state
+        .as_ref()
+        .expect("vds reused")
+        .delta_net[0]
+        .2
+        .address();
+    let rb_ptr_2 = match &model.hybrid_rollback.as_ref().expect("rb reused").delta_net[0].bufs {
+        super::prefill::DeltaNetBufs::Replay { qkv, .. } => qkv.address(),
+        super::prefill::DeltaNetBufs::Snapshot { state_snaps, .. } => state_snaps.address(),
+    };
+    assert_eq!(
+        vds_ptr_1, vds_ptr_2,
+        "VerifyDeviceState reallocated across reset"
+    );
+    assert_eq!(
+        rb_ptr_1, rb_ptr_2,
+        "HybridRollbackState reallocated across reset"
+    );
+    model.commit_block(2).expect("commit 2");
+
+    // Tight-VRAM margin rejection must not leave partial or armed rollback state.
+    assert!(
+        model
+            .arm_hybrid_rollback(
+                4,
+                4,
+                super::prefill::HybridRollbackKind::Snapshot,
+                usize::MAX
+            )
+            .is_err(),
+        "impossible extra_margin must fail cleanly"
+    );
+    assert!(
+        model.hybrid_rollback.is_none(),
+        "failed reallocation must drop stale rollback state"
+    );
+
+    // Idle verify buffer eviction reclaims batch_decode, verify_device_state, and hybrid_rollback.
+    assert!(model.evict_idle_verify_buffers());
+    assert!(model.batch_decode.is_none());
+    assert!(model.verify_device_state.is_none());
+    assert!(model.hybrid_rollback.is_none());
+    assert!(!model.evict_idle_verify_buffers());
+}
+
+#[test]
+#[ignore = "manual Phase 0 hardware benchmark requiring Qwen4-35B-A3B MCF"]
+fn bench_qwen4_phase0_verify_vs_ar() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let model_path = std::env::var("MANTLE_PHASE0_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| mantle_testkit::model_dir().join("Qwen4-35B-A3B.nq4-32-q8-plenq4.mcf"));
+    if !model_path.exists() {
+        eprintln!("skip: {} not present", model_path.display());
+        return;
+    }
+
+    let opts = DeviceOptions {
+        max_context: 2048,
+        kv_type: super::DeviceKvType::Q8,
+        moe_placement: Some(super::MoePlacement::Auto),
+        draft_verify_rollback: super::VerifyRollbackPolicy::Auto,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::load(cuda, &model_path, &opts).expect("load Qwen4-35B-A3B");
+    let (used_vram, total_vram) = model.vram_usage().expect("vram_usage");
+    eprintln!(
+        "Loaded {} (VRAM {:.2} / {:.2} GiB; host MoE {}/{} layers)",
+        model_path.display(),
+        used_vram as f64 / (1u64 << 30) as f64,
+        total_vram as f64 / (1u64 << 30) as f64,
+        model.residency().host_expert_layers,
+        model.residency().host_expert_layers + model.residency().device_expert_layers,
+    );
+
+    let prompt: Vec<u32> = (0..33).map(|i| 100 + (i * 37) % 1000).collect();
+    let draft_pool: [u32; 8] = [211, 307, 419, 523, 631, 739, 853, 967];
+
+    // Warm up page cache, hot expert pool, CUDA graphs, and verify rollback buffers.
+    let _ = model.prefill(&prompt).expect("warmup prefill");
+    let mut tok = 151u32;
+    for _ in 0..16 {
+        tok = model.forward_token_argmax(tok).expect("warmup ar");
+    }
+    let _ = model
+        .run_verify_block_capturing_streams_argmax(&draft_pool)
+        .expect("warmup verify b8");
+    let active_mode = model.last_verify_rollback_mode();
+    model.commit_block(4).expect("warmup commit b8");
+    eprintln!("Active rollback mode under Auto: {active_mode:?}");
+
+    let rounds = 5usize;
+    let mut ar_ms = Vec::with_capacity(rounds);
+    let mut b2_ms = Vec::with_capacity(rounds);
+    let mut b4_ms = Vec::with_capacity(rounds);
+    let mut b8_ms = Vec::with_capacity(rounds);
+    let mut b8_full_ms = Vec::with_capacity(rounds);
+
+    for r in 0..rounds {
+        model.reset().expect("reset round");
+        let _ = model.prefill(&prompt).expect("round prefill");
+        let mut cur = 151u32;
+        for _ in 0..4 {
+            cur = model.forward_token_argmax(cur).expect("seed hot pool");
+        }
+        model.cuda.synchronize().expect("sync before ar");
+
+        let measure_ar = |m: &mut DeviceModel, mut t: u32| -> (u32, f64) {
+            let steps = 16usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..steps {
+                t = m.forward_token_argmax(t).expect("ar step");
+            }
+            m.cuda.synchronize().expect("sync ar");
+            (t, t0.elapsed().as_secs_f64() * 1000.0 / steps as f64)
+        };
+        let measure_verify = |m: &mut DeviceModel, b: usize, keep: usize, iters: usize| -> f64 {
+            let block = &draft_pool[..b];
+            m.cuda.synchronize().expect("sync pre-verify");
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = m
+                    .run_verify_block_capturing_streams_argmax(block)
+                    .expect("verify block");
+                m.commit_block(keep).expect("commit block");
+            }
+            m.cuda.synchronize().expect("sync post-verify");
+            t0.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        };
+
+        // Alternate arm order across odd/even rounds so thermal drift cancels.
+        let (ar, v2, v4, v8, v8_full) = if r % 2 == 0 {
+            let (_, ar) = measure_ar(&mut model, cur);
+            let v2 = measure_verify(&mut model, 2, 1, 8);
+            let v4 = measure_verify(&mut model, 4, 2, 6);
+            let v8 = measure_verify(&mut model, 8, 4, 4);
+            let v8_full = measure_verify(&mut model, 8, 8, 4);
+            (ar, v2, v4, v8, v8_full)
+        } else {
+            let v8_full = measure_verify(&mut model, 8, 8, 4);
+            let v8 = measure_verify(&mut model, 8, 4, 4);
+            let v4 = measure_verify(&mut model, 4, 2, 6);
+            let v2 = measure_verify(&mut model, 2, 1, 8);
+            let (_, ar) = measure_ar(&mut model, cur);
+            (ar, v2, v4, v8, v8_full)
+        };
+
+        eprintln!(
+            "Round {}: T_AR={ar:.2} ms | B=2(k=1)={v2:.2} ms ({:.2}x) | B=4(k=2)={v4:.2} ms ({:.2}x) | B=8(k=4)={v8:.2} ms ({:.2}x) | B=8(k=8)={v8_full:.2} ms ({:.2}x)",
+            r + 1,
+            v2 / ar,
+            v4 / ar,
+            v8 / ar,
+            v8_full / ar,
+        );
+        ar_ms.push(ar);
+        b2_ms.push(v2);
+        b4_ms.push(v4);
+        b8_ms.push(v8);
+        b8_full_ms.push(v8_full);
+    }
+
+    // Split forward vs commit_block(keep=4) on B=8 with explicit stream syncs.
+    let mut fwd_only_ms = Vec::with_capacity(rounds);
+    let mut commit_only_ms = Vec::with_capacity(rounds);
+    model.reset().expect("reset split");
+    let _ = model.prefill(&prompt).expect("split prefill");
+    let mut cur = 151u32;
+    for _ in 0..4 {
+        cur = model.forward_token_argmax(cur).expect("split seed");
+    }
+    for _ in 0..rounds {
+        model.cuda.synchronize().expect("sync0");
+        let t0 = std::time::Instant::now();
+        let _ = model
+            .run_verify_block_capturing_streams_argmax(&draft_pool)
+            .expect("split verify");
+        model.cuda.synchronize().expect("sync1");
+        let fwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        model.commit_block(4).expect("split commit");
+        model.cuda.synchronize().expect("sync2");
+        let cmt = t1.elapsed().as_secs_f64() * 1000.0;
+        fwd_only_ms.push(fwd);
+        commit_only_ms.push(cmt);
+    }
+
+    let min_med = |vals: &mut [f64]| -> (f64, f64) {
+        vals.sort_by(|a, b| a.total_cmp(b));
+        (vals[0], vals[vals.len() / 2])
+    };
+    let (ar_min, ar_med) = min_med(&mut ar_ms);
+    let (b2_min, b2_med) = min_med(&mut b2_ms);
+    let (b4_min, b4_med) = min_med(&mut b4_ms);
+    let (b8_min, b8_med) = min_med(&mut b8_ms);
+    let (b8f_min, b8f_med) = min_med(&mut b8_full_ms);
+    let (fwd_min, fwd_med) = min_med(&mut fwd_only_ms);
+    let (cmt_min, cmt_med) = min_med(&mut commit_only_ms);
+
+    eprintln!(
+        "\n=== Phase 0 Standalone Verify vs AR Summary (5 interleaved rounds, {active_mode:?}) ==="
+    );
+    eprintln!(
+        "  T_AR (B=1 graphed):          min={ar_min:6.2} ms ({:5.1} tok/s) | med={ar_med:6.2} ms ({:5.1} tok/s)",
+        1000.0 / ar_min,
+        1000.0 / ar_med,
+    );
+    eprintln!(
+        "  T_verify(B=2, keep=1):       min={b2_min:6.2} ms ({:4.2}x T_AR)  | med={b2_med:6.2} ms ({:4.2}x T_AR)",
+        b2_min / ar_min,
+        b2_med / ar_med,
+    );
+    eprintln!(
+        "  T_verify(B=4, keep=2):       min={b4_min:6.2} ms ({:4.2}x T_AR)  | med={b4_med:6.2} ms ({:4.2}x T_AR)",
+        b4_min / ar_min,
+        b4_med / ar_med,
+    );
+    eprintln!(
+        "  T_verify(B=8, keep=4):       min={b8_min:6.2} ms ({:4.2}x T_AR)  | med={b8_med:6.2} ms ({:4.2}x T_AR)",
+        b8_min / ar_min,
+        b8_med / ar_med,
+    );
+    eprintln!(
+        "  T_verify(B=8, keep=8):       min={b8f_min:6.2} ms ({:4.2}x T_AR)  | med={b8f_med:6.2} ms ({:4.2}x T_AR)",
+        b8f_min / ar_min,
+        b8f_med / ar_med,
+    );
+    eprintln!(
+        "  B=8 split (forward / commit(4)): forward min/med={fwd_min:.2}/{fwd_med:.2} ms | commit min/med={cmt_min:.2}/{cmt_med:.2} ms"
+    );
+    for mal in [3.5f64, 4.0, 4.5, 5.0] {
+        let s_min = (ar_min * mal) / (b8_min + 6.0);
+        let s_med = (ar_med * mal) / (b8_med + 6.0);
+        eprintln!(
+            "  Projected S_b (B=8, T_draft=6ms, MAL={mal:.1}): min-basis={s_min:.2}x | med-basis={s_med:.2}x"
+        );
+    }
+}

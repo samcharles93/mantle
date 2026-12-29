@@ -503,6 +503,19 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalConvDilatedStepSnapsF32(
+        input: *const f32,
+        weight: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        state_snaps: *mut f32,
+        channels: i32,
+        klen: i32,
+        dilation: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaCausalConvDilatedStepPtrsF32(
         input: *const f32,
         weight: *const f32,
@@ -2657,6 +2670,18 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetConvSiLUBatchSnapsF32(
+        input: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        state_snaps: *mut f32,
+        n: i32,
+        channels: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaDeltaNetPrefillF32(
         state: *mut f32,
         conv_out: *const f32,
@@ -2665,6 +2690,25 @@ unsafe extern "C" {
         delta_b: *const f32,
         dt_bias: *const f32,
         out: *mut f32,
+        scale: f32,
+        n: i32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetPrefillSnapsF32(
+        state: *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        out: *mut f32,
+        state_snaps: *mut f32,
         scale: f32,
         n: i32,
         head_key_dim: i32,
@@ -3359,6 +3403,18 @@ unsafe extern "C" {
         rope_scale: f32,
         eps: f32,
         max_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaSnapshotTailBatchF32(
+        tail_snaps: *mut f32,
+        tail: *const f32,
+        qk_batch: *const f32,
+        start_pos: i32,
+        n_rows: i32,
+        heads: i32,
+        head_dim: i32,
+        ratio: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
