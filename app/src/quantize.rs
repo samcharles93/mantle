@@ -11,8 +11,8 @@ use clap::Args;
 use mcf::{
     ContainerSet, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
     QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
-    TensorIndex, TensorIndexRecord, Writer, encode_gq_tensor, encode_k_tensor,
-    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    TensorIndex, TensorIndexRecord, Writer, decode_model_info, encode_gq_tensor, encode_k_tensor,
+    encode_model_info, encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
     encode_tq_tensor_calibrated, encode_tq_tensor_weighted, expected_tensor_size,
     extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
@@ -2299,6 +2299,21 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                 if opts.tokenizer_dir.is_some() =>
             {
                 continue;
+            }
+            SectionType::MODEL_INFO => {
+                let bytes = file.read_section(section)?;
+                let mut info = decode_model_info(&bytes)?;
+                if info.model_role().is_none() {
+                    let hf = file
+                        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
+                        .unwrap_or_default();
+                    crate::pack::apply_model_role(&mut info, &hf)
+                        .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
+                }
+                let encoded = encode_model_info(&info)?;
+                let mut dst = writer.begin_section(section.ty, section.version)?;
+                dst.write_all(&encoded)?;
+                dst.end()?;
             }
             _ => {
                 let mut dst = writer.begin_section(section.ty, section.version)?;

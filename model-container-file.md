@@ -58,6 +58,24 @@ Readers must reject unsupported major versions and any file whose header minor v
   `integrity.v1`, `provenance.v1`, and `signature.v1`). Readers MUST tolerate
   its absence and MUST ignore unknown entry names.
 
+### 0x0001 ModelInfo standard extras (version 1)
+
+`ModelInfo` is the authoritative source for a container's identity and role.
+Runtimes MUST NOT infer family, quantisation, or drafter status from the file
+name when the corresponding metadata is present.
+
+Standard extras keys:
+
+- `mantle.role` (string): `target` for a standalone model, `drafter` for a
+  speculative draft model. Absent in containers written before typed roles.
+- `mantle.drafter_arch` (string): `dspark`, `dflash2`, or `dspine2`. Present
+  when `mantle.role` is `drafter`; readers MUST reject a drafter that omits it
+  rather than guessing from architecture strings.
+
+`model_name` identifies the model family. `base_model` may name the target a
+drafter was trained against. Quantisation comes from `QuantInfo` and
+`provenance.v1`, not from a filename suffix.
+
 ### Structural Security Invariants (v1)
 
 Readers MUST enforce the following invariants before trusting any section payload:

@@ -12,14 +12,15 @@ use clap::{ArgAction, Args};
 use mcf::{
     AUDIO_TOKENIZER_VERSION, AqForm, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME,
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
-    CompressedTensorsScheme, CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor,
-    ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP8_BLOCK_SIZE, ModelInfo, NVFP4_BLOCK_SIZE,
-    Provenance, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
-    TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32, compressed_tensors_module,
-    dequantize_experts_to_bf16, dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16,
-    encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
-    encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params, pack_aq_packed,
-    pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
+    CompressedTensorsScheme, CompressedTensorsTensor, DType, DrafterArch, ExpertFormat,
+    ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP8_BLOCK_SIZE, ModelInfo, ModelRole,
+    NVFP4_BLOCK_SIZE, Provenance, QuantDomain, QuantRecord, SafetensorsModel, SectionType,
+    SectionWriter, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32,
+    compressed_tensors_module, dequantize_experts_to_bf16, dequantize_mxfp8_2d_to_bf16,
+    dequantize_nvfp4_2d_to_bf16, encode_audio_tokenizer_section, encode_model_info,
+    encode_native_experts, encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params,
+    pack_aq_packed, pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex,
+    transcode_compressed_tensors,
 };
 
 use crate::split_out::SplitTracker;
@@ -398,6 +399,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         eprintln!("pack: warning: {warning}");
     }
 
+    let config_bytes = read_if_exists(&resolve_resource(&res.config_json, "config.json")?)?;
     let mut info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
         model_name: dir_name(input).unwrap_or_default(),
         ..ModelInfo::default()
@@ -405,6 +407,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     if let Some(name) = &opts.model_name {
         info.model_name = name.clone();
     }
+    apply_model_role(&mut info, config_bytes.as_deref().unwrap_or_default())?;
     w.write_section(
         SectionType::MODEL_INFO,
         MODEL_INFO_VERSION,
@@ -412,8 +415,8 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     )?;
 
     let align64_ok = opts.align >= 64 && opts.align.is_multiple_of(64);
-    let scheme = match read_if_exists(&resolve_resource(&res.config_json, "config.json")?)? {
-        Some(bytes) => parse_compressed_tensors_scheme(&bytes)?,
+    let scheme = match &config_bytes {
+        Some(bytes) => parse_compressed_tensors_scheme(bytes)?,
         None => None,
     };
     if scheme.is_some() && !align64_ok {
@@ -1421,6 +1424,43 @@ fn tokenizer_config_with_template(
         template_path.display()
     );
     serde_json::to_vec(&map).map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))
+}
+
+/// Records the container's role and, for drafters, its architecture in
+/// `MODEL_INFO`. The runtime must not have to infer this from filenames or
+/// free-form architecture strings.
+pub(crate) fn apply_model_role(info: &mut ModelInfo, config: &[u8]) -> Result<(), PackError> {
+    info.set_model_role(ModelRole::Target);
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_slice(config) else {
+        return Ok(());
+    };
+    let architectures: Vec<&str> = root
+        .get("architectures")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let is_sidecar = architectures
+        .iter()
+        .any(|arch| matches!(*arch, "DFlash2DraftModel" | "Qwen4DSpine2DraftModel"));
+    if is_sidecar {
+        let parsed = mantle_engine::parse_sidecar_config(config)
+            .map_err(|err| PackError(format!("mcf: pack: sidecar config: {err}")))?;
+        let Some(parsed) = parsed else {
+            return Ok(());
+        };
+        let arch = match parsed.arch() {
+            mantle_engine::SidecarArch::DFlash2 => DrafterArch::DFlash2,
+            mantle_engine::SidecarArch::DSpine2 => DrafterArch::DSpine2,
+        };
+        info.set_model_role(ModelRole::Drafter);
+        info.set_drafter_arch(arch);
+    } else if architectures.contains(&"Qwen3DSparkModel") {
+        info.set_model_role(ModelRole::Drafter);
+        info.set_drafter_arch(DrafterArch::DSpark);
+    }
+    Ok(())
 }
 
 fn arch_from_model_type(model_type: &str) -> Arch {
@@ -3492,6 +3532,17 @@ mod tests {
         })
         .expect("pack dflash2 fractional_q4");
 
+        let packed_file = mcf::File::open(&out).expect("open packed");
+        let model_info = mcf::decode_model_info(
+            &packed_file
+                .read_metadata_section(SectionType::MODEL_INFO)
+                .expect("read model info")
+                .expect("model info section"),
+        )
+        .expect("decode model info");
+        assert_eq!(model_info.model_role(), Some(ModelRole::Drafter));
+        assert_eq!(model_info.drafter_arch(), Some(DrafterArch::DFlash2));
+
         let mf = mantle_engine::model::ModelFile::map(&out).expect("map");
         assert_eq!(mf.tensor_count(), 8);
         for weight_name in [
@@ -3863,6 +3914,7 @@ mod tests {
         let info_bytes = mapped.section_data(info_sec).expect("MODEL_INFO bytes");
         let mut expected_info = info;
         expected_info.model_name = "proc-test".to_string();
+        expected_info.set_model_role(ModelRole::Target);
         assert_eq!(
             info_bytes,
             encode_model_info(&expected_info).expect("encode expected model_info")

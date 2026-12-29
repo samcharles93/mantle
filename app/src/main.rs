@@ -650,26 +650,67 @@ impl DraftCodebookPlacementArg {
     }
 }
 
-/// Draft-model family resolved from the draft container's `HF_CONFIG_JSON`.
+/// Draft-model family resolved from the draft container's `MODEL_INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DraftModelKind {
     DSpark,
     Sidecar(mantle_engine::SidecarArch),
 }
 
-/// Reads the draft MCF metadata to distinguish CPU-only DSpark models from CUDA sidecars.
+/// Legacy fallback for containers written before `MODEL_INFO` carried a typed
+/// role. Exact architecture tags only, no substring matching.
+fn legacy_draft_model_kind(file: &File) -> Result<Option<DraftModelKind>, String> {
+    let Some(bytes) = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)
+        .map_err(|err| format!("read draft config: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if let Some(cfg) = mantle_engine::parse_sidecar_config(&bytes)? {
+        return Ok(Some(DraftModelKind::Sidecar(cfg.arch())));
+    }
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_slice(&bytes) else {
+        return Ok(None);
+    };
+    let is_dspark = root
+        .get("architectures")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .any(|arch| arch == "Qwen3DSparkModel");
+    Ok(is_dspark.then_some(DraftModelKind::DSpark))
+}
+
+/// Reads the draft MCF `MODEL_INFO` to distinguish CPU-only DSpark models from
+/// CUDA sidecars.
 pub(crate) fn inspect_draft_model_kind(path: &Path) -> Result<DraftModelKind, String> {
     let file =
         File::open(path).map_err(|err| format!("open draft model {}: {err}", path.display()))?;
-    let Some(bytes) = file
-        .read_metadata_section(SectionType::HF_CONFIG_JSON)
-        .map_err(|err| format!("read draft config {}: {err}", path.display()))?
-    else {
-        return Ok(DraftModelKind::DSpark);
-    };
-    match mantle_engine::parse_sidecar_config(&bytes)? {
-        Some(cfg) => Ok(DraftModelKind::Sidecar(cfg.arch())),
-        None => Ok(DraftModelKind::DSpark),
+    match catalog::model_role(&file) {
+        Some(mcf::ModelRole::Target) => Err(format!(
+            "{} is a target model, not a draft model",
+            path.display()
+        )),
+        Some(mcf::ModelRole::Drafter) => match catalog::declared_drafter_arch(&file) {
+            Some(mcf::DrafterArch::DSpark) => Ok(DraftModelKind::DSpark),
+            Some(mcf::DrafterArch::DFlash2) => {
+                Ok(DraftModelKind::Sidecar(mantle_engine::SidecarArch::DFlash2))
+            }
+            Some(mcf::DrafterArch::DSpine2) => {
+                Ok(DraftModelKind::Sidecar(mantle_engine::SidecarArch::DSpine2))
+            }
+            None => Err(format!(
+                "{} declares the drafter role but no drafter architecture",
+                path.display()
+            )),
+        },
+        None => legacy_draft_model_kind(&file)?.ok_or_else(|| {
+            format!(
+                "{} is not a recognised draft model; repack it with a current mantle",
+                path.display()
+            )
+        }),
     }
 }
 

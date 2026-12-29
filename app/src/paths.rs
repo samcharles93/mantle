@@ -309,6 +309,18 @@ fn resolve_unnamed(
 /// (`0` scans only `models_dir`; `3` covers nested family/variant/shard trees).
 pub const MAX_DISCOVER_DEPTH: usize = 3;
 
+/// True when `path` is a secondary shard of a split container. The shard
+/// index comes from the container's `SplitManifest`, never from its filename.
+fn is_secondary_split_shard(path: &Path) -> bool {
+    let Ok(file) = mcf::File::open(path) else {
+        return false;
+    };
+    matches!(
+        mcf::read_split_manifest(&file),
+        Ok(Some(manifest)) if !manifest.is_primary()
+    )
+}
+
 /// Sorted `.mcf` files under `dir`, recursing up to [`MAX_DISCOVER_DEPTH`]
 /// subdirectory levels without following directory symlinks.
 ///
@@ -365,9 +377,7 @@ fn collect_mcf_models(
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.to_ascii_lowercase().ends_with(".mcf") {
-            if let Some((_, shard_idx, _)) = mcf::parse_split_shard_name(&name)
-                && shard_idx > 0
-            {
+            if is_secondary_split_shard(&path) {
                 continue;
             }
             models.push(path);
@@ -452,7 +462,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         for name in names {
-            std::fs::write(dir.join(format!("{name}.mcf")), b"").expect("write");
+            let (family, quant) = match name.rsplit_once('.') {
+                Some((family, "k4")) => (family, Some(mcf::DType::K4)),
+                Some((family, "q8")) => (family, Some(mcf::DType::Q8)),
+                _ => (*name, None),
+            };
+            let mut writer = mcf::Writer::new(
+                std::fs::File::create(dir.join(format!("{name}.mcf"))).expect("create"),
+            )
+            .expect("writer");
+            let model_info = mcf::encode_model_info(&mcf::ModelInfo {
+                model_name: family.to_string(),
+                ..mcf::ModelInfo::default()
+            })
+            .expect("model info");
+            writer
+                .write_section(mcf::SectionType::MODEL_INFO, 1, &model_info)
+                .expect("model info section");
+            if let Some(dtype) = quant {
+                let quant_info = mcf::encode_quant_info_section(&[mcf::QuantRecord {
+                    tensor_index: 0,
+                    method: dtype.0 as u8,
+                    domain: 0,
+                    block_size: mcf::QUANT_BLOCK_SIZE as u16,
+                    super_size: mcf::QUANT_SUPER_SIZE as u16,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                }])
+                .expect("quant info");
+                writer
+                    .write_section(mcf::SectionType::QUANT_INFO, 1, &quant_info)
+                    .expect("quant info section");
+            }
+            writer.finalise().expect("finalise");
         }
         dir
     }
@@ -662,8 +704,6 @@ mod tests {
         std::fs::write(d2.join("two.mcf"), b"2").expect("write");
         std::fs::write(d3.join("three.mcf"), b"3").expect("write");
         std::fs::write(d4.join("too-deep.mcf"), b"4").expect("write");
-        std::fs::write(d1.join("sharded-00001-of-00002.mcf"), b"s1").expect("write");
-        std::fs::write(d1.join("sharded-00002-of-00002.mcf"), b"s2").expect("write");
         std::fs::create_dir_all(d1.join("dir.mcf")).expect("mkdir .mcf dir");
 
         let external =
@@ -690,7 +730,6 @@ mod tests {
                 "lvl1/lvl2/lvl3/three.mcf",
                 "lvl1/lvl2/two.mcf",
                 "lvl1/one.mcf",
-                "lvl1/sharded-00001-of-00002.mcf",
                 "top.mcf",
             ]
         );

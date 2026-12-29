@@ -1,14 +1,14 @@
 //! What each model in the models directory is, read from container headers.
 //!
-//! Files that differ only by a quantisation suffix (`x.mcf`, `x.k4.mcf`,
-//! `x.q8.mcf`) form one family. Choosing between them is the user's call, so
-//! the picker shows what tells them apart: size, quantisation and whether the
-//! weights plus the KV cache fit in memory.
+//! Family identity and quantisation come from the container's own metadata
+//! sections (`MODEL_INFO`, provenance, `QUANT_INFO`, and `TENSOR_INDEX`),
+//! never from string-parsing filenames.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use mcf::{File, QuantInfo, SectionType};
+use mcf::{DType, File, Provenance, QuantInfo, SectionType, TensorIndex};
 
 use crate::inspect::{HfConfigSummary, dtype_name, parse_hf_config};
 
@@ -16,7 +16,7 @@ use crate::inspect::{HfConfigSummary, dtype_name, parse_hf_config};
 #[derive(Clone, Debug, Default)]
 pub struct ModelInfo {
     pub path: PathBuf,
-    /// File name without `.mcf`, which `run` accepts in place of the path.
+    /// Container-derived model name, which `run` accepts in place of the path.
     pub name: String,
     pub family: String,
     pub size: u64,
@@ -48,7 +48,8 @@ impl ModelInfo {
 }
 
 /// A file name without `.mcf` (and without any `-00001-of-0000N` split suffix).
-pub fn model_name(path: &Path) -> String {
+/// Used only as a fallback for containers with no `MODEL_INFO` metadata.
+fn file_stem_name(path: &Path) -> String {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -63,56 +64,6 @@ pub fn model_name(path: &Path) -> String {
     }
 }
 
-/// The quantisation suffix of a model name: a last dot segment that identifies
-/// a quantisation scheme or recipe (`k4`, `q8`, `uq4`, `k4m`, `bf16`, `mixed`,
-/// `nq4-32`, `nq4-32-q8`, `nq4-32-gptq`, `tq-128`, `nvfp4-nq4-q8`, etc.).
-/// Version numbers such as `Qwen3-0.6B` or `granite-4.2-3b` start with a digit
-/// after the dot and are kept intact.
-pub fn quant_suffix(name: &str) -> Option<&str> {
-    let (_, last) = name.rsplit_once('.')?;
-    if !last.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    if last.eq_ignore_ascii_case("mixed") || last.eq_ignore_ascii_case("quant") {
-        return Some(last);
-    }
-    if !last.chars().any(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    if !last.contains('-') {
-        let short = last.len() <= 5 && last.chars().all(|c| c.is_ascii_alphanumeric());
-        return short.then_some(last);
-    }
-    let mut parts = last.split('-');
-    let head = parts.next()?.to_ascii_lowercase();
-    let valid_parts = last
-        .split('-')
-        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()));
-    if !valid_parts {
-        return None;
-    }
-    let is_quant_head = matches!(
-        head.as_str(),
-        "tq" | "bf16" | "f16" | "f32" | "fp8" | "int4" | "int8" | "nvfp4" | "mxfp8"
-    ) || ((head.starts_with('k')
-        || head.starts_with('q')
-        || head.starts_with("nq")
-        || head.starts_with("gq")
-        || head.starts_with("uq")
-        || head.starts_with("tc"))
-        && head.len() <= 5
-        && head.chars().any(|c| c.is_ascii_digit()));
-    is_quant_head.then_some(last)
-}
-
-/// A model name without its quantisation suffix.
-pub fn family_of(name: &str) -> &str {
-    match quant_suffix(name) {
-        Some(suffix) => &name[..name.len() - suffix.len() - 1],
-        None => name,
-    }
-}
-
 fn read_section(file: &File, ty: SectionType) -> Vec<u8> {
     file.read_metadata_section(ty)
         .ok()
@@ -120,14 +71,140 @@ fn read_section(file: &File, ty: SectionType) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// The first quantisation record's method name, if the section parses.
-pub fn quant_method(file: &File) -> Option<String> {
-    let bytes = read_section(file, SectionType::QUANT_INFO);
-    let info = QuantInfo::parse(&bytes).ok()?;
-    if info.count() == 0 {
+fn read_model_info(file: &File) -> Option<mcf::ModelInfo> {
+    let bytes = read_section(file, SectionType::MODEL_INFO);
+    if bytes.is_empty() {
         return None;
     }
-    Some(dtype_name(u16::from(info.record(0).ok()?.method)))
+    mcf::decode_model_info(&bytes).ok()
+}
+
+fn clean_metadata(value: &str) -> Option<String> {
+    let clean = crate::text::sanitize_terminal(value, false).into_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn family_from_model_info(info: &mcf::ModelInfo) -> Option<String> {
+    if !info.model_name.is_empty() {
+        return clean_metadata(&info.model_name);
+    }
+    if !info.base_model.is_empty() {
+        return clean_metadata(&info.base_model);
+    }
+    None
+}
+
+/// The user-facing variant name: family plus the quantisation label read from
+/// the container. Unquantised containers keep the bare family name.
+fn variant_name(family: &str, quant: &str) -> String {
+    if quant.is_empty() || quant == "full" || quant == "unknown" {
+        family.to_string()
+    } else {
+        format!("{family}.{quant}")
+    }
+}
+
+/// The model name `run`, `serve`, and profiles use. It comes from `MODEL_INFO`
+/// and the container's quantisation metadata; the filename is only a fallback
+/// for containers without `MODEL_INFO`.
+pub fn model_name(path: &Path) -> String {
+    let fallback = file_stem_name(path);
+    let Ok(file) = File::open(path) else {
+        return fallback;
+    };
+    let Some(info) = read_model_info(&file) else {
+        return fallback;
+    };
+    let Some(family) = family_from_model_info(&info) else {
+        return fallback;
+    };
+    variant_name(&family, &container_quant_label(&file))
+}
+
+fn format_ranked_dtypes(counts: BTreeMap<String, u64>) -> Option<String> {
+    if counts.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(
+        ranked
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+            .join("+"),
+    )
+}
+
+fn is_unquantized_dtype(dtype: DType) -> bool {
+    dtype == DType::UNKNOWN || dtype.element_size().is_some()
+}
+
+/// Summarises quantised weight dtypes from `TENSOR_INDEX`, preferring 2D+
+/// weight tensors so 1D norm/bias vectors do not dominate the label.
+fn tensor_index_quant(file: &File) -> Option<String> {
+    let bytes = read_section(file, SectionType::TENSOR_INDEX);
+    if bytes.is_empty() {
+        return None;
+    }
+    let index = TensorIndex::parse(&bytes).ok()?;
+    let mut matrix_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut any_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    for i in 0..index.count() {
+        let Ok(entry) = index.entry(i) else {
+            continue;
+        };
+        if is_unquantized_dtype(entry.dtype) {
+            continue;
+        }
+        let label = dtype_name(entry.dtype.0);
+        let weight = entry.data_size.max(1);
+        *any_bytes.entry(label.clone()).or_default() += weight;
+        if entry.rank >= 2 {
+            *matrix_bytes.entry(label).or_default() += weight;
+        }
+    }
+    let counts = if !matrix_bytes.is_empty() {
+        matrix_bytes
+    } else {
+        any_bytes
+    };
+    format_ranked_dtypes(counts)
+}
+
+/// Quantisation summary read strictly from container metadata: `QUANT_INFO`
+/// methods, then provenance `quant_method`, then any quantised weight dtypes
+/// in `TENSOR_INDEX`. Returns `None` for unquantised containers.
+pub fn quant_method(file: &File) -> Option<String> {
+    let bytes = read_section(file, SectionType::QUANT_INFO);
+    if !bytes.is_empty()
+        && let Ok(info) = QuantInfo::parse(&bytes)
+        && info.count() > 0
+    {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for i in 0..info.count() {
+            if let Ok(rec) = info.record(i) {
+                *counts.entry(dtype_name(u16::from(rec.method))).or_default() += 1;
+            }
+        }
+        if let Some(summary) = format_ranked_dtypes(counts) {
+            return Some(summary);
+        }
+    }
+    if let Ok(Some(bytes)) = mcf::read_aux_entry_bytes(file, mcf::PROVENANCE_ENTRY_NAME)
+        && let Ok(prov) = serde_json::from_slice::<Provenance>(&bytes)
+        && let Some(method) = prov.quant_method
+    {
+        let clean = crate::text::sanitize_terminal(method.trim(), false).into_owned();
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("keep") {
+            return Some(clean);
+        }
+    }
+    tensor_index_quant(file)
+}
+
+fn container_quant_label(file: &File) -> String {
+    quant_method(file).unwrap_or_else(|| "full".to_string())
 }
 
 /// Whether a chat template has a thinking mode.
@@ -141,11 +218,11 @@ fn template_thinks(template: &str) -> bool {
 }
 
 fn file_info(path: &Path, size: u64) -> ModelInfo {
-    let name = model_name(path);
+    let name = file_stem_name(path);
     ModelInfo {
         path: path.to_path_buf(),
-        family: family_of(&name).to_string(),
-        quant: quant_suffix(&name).unwrap_or("full").to_string(),
+        family: name.clone(),
+        quant: "unknown".to_string(),
         size,
         name,
         ..ModelInfo::default()
@@ -157,34 +234,48 @@ pub fn describe(path: &Path) -> ModelInfo {
         return file_info(path, std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
     };
     let hf_bytes = read_section(&file, SectionType::HF_CONFIG_JSON);
-    let (mut info, _) = describe_open(path, &file, &hf_bytes);
-    if quant_suffix(&info.name).is_none()
-        && let Some(method) = quant_method(&file)
-    {
-        info.quant = method;
-    }
+    let (info, _) = describe_open(path, &file, &hf_bytes);
     info
 }
 
-/// True when the HF metadata identifies a speculative draft checkpoint
-/// (`DSpark`, `DFlash`, or `DSpine`), which must be paired with a target
-/// model via `--draft-model` or a profile rather than served standalone.
+/// Legacy fallback for containers written before `MODEL_INFO` carried a
+/// typed role. Matches only the exact architecture tags and model types of
+/// known drafters, never arbitrary substrings.
 pub fn is_drafter_hf_config(hf: &HfConfigSummary) -> bool {
-    let has_marker = |raw: &str| {
-        let lower = raw.to_ascii_lowercase();
-        lower.contains("dspark") || lower.contains("dflash") || lower.contains("dspine")
-    };
-    has_marker(&hf.model_type)
-        || has_marker(&hf.text_model_type)
-        || hf.architectures.iter().any(|arch| has_marker(arch))
+    const ARCHITECTURES: &[&str] = &[
+        "Qwen3DSparkModel",
+        "DFlash2DraftModel",
+        "Qwen4DSpine2DraftModel",
+    ];
+    const MODEL_TYPES: &[&str] = &["dspark", "dflash2", "qwen3_dflash", "qwen4_dspine2"];
+    hf.architectures
+        .iter()
+        .any(|arch| ARCHITECTURES.contains(&arch.as_str()))
+        || MODEL_TYPES.contains(&hf.model_type.as_str())
+        || MODEL_TYPES.contains(&hf.text_model_type.as_str())
 }
 
-/// True when `path` opens as an `.mcf` container whose HF config marks it as
-/// a speculative draft model. Returns `false` if the file cannot be inspected.
+/// Declared role from `MODEL_INFO`, or `None` for legacy containers.
+pub fn model_role(file: &File) -> Option<mcf::ModelRole> {
+    read_model_info(file)?.model_role()
+}
+
+/// Declared drafter architecture from `MODEL_INFO`, or `None` when the
+/// container does not declare one.
+pub fn declared_drafter_arch(file: &File) -> Option<mcf::DrafterArch> {
+    read_model_info(file)?.drafter_arch()
+}
+
+/// True when `path` opens as an `.mcf` container whose `MODEL_INFO` declares
+/// the drafter role. Legacy containers fall back to exact HF architecture
+/// tags. Returns `false` if the file cannot be inspected.
 pub fn is_drafter_file(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
+    if let Some(role) = model_role(&file) {
+        return role == mcf::ModelRole::Drafter;
+    }
     let hf_bytes = read_section(&file, SectionType::HF_CONFIG_JSON);
     if hf_bytes.is_empty() {
         return false;
@@ -202,11 +293,23 @@ pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, H
         _ => file.len(),
     };
     let mut info = file_info(path, total_size);
+    let model_info = read_model_info(file);
+    info.quant = container_quant_label(file);
+    if let Some(model_info) = &model_info
+        && let Some(family) = family_from_model_info(model_info)
+    {
+        info.family = family;
+        info.name = variant_name(&info.family, &info.quant);
+    }
     let hf = parse_hf_config(hf_bytes);
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
     info.vision = hf.has_vision;
     info.audio = hf.has_audio || file.section(SectionType::AUDIO_TOKENIZER).is_some();
-    info.is_drafter = is_drafter_hf_config(&hf);
+    info.is_drafter = match model_info.as_ref().and_then(mcf::ModelInfo::model_role) {
+        Some(mcf::ModelRole::Drafter) => true,
+        Some(mcf::ModelRole::Target) => false,
+        None => is_drafter_hf_config(&hf),
+    };
     info.max_context = u64::try_from(hf.max_position).unwrap_or(0);
     let head_dim = match hf.head_dim {
         0 if hf.head_count > 0 => hf.hidden_size / hf.head_count,
@@ -431,34 +534,130 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_quant_suffix_is_a_letter_led_segment_with_a_digit() {
-        assert_eq!(quant_suffix("granite-4.2-3b.k4"), Some("k4"));
-        assert_eq!(quant_suffix("gemma-3-270m-it.uq8"), Some("uq8"));
-        assert_eq!(quant_suffix("MiniCPM5-2B-DSpark.k4m"), Some("k4m"));
-        assert_eq!(quant_suffix("granite-4.2-3b"), None, "a version dot");
-        assert_eq!(quant_suffix("Qwen3-0.6B"), None, "a digit-led segment");
-        assert_eq!(quant_suffix("LFM2.5-1.2B-Instruct"), None);
-        assert_eq!(quant_suffix("plain"), None);
-    }
+    fn describe_reads_family_and_quant_from_container_metadata_not_filenames() {
+        let dir = std::env::temp_dir().join(format!("mantle-catalog-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
 
-    #[test]
-    fn variants_share_a_family() {
-        assert_eq!(family_of("granite-4.2-3b.k4"), "granite-4.2-3b");
-        assert_eq!(family_of("granite-4.2-3b"), "granite-4.2-3b");
-        assert_eq!(family_of("granite-4.2-3b.nq4-32-q8"), "granite-4.2-3b");
-        assert_eq!(family_of("granite-4.2-3b.nq4-32-gptq"), "granite-4.2-3b");
-        assert_eq!(family_of("granite-4.2-3b.tq-128"), "granite-4.2-3b");
-        assert_eq!(family_of("d1-2B.nq4-32-q8"), "d1-2B");
-        assert_eq!(family_of("Inkling-2-Mini.nvfp4-tq64-q8"), "Inkling-2-Mini");
-        assert_eq!(family_of("LFM2.5-8B-A1B.mixed"), "LFM2.5-8B-A1B");
-        assert_eq!(family_of("Qwen4-35B-A3B.nq4-32-q8-plenq4"), "Qwen4-35B-A3B");
-        assert_eq!(family_of("Qwen3-0.6B.q8"), "Qwen3-0.6B");
-        assert_eq!(family_of("Qwen3-0.6B"), "Qwen3-0.6B");
-        assert_eq!(family_of("Supra2.5-Pro-Instruct"), "Supra2.5-Pro-Instruct");
+        let mi = mcf::encode_model_info(&mcf::ModelInfo {
+            model_name: "Inkling-2-Mini".into(),
+            ..mcf::ModelInfo::default()
+        })
+        .expect("encode model_info");
+
+        // Variant 1: arbitrary filename, provenance quant_method wins over filename.
+        let p1 = dir.join("arbitrary-alpha-experiment.mcf");
+        {
+            let mut w = mcf::Writer::new(std::fs::File::create(&p1).expect("create")).expect("w");
+            w.write_section(SectionType::MODEL_INFO, 1, &mi)
+                .expect("model_info");
+            let provenance = serde_json::to_vec(&Provenance {
+                quant_method: Some("custom-recipe-v9".into()),
+                ..Provenance::default()
+            })
+            .expect("provenance json");
+            let aux = mcf::encode_aux_data(&[mcf::AuxEntryRecord {
+                name: mcf::PROVENANCE_ENTRY_NAME.to_string(),
+                kind: mcf::AuxKind::Json,
+                payload: provenance,
+            }])
+            .expect("aux");
+            w.write_section(SectionType::AUX_DATA, 1, &aux)
+                .expect("aux");
+            w.finalise().expect("finalise");
+        }
+
+        // Variant 2: unrelated filename, QUANT_INFO drives multi-method quant summary.
+        let p2 = dir.join("completely-unrelated-name.mcf");
+        {
+            let mut w = mcf::Writer::new(std::fs::File::create(&p2).expect("create")).expect("w");
+            w.write_section(SectionType::MODEL_INFO, 1, &mi)
+                .expect("model_info");
+            let qbytes = mcf::encode_quant_info_section(&[
+                mcf::QuantRecord {
+                    tensor_index: 0,
+                    method: mcf::nq_dtype(32).expect("nq4-32").0 as u8,
+                    domain: 0,
+                    block_size: 32,
+                    super_size: 0,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                },
+                mcf::QuantRecord {
+                    tensor_index: 1,
+                    method: mcf::nq_dtype(32).expect("nq4-32").0 as u8,
+                    domain: 0,
+                    block_size: 32,
+                    super_size: 0,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                },
+                mcf::QuantRecord {
+                    tensor_index: 2,
+                    method: mcf::DType::Q8.0 as u8,
+                    domain: 0,
+                    block_size: 32,
+                    super_size: 0,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                },
+            ])
+            .expect("quant_info");
+            w.write_section(SectionType::QUANT_INFO, 1, &qbytes)
+                .expect("quant");
+            w.finalise().expect("finalise");
+        }
+
+        // Variant 3: unquantised BF16 container with TENSOR_INDEX only.
+        let p3 = dir.join("fake-suffix.k4.mcf");
+        {
+            let mut w = mcf::Writer::new(std::fs::File::create(&p3).expect("create")).expect("w");
+            w.write_section(SectionType::MODEL_INFO, 1, &mi)
+                .expect("model_info");
+            let idx = mcf::encode_tensor_index_section(&[
+                mcf::TensorIndexRecord {
+                    name: "norm.weight".into(),
+                    dtype: DType::F32,
+                    shape: vec![64],
+                    shard_index: 0,
+                    data_off: 0,
+                    data_size: 256,
+                },
+                mcf::TensorIndexRecord {
+                    name: "proj.weight".into(),
+                    dtype: DType::BF16,
+                    shape: vec![64, 64],
+                    shard_index: 0,
+                    data_off: 256,
+                    data_size: 8192,
+                },
+            ])
+            .expect("index");
+            w.write_section(SectionType::TENSOR_INDEX, 1, &idx)
+                .expect("index");
+            w.finalise().expect("finalise");
+        }
+
+        let i1 = describe(&p1);
+        let i2 = describe(&p2);
+        let i3 = describe(&p3);
+        assert_eq!(i1.family, "Inkling-2-Mini");
+        assert_eq!(i2.family, "Inkling-2-Mini");
+        assert_eq!(i3.family, "Inkling-2-Mini");
+        assert_eq!(i1.quant, "custom-recipe-v9");
+        assert_eq!(i2.quant, "nq4-32+q8");
         assert_eq!(
-            family_of("NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"),
-            "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+            i3.quant, "full",
+            "filename .k4 must not spoof container quantisation"
         );
+        assert_eq!(i1.name, "Inkling-2-Mini.custom-recipe-v9");
+        assert_eq!(i2.name, "Inkling-2-Mini.nq4-32+q8");
+        assert_eq!(i3.name, "Inkling-2-Mini");
+
+        let groups = families(vec![i1, i2, i3]);
+        assert_eq!(groups.len(), 1, "all variants share MODEL_INFO family");
+        assert_eq!(groups[0].len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -468,11 +667,11 @@ mod tests {
         assert_eq!(model_name(Path::new("/m/c.bin")), "c.bin");
     }
 
-    fn info(name: &str, size: u64) -> ModelInfo {
+    fn info(name: &str, family: &str, size: u64) -> ModelInfo {
         ModelInfo {
             path: PathBuf::from(format!("/m/{name}.mcf")),
             name: name.to_string(),
-            family: family_of(name).to_string(),
+            family: family.to_string(),
             size,
             ..ModelInfo::default()
         }
@@ -481,10 +680,10 @@ mod tests {
     #[test]
     fn families_group_variants_and_sort_without_case() {
         let models = [
-            info("zeta.k4", 1),
-            info("Alpha", 3),
-            info("zeta", 2),
-            info("beta.q8", 4),
+            info("zeta-quant", "zeta", 1),
+            info("Alpha", "Alpha", 3),
+            info("zeta", "zeta", 2),
+            info("beta-q8", "beta", 4),
         ];
         let names: Vec<Vec<String>> = families(models.into())
             .iter()
@@ -492,13 +691,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [vec!["Alpha"], vec!["beta.q8"], vec!["zeta", "zeta.k4"]]
+            [vec!["Alpha"], vec!["beta-q8"], vec!["zeta", "zeta-quant"]]
         );
     }
 
     #[test]
     fn memory_counts_the_kv_cache_at_the_capped_context() {
-        let mut model = info("m", 1000);
+        let mut model = info("m", "m", 1000);
         model.kv_bytes_per_token = 10;
         model.max_context = 100;
         assert_eq!(model.memory_needed(50), 1500);
@@ -622,5 +821,64 @@ mod tests {
         let regular =
             parse_hf_config(br#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3_moe"}"#);
         assert!(!is_drafter_hf_config(&regular));
+    }
+
+    #[test]
+    fn model_info_role_is_authoritative_for_drafter_status() {
+        let dir = std::env::temp_dir().join(format!("mantle-catalog-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write =
+            |name: &str, role: mcf::ModelRole, arch: Option<mcf::DrafterArch>, hf: &[u8]| {
+                let path = dir.join(name);
+                let mut model_info = mcf::ModelInfo {
+                    model_name: "family".into(),
+                    ..mcf::ModelInfo::default()
+                };
+                model_info.set_model_role(role);
+                if let Some(arch) = arch {
+                    model_info.set_drafter_arch(arch);
+                }
+                let mut writer = mcf::Writer::new(std::fs::File::create(&path).expect("create"))
+                    .expect("writer");
+                writer
+                    .write_section(
+                        SectionType::MODEL_INFO,
+                        1,
+                        &mcf::encode_model_info(&model_info).expect("model info"),
+                    )
+                    .expect("model info section");
+                writer
+                    .write_section(SectionType::HF_CONFIG_JSON, 1, hf)
+                    .expect("hf config");
+                writer.finalise().expect("finalise");
+                path
+            };
+
+        let target = write(
+            "target.mcf",
+            mcf::ModelRole::Target,
+            None,
+            br#"{\"architectures\":[\"DFlash2DraftModel\"],\"model_type\":\"dflash2\"}"#,
+        );
+        let drafter = write(
+            "drafter.mcf",
+            mcf::ModelRole::Drafter,
+            Some(mcf::DrafterArch::DSpine2),
+            br#"{\"architectures\":[\"Qwen3ForCausalLM\"],\"model_type\":\"qwen3\"}"#,
+        );
+
+        assert!(!is_drafter_file(&target));
+        assert!(!describe(&target).is_drafter);
+        assert!(is_drafter_file(&drafter));
+        assert!(describe(&drafter).is_drafter);
+        let file = File::open(&drafter).expect("open");
+        assert_eq!(model_role(&file), Some(mcf::ModelRole::Drafter));
+        assert_eq!(
+            declared_drafter_arch(&file),
+            Some(mcf::DrafterArch::DSpine2)
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

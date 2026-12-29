@@ -3841,7 +3841,8 @@ pub(crate) mod tests {
         let catalog = Arc::new(ModelCatalog::new(
             model_path.parent().map(Path::to_path_buf),
         ));
-        let resolved = catalog.resolve("tiny").expect("resolve tiny");
+        let model_id = crate::catalog::model_name(&model_path);
+        let resolved = catalog.resolve(&model_id).expect("resolve tiny");
         let mut main_opts = stub_opts();
         main_opts.max_context = Some(128);
         let pool = SlotPool::start(
@@ -3861,8 +3862,12 @@ pub(crate) mod tests {
         )
         .expect("slot pool starts");
 
-        let s1 = pool.generate(make_job("aa")).expect("submit 1");
-        let s2 = pool.generate(make_job("bbb")).expect("submit 2");
+        let mut job1 = make_job("aa");
+        job1.model = Some(model_id.clone());
+        let mut job2 = make_job("bbb");
+        job2.model = Some(model_id.clone());
+        let s1 = pool.generate(job1).expect("submit 1");
+        let s2 = pool.generate(job2).expect("submit 2");
 
         let collect = |mut stream: EventStream| async move {
             let mut done = None;
@@ -3882,6 +3887,7 @@ pub(crate) mod tests {
         assert_eq!(o1.backend, "cpu");
         assert_eq!(o2.backend, "cpu");
         let mut single = make_job("aaaa");
+        single.model = Some(model_id.clone());
         single.final_only = true;
         let mut first = pool.generate(single.clone()).unwrap();
         let Some(StreamEvent::Done(cold)) = first.next_event().await else {

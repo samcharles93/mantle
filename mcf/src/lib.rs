@@ -115,8 +115,9 @@ pub use integrity::{
     sha256_hex, verify_container, verify_container_set,
 };
 pub use modelinfo::{
-    Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
-    RopeType, encode_model_info,
+    Arch, DRAFTER_ARCH_EXTRA, DrafterArch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32,
+    MODEL_INFO_VERSION_V1, MODEL_ROLE_EXTRA, ModelInfo, ModelRole, RopeType, decode_model_info,
+    encode_model_info,
 };
 pub use native_experts::{
     MXFP8, NVFP4, NativeExpertLayout, decode_to_bf16 as decode_native_experts_to_bf16,

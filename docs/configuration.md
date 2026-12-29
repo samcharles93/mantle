@@ -11,8 +11,8 @@ and `mantle config set`:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `models_dir` | `~/models/mcf` | Default directory searched for `.mcf` models. |
-| `default_model` | `null` | Model `mantle run` uses when none is specified. |
+| `models_dir` | `~/models/mcf` | Default directory searched for `.mcf` models, including subdirectories up to three levels deep. |
+| `default_model` | `null` | Container-derived model name `mantle run` uses when none is specified. |
 | `temperature` | `null` | Sampling temperature (falls back to the model's defaults when `null`). |
 | `top_k` | `null` | Top-k sampling limit (`null` uses model default). |
 | `top_p` | `null` | Nucleus sampling threshold (`null` uses model default). |

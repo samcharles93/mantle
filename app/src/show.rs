@@ -192,14 +192,14 @@ mod tests {
 
     use super::*;
 
-    fn variant(name: &str, size: u64) -> catalog::ModelInfo {
+    fn variant(name: &str, family: &str, quant: &str, size: u64) -> catalog::ModelInfo {
         catalog::ModelInfo {
             path: PathBuf::from(format!("/m/{name}.mcf")),
             name: name.to_string(),
-            family: catalog::family_of(name).to_string(),
+            family: family.to_string(),
             size,
             arch: "granite".to_string(),
-            quant: catalog::quant_suffix(name).unwrap_or("full").to_string(),
+            quant: quant.to_string(),
             thinks: true,
             max_context: 131072,
             ..catalog::ModelInfo::default()
@@ -208,7 +208,10 @@ mod tests {
 
     #[test]
     fn the_listing_groups_variants_under_their_family_and_marks_the_default() {
-        let models = [variant("g", 3 << 30), variant("g.k4", 1 << 30)];
+        let models = [
+            variant("g", "g", "bf16", 3 << 30),
+            variant("g.k4", "g", "k4", 1 << 30),
+        ];
         let text = render_families(
             &catalog::families(models.into()),
             4096,
@@ -228,17 +231,46 @@ mod tests {
     }
 
     #[test]
-    fn quant_method_names_the_family() {
-        let dir = std::env::var_os("MANTLE_MCF_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/work/models/mcf"));
-        let path = dir.join("Qwen3-0.6B.k4.mcf");
-        if !path.exists() {
-            mantle_testkit::skip!("skip: {} not present", path.display());
-            return;
+    fn quant_method_reads_container_quant_info_and_arch() {
+        let dir = std::env::temp_dir().join(format!("mantle-show-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("arbitrary-name.mcf");
+        {
+            let mut w = mcf::Writer::new(std::fs::File::create(&path).expect("create")).expect("w");
+            let mi = mcf::encode_model_info(&mcf::ModelInfo {
+                model_name: "Qwen3-0.6B".into(),
+                ..mcf::ModelInfo::default()
+            })
+            .expect("model_info");
+            w.write_section(SectionType::MODEL_INFO, 1, &mi)
+                .expect("model_info");
+            w.write_section(
+                SectionType::HF_CONFIG_JSON,
+                1,
+                br#"{"model_type":"qwen3","num_hidden_layers":28,"hidden_size":1024}"#,
+            )
+            .expect("hf_cfg");
+            let qbytes = mcf::encode_quant_info_section(&[mcf::QuantRecord {
+                tensor_index: 0,
+                method: mcf::DType::K4.0 as u8,
+                domain: 0,
+                block_size: mcf::QUANT_BLOCK_SIZE as u16,
+                super_size: mcf::QUANT_SUPER_SIZE as u16,
+                min_clip: 0.0,
+                max_clip: 0.0,
+            }])
+            .expect("quant");
+            w.write_section(SectionType::QUANT_INFO, 1, &qbytes)
+                .expect("quant");
+            w.finalise().expect("finalise");
         }
         let file = File::open(&path).expect("open");
         assert_eq!(catalog::quant_method(&file).as_deref(), Some("k4"));
-        assert_eq!(catalog::describe(&path).arch, "qwen3");
+        let info = catalog::describe(&path);
+        assert_eq!(info.arch, "qwen3");
+        assert_eq!(info.family, "Qwen3-0.6B");
+        assert_eq!(info.quant, "k4");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

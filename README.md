@@ -49,7 +49,7 @@ mantle run granite-4.2-3b.k4 --continue "And then?"   # carry on the last conver
 mantle run -m LFM3-1.7B -m LFM3-1.7B.k4 "Explain KV caches"   # same prompt, both models, a table
 ```
 
-A model is named by its file name without `.mcf`, the start of one, or a path. Pass `--models-path <dir>` to override `models_dir` for one command, and `--cache-type q8` (`-ct q8`) for half-size 8-bit KV cache on CUDA.
+A model is named by its container metadata (`MODEL_INFO` model name plus the quantisation recorded in `QuantInfo`/`provenance.v1`), the start of one, or a path. Containers without `MODEL_INFO` fall back to the file name without `.mcf`. Pass `--models-path <dir>` to override `models_dir` for one command, and `--cache-type q8` (`-ct q8`) for half-size 8-bit KV cache on CUDA.
 When a name matches several files, a terminal shows a menu with each file's
 size, quantisation and whether it fits in memory; a script gets exit status 2
 and the list. `default_model` in the config file is used when no model is given
