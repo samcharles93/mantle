@@ -1377,6 +1377,16 @@ fn dflash2_inkling2_loop_after_correction_softcap_parity() {
                 .expect("sidecar")
                 .speculator()
                 .tokens,
+            3,
+            "host-offloaded MoE targets cap auto sidecar draft tokens to 3"
+        );
+        dev.set_sidecar_draft_tokens(Some(7))
+            .expect("explicit sidecar draft tokens override");
+        assert_eq!(
+            Model::speculative_draft(&mut dev)
+                .expect("sidecar")
+                .speculator()
+                .tokens,
             7
         );
 
