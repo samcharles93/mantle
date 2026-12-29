@@ -152,16 +152,12 @@ pub fn load_tokenizer_source(
     Err(TokenizerSourceError::MissingTokenizer)
 }
 
-#[cfg(all(test, feature = "full-parity"))]
+#[cfg(test)]
+#[cfg(feature = "full-parity")]
 mod tests {
     use super::*;
     use crate::Tokenizer;
-
-    fn model_dir() -> PathBuf {
-        std::env::var_os("MANTLE_MCF_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/work/models/mcf"))
-    }
+    use mantle_testkit::model_dir;
 
     #[test]
     fn loads_sections_and_builds_a_tokenizer() {
