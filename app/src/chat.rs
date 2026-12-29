@@ -1557,6 +1557,7 @@ mod tests {
 
     /// A scripted conversation: two messages, a retry and an unknown command,
     /// saved after each reply in the `--messages-json` format.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn a_scripted_conversation_saves_each_exchange() {
         let Some(model) = crate::turn::tests::small_model() else {

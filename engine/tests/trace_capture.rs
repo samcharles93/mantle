@@ -1,5 +1,7 @@
 //! Gate for the per-token trace sink: `Model::forward_token_with_trace` and
 //! [`TraceSink`].
+
+#![cfg(feature = "full-parity")]
 //!
 //! One recorded forward of `Qwen3-0.6B.k4.mcf` has to satisfy the residual
 //! identity the forward pass itself performs, once per layer:

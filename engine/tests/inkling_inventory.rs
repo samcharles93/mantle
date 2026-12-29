@@ -136,6 +136,7 @@ fn check_shapes(
     }
 }
 
+#[cfg(feature = "full-parity")]
 fn published_checkpoint() -> PathBuf {
     std::env::var_os("MANTLE_INKLING_DIR")
         .map(PathBuf::from)
@@ -145,6 +146,7 @@ fn published_checkpoint() -> PathBuf {
 /// The published 20 GB checkpoint, where `config.json` uses the HF aliases and
 /// nests the loop topology. Catches config-parsing drift that the tiny model
 /// cannot: it is flat and complete, so it never exercised the aliases.
+#[cfg(feature = "full-parity")]
 #[test]
 fn published_checkpoint_matches_the_inventory_exactly() {
     let dir = published_checkpoint();

@@ -152,7 +152,7 @@ pub fn load_tokenizer_source(
     Err(TokenizerSourceError::MissingTokenizer)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-parity"))]
 mod tests {
     use super::*;
     use crate::Tokenizer;

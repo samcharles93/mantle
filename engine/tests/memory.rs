@@ -8,6 +8,8 @@
 //!
 //! Linux only: the measurement is `/proc/self/status` `RssAnon`.
 
+#![cfg(feature = "full-parity")]
+
 use std::ffi::OsStr;
 use std::process::Command;
 

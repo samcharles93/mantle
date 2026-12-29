@@ -9,9 +9,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(feature = "full-parity")]
 use mantle_testkit::model_dir;
 
+#[cfg(feature = "full-parity")]
 const EMBEDDING: &str = "model.embed_tokens.weight";
+#[cfg(feature = "full-parity")]
 const IN_PROJ: &str = "model.layers.0.mamba.in_proj.weight";
 /// Positions scored; `compare --max-tokens` counts the extra input token.
 const POSITIONS: usize = 6;
@@ -42,6 +45,7 @@ fn read_json(path: &Path) -> serde_json::Value {
 }
 
 /// `compare`'s mean KL and top-1 for the source with only `tensor` at `method`.
+#[cfg(feature = "full-parity")]
 fn container_score(
     dir: &Path,
     model: &Path,
@@ -73,6 +77,7 @@ fn container_score(
     )
 }
 
+#[cfg(feature = "full-parity")]
 #[test]
 fn kl_scores_equal_compare_on_a_one_tensor_container() {
     let model = model_dir().join("Falcon-H1-Tiny-90M-Instruct.mcf");

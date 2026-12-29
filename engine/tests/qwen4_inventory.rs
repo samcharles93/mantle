@@ -94,6 +94,7 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
 /// The published checkpoint: its config writes the attention layers as
 /// `full_attention`, carries `eos_token_id` as a number and leaves `seed` out.
 /// Opening the directory reads only the shard headers.
+#[cfg(feature = "full-parity")]
 #[test]
 fn published_checkpoint_matches_the_inventory_exactly() {
     let dir = std::env::var_os("MANTLE_QWEN4_DIR")

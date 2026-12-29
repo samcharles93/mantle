@@ -177,6 +177,7 @@ fn the_loader_builds_the_block_only_when_asked() {
 /// streams of `4 x 2048`, a rank-256 mixer, 256 experts), so a shape rule that
 /// only holds at the fixture's scale fails here. Skips when the checkpoint is
 /// absent.
+#[cfg(feature = "full-parity")]
 #[test]
 fn the_published_container_carries_the_block_the_spec_describes() {
     let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string());

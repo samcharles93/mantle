@@ -6381,6 +6381,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[cfg(feature = "full-parity")]
     fn model_dir() -> PathBuf {
         PathBuf::from(std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into()))
     }
@@ -6445,6 +6446,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full-parity")]
     fn load(file: &str) -> Option<Instance> {
         let path = model_dir().join(file);
         if !path.exists() {
@@ -6537,6 +6539,7 @@ mod tests {
             .expect("a separate head is what an untied config wants");
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn loads_qwen3_bf16_dense_tensors() {
         let Some(instance) = load("Qwen3-0.6B.mcf") else {
@@ -6562,6 +6565,7 @@ mod tests {
         assert!(wq.packed4().is_none());
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn qwen3_k4_builds_packed4_but_not_int8_caches() {
         // The eight-row repack is a load-time cache for the AVX2 kernels and is
@@ -6614,6 +6618,7 @@ mod tests {
         assert!(instance.output.quant_cache().is_none());
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn missing_tensor_error_names_the_tensor() {
         let Some(instance) = load("Qwen3-0.6B.mcf") else {

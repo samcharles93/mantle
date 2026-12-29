@@ -5,6 +5,9 @@ version = "1.6.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# Model-corpus tokenizer parity tests (needs /work/models).
+full-parity = []
 
 [dependencies]
 mcf = { path = "../mcf" }

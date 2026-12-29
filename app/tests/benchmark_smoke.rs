@@ -2,9 +2,11 @@
 //! and one measured run, then the table and its average. Skips, with a named
 //! reason, when the model is absent.
 
+#[cfg(feature = "full-parity")]
 use mantle_testkit::model_dir;
 use std::process::Command;
 
+#[cfg(feature = "full-parity")]
 #[test]
 fn benchmark_reports_one_run() {
     let model = model_dir().join("Qwen3-0.6B.k4.mcf");

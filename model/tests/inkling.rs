@@ -4,10 +4,14 @@
 //! shape can express. The checkpoint test skips when the published config is
 //! absent.
 
+#[cfg(feature = "full-parity")]
 use std::path::PathBuf;
 
-use mantle_model::{HFConfig, detect_arch, load_hf_config_bytes};
+#[cfg(feature = "full-parity")]
+use mantle_model::load_hf_config_bytes;
+use mantle_model::{HFConfig, detect_arch};
 
+#[cfg(feature = "full-parity")]
 fn checkpoint() -> PathBuf {
     std::env::var_os("MANTLE_INKLING_DIR")
         .map(PathBuf::from)
@@ -44,6 +48,7 @@ fn detection_exempts_inkling_from_the_moe_gate() {
     );
 }
 
+#[cfg(feature = "full-parity")]
 #[test]
 fn published_config_detects_and_parses() {
     let path = checkpoint().join("config.json");

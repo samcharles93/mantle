@@ -8,6 +8,8 @@
 //!
 //! Skips when the checkpoint directory is absent.
 
+#![cfg(feature = "full-parity")]
+
 use std::path::PathBuf;
 
 use mantle_tokenizer::Tokenizer;

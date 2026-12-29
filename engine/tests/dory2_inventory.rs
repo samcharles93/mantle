@@ -1,6 +1,7 @@
 //! Dory 2.0 (`dory2`) configs resolve through the shared loader, validate
 //! against the tensor inventory, and load cleanly when complete.
 
+#[cfg(feature = "full-parity")]
 use std::path::Path;
 
 use mantle_engine::loader::{
@@ -130,6 +131,7 @@ fn loader_rejects_incomplete_dory2_container_via_inventory() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(feature = "full-parity")]
 #[test]
 fn real_bf16_checkpoint_loads_and_exposes_all_2d_weight_slots() {
     let path = Path::new("/work/models/mcf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.mcf");

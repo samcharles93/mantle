@@ -15,6 +15,8 @@
 //! Then read the diff: a hash change belongs in the same commit as the change
 //! that caused it, with the numeric contract stated in `DECISIONS.md`.
 
+#![cfg(feature = "full-parity")]
+
 use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::Model;

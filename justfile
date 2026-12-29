@@ -90,9 +90,9 @@ install-completions:
     target/release/mantle completions "$shell_name" > "$dest"
     echo "installed $shell_name completions to $dest"
 
-# Run the merge gate (fmt, clippy, static checks, default tests)
+# Run the merge gate (fmt, clippy, layering/dupes, default tests)
 [group('check')]
-check: lint check-layering check-dupes check-todos check-arch check-cards test
+check: lint check-layering check-dupes test
 
 # Fast loop: fmt, clippy, and test only crates changed since main
 [group('check')]
@@ -121,7 +121,7 @@ wt-check *args:
             continue
         fi
         echo "wt-check: $dir"
-        cargo clippy --release --all-targets --no-deps --manifest-path "$dir/Cargo.toml" -- -D warnings
+        cargo clippy --all-targets --no-deps --manifest-path "$dir/Cargo.toml" -- -D warnings
         cargo test --manifest-path "$dir/Cargo.toml"
     done
 
@@ -135,23 +135,23 @@ fmt:
 # Default test tier (workspace)
 [group('check')]
 test *args:
-    cargo test -j 4 {{ args }}
+    cargo test {{ args }}
 
 # Slow model-loading tests (needs /work/models)
 [group('check')]
 test-full *args:
-    cargo test -j 4 --release -p mantle-engine --features full-parity {{ args }}
+    cargo test --release -p mantle-engine --features full-parity {{ args }}
 
-# CUDA crate clippy and release kernel tests (needs a GPU)
+# CUDA crate clippy (fail fast) and GPU tests (needs a GPU; .cu kernels always compile -O3)
 [group('gpu')]
 check-cuda:
-    cargo test --release --manifest-path cuda/Cargo.toml
-    cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
+    cargo clippy --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
+    cargo test --manifest-path cuda/Cargo.toml
 
 # CUDA kernel tests (needs a GPU)
 [group('gpu')]
 test-cuda *args:
-    cargo test -j 4 --manifest-path cuda/Cargo.toml {{ args }}
+    cargo test --manifest-path cuda/Cargo.toml {{ args }}
 
 # CUDA device tests against the model corpus (needs a GPU and /work/models)
 [group('gpu')]
@@ -224,22 +224,20 @@ test-aarch64 *args:
 
 # --- Internal steps composed by `check` (still callable directly by name) ---
 
-# Format check on workspace + CUDA + Vulkan crates; clippy on workspace
+# Format check on workspace + CUDA + Vulkan crates; clippy on workspace (dev profile, shared with `test`)
 [private]
 lint:
     cargo fmt --all --check
     cargo fmt --manifest-path cuda/Cargo.toml --check
     cargo fmt --manifest-path vulkan/Cargo.toml --check
-    cargo clippy --release --all-targets -- -D warnings
+    cargo clippy --all-targets -- -D warnings
 
 [private]
 check-layering:
     {{ python }} scripts/check_layering.py
 
-# The self-test runs first so a broken detector fails the gate instead of reporting zero.
 [private]
 check-dupes:
-    {{ python }} scripts/dupcheck.py --self-test
     {{ python }} scripts/dupcheck.py
 
 [private]

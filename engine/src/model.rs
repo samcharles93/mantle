@@ -1138,10 +1138,12 @@ pub fn element_size(dtype: DType) -> Option<usize> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "full-parity")]
     fn model_dir() -> String {
         std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string())
     }
 
+    #[cfg(feature = "full-parity")]
     fn open(name: &str) -> Option<ModelFile> {
         let path = Path::new(&model_dir()).join(name);
         if !path.exists() {
@@ -1150,6 +1152,7 @@ mod tests {
         Some(ModelFile::map(&path).expect("map model"))
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn maps_qwen3_bf16_tensor_table() {
         let Some(model) = open("Qwen3-0.6B.mcf") else {
@@ -1164,6 +1167,7 @@ mod tests {
         assert_eq!(mat.bytes.len(), 151936 * 1024 * 2);
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn maps_quantized_tensor_table() {
         let Some(model) = open("Qwen3-0.6B.k4.mcf") else {
@@ -1178,6 +1182,7 @@ mod tests {
         assert_eq!(element_size(w.dtype), None);
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn mat_view_shares_the_mapping() {
         let Some(model) = open("Qwen3-0.6B.mcf") else {
@@ -1193,6 +1198,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn reads_norm_vector_in_each_float_dtype() {
         let Some(model) = open("Qwen3-0.6B.mcf") else {
@@ -1204,6 +1210,7 @@ mod tests {
         assert!(norm.iter().any(|&v| v != 0.0));
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn row_slices_share_the_mapping() {
         let Some(model) = open("Qwen3-0.6B.mcf") else {
@@ -1229,6 +1236,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn quantized_view_is_zero_copy() {
         let Some(model) = open("Qwen3-0.6B.k4.mcf") else {
@@ -1245,6 +1253,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn mapped_and_file_backed_reads_agree() {
         let path = Path::new(&model_dir()).join("Qwen3-0.6B.mcf");
