@@ -26,7 +26,8 @@ pub(crate) struct ResolvedModel {
 #[derive(Clone, Debug)]
 pub(crate) struct ModelCatalog {
     models_dir: Option<PathBuf>,
-    explicit: BTreeMap<String, PathBuf>,
+    // Lowercase ID -> (canonical ID, path).
+    explicit: BTreeMap<String, (String, PathBuf)>,
     aliases: BTreeMap<String, (String, PathBuf)>,
 }
 
@@ -40,10 +41,12 @@ impl ModelCatalog {
     }
 
     /// Registers a model resolved from startup CLI flags (`--model` /
-    /// `--decide-model`) under its canonical filename stem.
+    /// `--decide-model`) under its directory-qualified ID inside the models
+    /// directory, or its container model name when it lives elsewhere.
     pub(crate) fn register_startup_model(&mut self, path: &Path) -> String {
-        let id = catalog::model_name(path);
-        self.explicit.insert(id.clone(), path.to_path_buf());
+        let id = self.canonical_id(path);
+        self.explicit
+            .insert(id.to_ascii_lowercase(), (id.clone(), path.to_path_buf()));
         id
     }
 
@@ -65,37 +68,43 @@ impl ModelCatalog {
         })
     }
 
+    fn canonical_id(&self, path: &Path) -> String {
+        self.models_dir
+            .as_deref()
+            .and_then(|dir| relative_model_id(dir, path))
+            .unwrap_or_else(|| catalog::model_name(path))
+    }
+
     // Keep discovery live without opening every container for every request.
-    fn paths(&self) -> BTreeMap<String, PathBuf> {
+    fn entries(&self) -> BTreeMap<String, (String, PathBuf)> {
         let mut by_key = BTreeMap::new();
         if let Some(dir) = &self.models_dir
             && let Ok(files) = paths::discover_mcf_models(dir)
         {
             for path in files {
-                by_key.insert(catalog::model_name(&path).to_ascii_lowercase(), path);
+                let id =
+                    relative_model_id(dir, &path).unwrap_or_else(|| catalog::model_name(&path));
+                by_key.entry(id.to_ascii_lowercase()).or_insert((id, path));
             }
         }
-        for (id, path) in &self.explicit {
-            by_key
-                .entry(id.to_ascii_lowercase())
-                .or_insert_with(|| path.clone());
+        for (key, entry) in &self.explicit {
+            by_key.entry(key.clone()).or_insert_with(|| entry.clone());
         }
         by_key
     }
 
     fn is_explicit_id(&self, id: &str) -> bool {
-        self.explicit
-            .keys()
-            .any(|explicit| explicit.eq_ignore_ascii_case(id))
+        self.explicit.contains_key(&id.to_ascii_lowercase())
     }
 
     pub(crate) fn list(&self) -> Vec<ModelInfo> {
         let mut entries = BTreeMap::new();
-        for (key, path) in self.paths() {
-            let info = catalog::describe(&path);
-            if info.is_drafter && !self.is_explicit_id(&info.name) {
+        for (key, (id, path)) in self.entries() {
+            let mut info = catalog::describe(&path);
+            if info.is_drafter && !self.is_explicit_id(&id) {
                 continue;
             }
+            info.name = id;
             entries.insert(key, info);
         }
         for (key, (alias_id, path)) in &self.aliases {
@@ -107,9 +116,11 @@ impl ModelCatalog {
     }
 
     /// Resolves an HTTP-supplied model ID strictly against discovered `.mcf`
-    /// files, explicit startup models, and configured aliases. Rejects path
-    /// separators and `..` with `400`, and rejects standalone draft `.mcf`
-    /// files so HTTP clients cannot accidentally load drafters directly.
+    /// files, explicit startup models, and configured aliases. Directory
+    /// components may select models in subdirectories of `models_dir`; `.`,
+    /// `..`, backslashes, and absolute paths with `/` are rejected with `400`.
+    /// Standalone draft `.mcf` files are rejected so HTTP clients cannot
+    /// accidentally load drafters directly.
     pub(crate) fn resolve(&self, requested: &str) -> Result<ResolvedModel, ApiError> {
         let clean = validate_model_id(requested)?;
         let key = model_stem(clean).to_ascii_lowercase();
@@ -119,23 +130,84 @@ impl ModelCatalog {
                 path: path.clone(),
             });
         }
-        if let Some(path) = self.paths().remove(&key) {
-            let id = catalog::model_name(&path);
-            if !self.is_explicit_id(&id) && catalog::is_drafter_file(&path) {
-                return Err(ApiError::invalid_request(
-                    "invalid_model_id",
-                    format!(
-                        "{id} is a draft model and cannot be served standalone; attach it via draft_model in config.yaml or --draft-model"
-                    ),
-                ));
+        let entries = self.entries();
+        let found = match entries.get(&key) {
+            Some(found) => Some(found.clone()),
+            None if key.contains('/') => None,
+            None => {
+                let matches: Vec<(String, PathBuf)> = entries
+                    .values()
+                    .filter(|(id, path)| bare_name_matches(id, path, &key))
+                    .cloned()
+                    .collect();
+                match matches.len() {
+                    0 => None,
+                    1 => matches.into_iter().next(),
+                    _ => {
+                        let ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
+                        return Err(ApiError::invalid_request(
+                            "ambiguous_model_id",
+                            format!(
+                                "model id {clean:?} matches several models; use one of: {}",
+                                ids.join(", ")
+                            ),
+                        ));
+                    }
+                }
             }
-            return Ok(ResolvedModel { id, path });
+        };
+        let Some((id, path)) = found else {
+            return Err(ApiError::not_found(
+                "model_not_found",
+                format!("model not found: {clean}"),
+            ));
+        };
+        if !self.is_explicit_id(&id) && catalog::is_drafter_file(&path) {
+            return Err(ApiError::invalid_request(
+                "invalid_model_id",
+                format!(
+                    "{id} is a draft model and cannot be served standalone; attach it via draft_model in config.yaml or --draft-model"
+                ),
+            ));
         }
-        Err(ApiError::not_found(
-            "model_not_found",
-            format!("model not found: {clean}"),
-        ))
+        Ok(ResolvedModel { id, path })
     }
+}
+
+/// Directory-qualified model ID (`dir/sub/file.q8`) relative to `models_dir`,
+/// with the `.mcf` extension removed from the file name.
+fn relative_model_id(dir: &Path, path: &Path) -> Option<String> {
+    if let Ok(relative) = path.strip_prefix(dir) {
+        return model_id_from_relative(relative);
+    }
+    let dir = dir.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    model_id_from_relative(path.strip_prefix(&dir).ok()?)
+}
+
+fn model_id_from_relative(relative: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned());
+            }
+            _ => return None,
+        }
+    }
+    let file_name = parts.pop()?;
+    let stem = model_stem(&file_name);
+    if stem.is_empty() {
+        return None;
+    }
+    parts.push(stem.to_string());
+    Some(parts.join("/"))
+}
+
+fn bare_name_matches(id: &str, path: &Path, wanted: &str) -> bool {
+    let leaf = id.rsplit_once('/').map_or(id, |(_, leaf)| leaf);
+    leaf.eq_ignore_ascii_case(wanted) || catalog::model_name(path).eq_ignore_ascii_case(wanted)
 }
 
 pub(super) fn model_stem(name: &str) -> &str {
@@ -145,20 +217,26 @@ pub(super) fn model_stem(name: &str) -> &str {
     }
 }
 
-/// Rejects empty strings, path separators (`/`, `\`), NUL bytes, `.`, and `..`.
+/// Rejects empty strings, absolute paths, backslashes, NUL bytes, `.`/`..`
+/// components, and `..` substrings. Relative `/`-separated paths are allowed.
 pub(crate) fn validate_model_id(raw: &str) -> Result<&str, ApiError> {
     let trimmed = raw.trim();
+    let invalid =
+        || ApiError::invalid_request("invalid_model_id", format!("invalid model id: {raw:?}"));
     if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed.contains('/')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed.contains('\0')
     {
-        return Err(ApiError::invalid_request(
-            "invalid_model_id",
-            format!("invalid model id: {raw:?}"),
-        ));
+        return Err(invalid());
+    }
+    if trimmed
+        .split('/')
+        .any(|component| component.is_empty() || component == ".")
+    {
+        return Err(invalid());
     }
     Ok(trimmed)
 }
@@ -290,7 +368,11 @@ mod tests {
             ".",
             "..",
             "../secret",
-            "a/b",
+            "a//b",
+            "a/",
+            "/a",
+            "a/./b",
+            "a/../b",
             "a\\b",
             "/etc/passwd",
             "model\0name",
@@ -299,6 +381,10 @@ mod tests {
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
             assert_eq!(err.code, "invalid_model_id", "{bad}");
         }
+        assert_eq!(
+            validate_model_id("Qwen4-35B-A3B/Qwen4-35B-A3B.q8").expect("relative id"),
+            "Qwen4-35B-A3B/Qwen4-35B-A3B.q8"
+        );
     }
 
     #[test]
@@ -325,6 +411,83 @@ mod tests {
         assert_eq!(traversal.status, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_qualified_ids_keep_same_named_files_distinct() {
+        let dir = temp_models_dir("nested", &["root.q8"]);
+        for rel in [
+            "Qwen4-35B-A3B/Qwen4-35B-A3B.q8.mcf",
+            "family-a/model.q8.mcf",
+            "family-b/model.q8.mcf",
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, b"stub").expect("write");
+        }
+        let catalog = ModelCatalog::new(Some(dir.clone()));
+
+        let ids: Vec<String> = catalog.list().into_iter().map(|m| m.name).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "family-a/model.q8".to_string(),
+                "family-b/model.q8".to_string(),
+                "Qwen4-35B-A3B/Qwen4-35B-A3B.q8".to_string(),
+                "root.q8".to_string(),
+            ]
+        );
+
+        let a = catalog.resolve("family-a/model.q8").expect("a");
+        assert_eq!(a.id, "family-a/model.q8");
+        assert_eq!(a.path, dir.join("family-a/model.q8.mcf"));
+        let b = catalog.resolve("FAMILY-B/MODEL.Q8.MCF").expect("b");
+        assert_eq!(b.id, "family-b/model.q8");
+        assert_eq!(b.path, dir.join("family-b/model.q8.mcf"));
+        let qwen = catalog
+            .resolve("Qwen4-35B-A3B/Qwen4-35B-A3B.q8")
+            .expect("qwen");
+        assert_eq!(qwen.path, dir.join("Qwen4-35B-A3B/Qwen4-35B-A3B.q8.mcf"));
+
+        let ambiguous = catalog.resolve("model.q8").expect_err("ambiguous");
+        assert_eq!(ambiguous.status, StatusCode::BAD_REQUEST);
+        assert_eq!(ambiguous.code, "ambiguous_model_id");
+        assert!(
+            ambiguous.message.contains("family-a/model.q8"),
+            "{}",
+            ambiguous.message
+        );
+        assert!(
+            ambiguous.message.contains("family-b/model.q8"),
+            "{}",
+            ambiguous.message
+        );
+
+        assert_eq!(catalog.resolve("root.q8").expect("root").id, "root.q8");
+        assert_eq!(
+            catalog.resolve("ROOT.Q8.MCF").expect("root with ext").id,
+            "root.q8"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_models_use_directory_qualified_ids_inside_models_dir() {
+        let dir = temp_models_dir("startup", &[]);
+        let nested = dir.join("family/model.q8.mcf");
+        std::fs::create_dir_all(nested.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&nested, b"stub").expect("write");
+        let mut catalog = ModelCatalog::new(Some(dir.clone()));
+        assert_eq!(catalog.register_startup_model(&nested), "family/model.q8");
+        let listed: Vec<String> = catalog.list().into_iter().map(|m| m.name).collect();
+        assert_eq!(listed, vec!["family/model.q8".to_string()]);
+
+        let outside = temp_models_dir("startup-outside", &["external.q8"]);
+        let external_path = outside.join("external.q8.mcf");
+        let id = catalog.register_startup_model(&external_path);
+        assert_eq!(id, "external.q8");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

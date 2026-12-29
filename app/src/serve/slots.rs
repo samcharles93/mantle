@@ -2167,7 +2167,9 @@ pub(crate) struct SlotPoolConfig {
 }
 
 fn resolve_for_model<'a, T>(target: &ResolvedModel, map: &'a BTreeMap<String, T>) -> Option<&'a T> {
-    map.get(&target.id.to_ascii_lowercase()).or_else(|| {
+    let id = target.id.to_ascii_lowercase();
+    let leaf = id.rsplit('/').next().unwrap_or(&id);
+    map.get(&id).or_else(|| map.get(leaf)).or_else(|| {
         let stem = crate::catalog::model_name(&target.path).to_ascii_lowercase();
         map.get(&stem)
     })
@@ -2330,7 +2332,17 @@ impl SlotPool {
 
     pub(crate) fn draft_model_for(&self, model_id: &str) -> Option<String> {
         let key = super::models::model_stem(model_id.trim()).to_ascii_lowercase();
-        let opts = self.model_opts.get(&key).unwrap_or(&self.default_opts);
+        let leaf = key.rsplit('/').next().unwrap_or(&key);
+        let opts = self
+            .model_opts
+            .get(&key)
+            .or_else(|| self.model_opts.get(leaf))
+            .or_else(|| {
+                let resolved = self.catalog.resolve(&key).ok()?;
+                let name = crate::catalog::model_name(&resolved.path).to_ascii_lowercase();
+                self.model_opts.get(&name)
+            })
+            .unwrap_or(&self.default_opts);
         opts.draft_model.as_deref().map(crate::catalog::model_name)
     }
 

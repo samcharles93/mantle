@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::skip_dirs::{SKIP_DIRS, is_skipped_dir};
 use crate::template::Value;
 use crate::tools::ToolResult;
 
@@ -38,9 +39,6 @@ pub const DEFAULT_LS_LIMIT: usize = 500;
 pub const DEFAULT_BASH_TIMEOUT_SECS: usize = 30;
 /// Maximum allowed timeout for `bash` commands (seconds).
 pub const MAX_BASH_TIMEOUT_SECS: usize = 300;
-
-/// Directories skipped by default during recursive traversal (`find` and fallback `grep`).
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 
 /// Reads a text file with optional 1-indexed `offset` and `limit`.
 pub fn read(workdir: &Path, args: Option<&Value>) -> ToolResult {
@@ -414,7 +412,7 @@ struct FindContext<'a> {
 }
 
 fn should_skip_dir(dir_name: &str, norm_pattern: &str, root: &Path) -> bool {
-    if !SKIP_DIRS.contains(&dir_name) {
+    if !is_skipped_dir(dir_name) {
         return false;
     }
     let mentioned_in_pattern = norm_pattern.split('/').any(|seg| seg == dir_name);
@@ -598,6 +596,39 @@ impl GrepOutput {
     }
 }
 
+fn escape_rg_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn grep_skip_globs(rg_target: &Path) -> Vec<String> {
+    let base = if rg_target == Path::new(".") {
+        String::new()
+    } else {
+        rg_target
+            .components()
+            .map(|component| escape_rg_glob(&component.as_os_str().to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    SKIP_DIRS
+        .iter()
+        .map(|dir| {
+            if base.is_empty() {
+                format!("!**/{dir}/**")
+            } else {
+                format!("!{base}/**/{dir}/**")
+            }
+        })
+        .collect()
+}
+
 /// Returns `None` only when `rg` is not installed on `PATH`.
 fn grep_with_rg(opts: &GrepOptions<'_>) -> Option<ToolResult> {
     let rg_target: &Path = if opts.target == opts.workdir {
@@ -624,6 +655,9 @@ fn grep_with_rg(opts: &GrepOptions<'_>) -> Option<ToolResult> {
         cmd.arg("-C").arg(opts.context.to_string());
     }
     if let Some(glob) = opts.glob {
+        cmd.arg("-g").arg(glob);
+    }
+    for glob in grep_skip_globs(rg_target) {
         cmd.arg("-g").arg(glob);
     }
     cmd.arg("--").arg(opts.pattern).arg(rg_target);
@@ -1076,7 +1110,7 @@ fn walk_grep(
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if ft.is_dir() {
-            if SKIP_DIRS.contains(&name.as_str()) || ft.is_symlink() {
+            if is_skipped_dir(&name) || ft.is_symlink() {
                 continue;
             }
             if let Ok(child) = fs::read_dir(&path) {
@@ -2030,6 +2064,74 @@ mod tests {
 
         let all = find(&dir, Some(&obj(&[("pattern", Value::String("*".into()))])));
         assert!(!all.output.contains(".git"), "{}", all.output);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_and_grep_skip_build_and_virtualenv_directories() {
+        let dir = temp_workspace("skip-dirs");
+        for skipped in crate::skip_dirs::SKIP_DIRS {
+            let skipped_dir = dir.join(skipped);
+            fs::create_dir_all(&skipped_dir).expect("mkdir skipped");
+            fs::write(skipped_dir.join("needle.txt"), "needle\n").expect("write skipped");
+        }
+        fs::write(dir.join("root.txt"), "needle\n").expect("write root");
+
+        let found = find(
+            &dir,
+            Some(&obj(&[("pattern", Value::String("*.txt".into()))])),
+        );
+        assert!(!found.is_error, "{}", found.output);
+        assert_eq!(found.output, "root.txt");
+
+        let named = find(
+            &dir,
+            Some(&obj(&[("pattern", Value::String("vendor/*".into()))])),
+        );
+        assert!(!named.is_error, "{}", named.output);
+        assert_eq!(named.output, "vendor/needle.txt");
+
+        let via_rg = grep(
+            &dir,
+            Some(&obj(&[("pattern", Value::String("needle".into()))])),
+        );
+        assert!(!via_rg.is_error, "{}", via_rg.output);
+        assert!(
+            via_rg.output.contains("root.txt:1:needle"),
+            "{}",
+            via_rg.output
+        );
+        for skipped in crate::skip_dirs::SKIP_DIRS {
+            assert!(
+                !via_rg.output.contains(&format!("{skipped}/")),
+                "rg searched {skipped}: {}",
+                via_rg.output
+            );
+        }
+
+        let fallback = grep_fallback(&GrepOptions {
+            pattern: "needle",
+            target: &dir,
+            workdir: &dir,
+            glob: None,
+            ignore_case: false,
+            literal: true,
+            context: 0,
+            limit: 10,
+        });
+        assert!(!fallback.is_error, "{}", fallback.output);
+        assert!(
+            fallback.output.contains("root.txt:1:needle"),
+            "{}",
+            fallback.output
+        );
+        for skipped in crate::skip_dirs::SKIP_DIRS {
+            assert!(
+                !fallback.output.contains(&format!("{skipped}/")),
+                "fallback searched {skipped}: {}",
+                fallback.output
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

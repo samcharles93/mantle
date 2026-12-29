@@ -1234,24 +1234,16 @@ fn write_processor_config(
     Ok(())
 }
 
-/// Subdirectories some checkpoints keep a Hugging Face tokenizer in when their
-/// primary tokenizer is something else (Qwen4 ships tiktoken ranks plus
-/// remote code at the top level and `tokenizer.json` here).
-const TOKENIZER_FALLBACK_DIRS: &[&str] = &["tokenizer-compat"];
-
-/// The directory the tokenizer files come from. The fallback is taken as a
-/// whole, config and template included, because a top-level config written
-/// for a different tokenizer would not match its vocabulary. Explicit paths
-/// still win file by file.
+/// The directory the tokenizer files come from: the input directory, its
+/// preferred fallback directory, or a unique immediate subdirectory that holds
+/// a `tokenizer.json`. The fallback is taken as a whole, config and template
+/// included, because a top-level config written for a different tokenizer
+/// would not match its vocabulary. Explicit paths still win file by file.
 fn tokenizer_dir(input: &Path, res: &Resources) -> PathBuf {
-    if res.tokenizer_json.is_some() || input.join("tokenizer.json").exists() {
+    if res.tokenizer_json.is_some() {
         return input.to_path_buf();
     }
-    TOKENIZER_FALLBACK_DIRS
-        .iter()
-        .map(|dir| input.join(dir))
-        .find(|dir| dir.join("tokenizer.json").is_file())
-        .unwrap_or_else(|| input.to_path_buf())
+    crate::companion::tokenizer_dir(input, |dir| dir.join("tokenizer.json").is_file())
 }
 
 /// What the resource pass embedded or saw, for [`resource_warnings`].
@@ -1331,15 +1323,19 @@ enum TemplateSource {
     Replace(PathBuf),
 }
 
-/// Section 0x0107 from `audio_tokenizer/` (config.json and model.safetensors).
-/// A missing directory is skipped; a partial one is an error.
+/// Section 0x0107 from the audio codec directory (config.json and
+/// model.safetensors). A missing directory is skipped; a partial or ambiguous
+/// one is an error.
 fn write_audio_tokenizer(
     w: &mut Writer<fs::File>,
     input: &Path,
     dir: Option<&Path>,
 ) -> Result<(), PackError> {
     let explicit = dir.is_some();
-    let dir = dir.map_or_else(|| input.join("audio_tokenizer"), Path::to_path_buf);
+    let dir = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => discover_audio_tokenizer_dir(input)?,
+    };
     let meta = match fs::metadata(&dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1378,6 +1374,31 @@ fn write_audio_tokenizer(
         safetensors.len()
     );
     Ok(())
+}
+
+fn discover_audio_tokenizer_dir(input: &Path) -> Result<PathBuf, PackError> {
+    let conventional = input.join("audio_tokenizer");
+    if conventional.exists() {
+        return Ok(conventional);
+    }
+    let has_payload =
+        |dir: &Path| dir.join("config.json").is_file() && dir.join("model.safetensors").is_file();
+    let found = crate::companion::matching_subdirs(input, has_payload);
+    match found.as_slice() {
+        [] => Ok(conventional),
+        [only] => Ok(only.clone()),
+        many => {
+            let names = many
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            fail(format!(
+                "mcf: pack: multiple candidate audio tokenizer directories under {}: {names}; pass --audio-tokenizer-dir",
+                input.display()
+            ))
+        }
+    }
 }
 
 /// Reads the tokenizer config and adds the template: a `Fill` only when the
@@ -2821,6 +2842,64 @@ mod tests {
         // So does a top-level tokenizer.json.
         fs::write(dir.join("tokenizer.json"), "{}").unwrap();
         assert_eq!(tokenizer_dir(&dir, &none), dir);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tokenizer_dir_finds_a_unique_companion_directory() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-tok-alt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("hf-tokenizer")).unwrap();
+        fs::write(dir.join("hf-tokenizer/tokenizer.json"), "{}").unwrap();
+        let none = Resources::default();
+        assert_eq!(tokenizer_dir(&dir, &none), dir.join("hf-tokenizer"));
+
+        fs::create_dir_all(dir.join("other-tokenizer")).unwrap();
+        fs::write(dir.join("other-tokenizer/tokenizer.json"), "{}").unwrap();
+        assert_eq!(
+            tokenizer_dir(&dir, &none),
+            dir,
+            "ambiguous fallback stays at the top"
+        );
+        fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+        assert_eq!(tokenizer_dir(&dir, &none), dir);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audio_tokenizer_directory_is_discovered_by_contents() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-audio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            discover_audio_tokenizer_dir(&dir).expect("no directory"),
+            dir.join("audio_tokenizer")
+        );
+
+        fs::create_dir_all(dir.join("audio_tokenizer")).unwrap();
+        fs::write(dir.join("audio_tokenizer/config.json"), "{}").unwrap();
+        fs::write(dir.join("audio_tokenizer/model.safetensors"), b"st").unwrap();
+        let codec = dir.join("codec");
+        fs::create_dir_all(&codec).unwrap();
+        fs::write(codec.join("config.json"), "{}").unwrap();
+        fs::write(codec.join("model.safetensors"), b"st").unwrap();
+        assert_eq!(
+            discover_audio_tokenizer_dir(&dir).expect("conventional wins"),
+            dir.join("audio_tokenizer")
+        );
+
+        fs::remove_dir_all(dir.join("audio_tokenizer")).unwrap();
+        assert_eq!(
+            discover_audio_tokenizer_dir(&dir).expect("unique alternate"),
+            codec
+        );
+
+        let speech = dir.join("speech");
+        fs::create_dir_all(&speech).unwrap();
+        fs::write(speech.join("config.json"), "{}").unwrap();
+        fs::write(speech.join("model.safetensors"), b"st").unwrap();
+        let err = discover_audio_tokenizer_dir(&dir).expect_err("ambiguous");
+        assert!(err.to_string().contains("--audio-tokenizer-dir"), "{err}");
         fs::remove_dir_all(&dir).ok();
     }
 

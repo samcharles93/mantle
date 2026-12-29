@@ -92,7 +92,7 @@ pub fn schema_for(tool: ToolName) -> Value {
         ),
         ToolName::Find => function_tool(
             "find",
-            "Find files and directories matching a glob pattern (skips .git, target, and node_modules unless named in the pattern or path). Returns sorted paths relative to the working directory, truncated to 1000 results or 50 KiB.",
+            "Find files and directories matching a glob pattern (skips .git, target, node_modules, .venv, venv, dist, build, vendor, out, and __pycache__ unless named in the pattern or path). Returns sorted paths relative to the working directory, truncated to 1000 results or 50 KiB.",
             &[
                 (
                     "pattern",

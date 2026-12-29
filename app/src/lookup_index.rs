@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mantle_app::skip_dirs::is_skipped_dir;
 use mantle_engine::lookup::LookupIndex;
 use mantle_tokenizer::Tokenizer;
 
@@ -204,7 +205,7 @@ fn visit_dir(
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
-        if matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
+        if name.to_str().is_some_and(is_skipped_dir) {
             continue;
         }
         let path = entry.path();
@@ -314,13 +315,12 @@ mod tests {
     #[test]
     fn skips_binary_files_and_skipped_directories() {
         let dir = temp_dir("skip");
-        fs::create_dir_all(dir.join(".git")).expect("git");
-        fs::create_dir_all(dir.join("target")).expect("target");
-        fs::create_dir_all(dir.join("node_modules")).expect("node_modules");
+        for skipped in mantle_app::skip_dirs::SKIP_DIRS {
+            let skipped_dir = dir.join(skipped);
+            fs::create_dir_all(&skipped_dir).expect("skipped dir");
+            fs::write(skipped_dir.join("x.txt"), "ccdd").expect("write");
+        }
         fs::write(dir.join("keep.txt"), "abab").expect("write");
-        fs::write(dir.join(".git/x.txt"), "aabb").expect("write");
-        fs::write(dir.join("target/y.txt"), "bbcc").expect("write");
-        fs::write(dir.join("node_modules/z.txt"), "ccdd").expect("write");
         fs::write(dir.join("binary.bin"), b"dddd\0rest").expect("write");
 
         let index = Arc::new(build(&dir, &tokenizer()).expect("build"));

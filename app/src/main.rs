@@ -29,6 +29,7 @@ mod benchmark;
 mod benchmark_conv;
 mod catalog;
 mod chat;
+mod companion;
 mod compare;
 mod config;
 mod corpus;

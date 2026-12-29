@@ -366,7 +366,8 @@ pub struct QuantizeArgs {
 
     /// Embed or replace tokenizer sections from this directory
     ///
-    /// Reads tokenizer files from DIR or its `tokenizer-compat/` fallback.
+    /// Reads tokenizer files from DIR, its `tokenizer-compat/` fallback, or a
+    /// unique immediate subdirectory that holds a tokenizer.
     #[arg(long = "tokenizer-dir", value_name = "DIR", help_heading = "Container")]
     pub tokenizer_dir: Option<PathBuf>,
 
@@ -484,17 +485,10 @@ fn container_rank3_tensors(path: &Path, args: &QuantizeArgs) -> Result<Vec<Strin
 }
 
 fn tokenizer_paths_from_dir(dir: &Path) -> mantle_tokenizer::from_mcf::TokenizerPaths {
-    let compat = dir.join("tokenizer-compat");
     let has_primary = |path: &Path| {
         path.join("tokenizer.json").is_file() || path.join("tiktoken.model").is_file()
     };
-    let resolved = if has_primary(dir) {
-        dir.to_path_buf()
-    } else if has_primary(&compat) {
-        compat
-    } else {
-        dir.to_path_buf()
-    };
+    let resolved = crate::companion::tokenizer_dir(dir, has_primary);
     let json = resolved.join("tokenizer.json");
     let config = resolved.join("tokenizer_config.json");
     let tiktoken = resolved.join("tiktoken.model");
@@ -3731,6 +3725,33 @@ mod tests {
         let verify = mcf::verify_container(&file, mcf::VerifyMode::Full).expect("verify passes");
         assert_eq!(verify.status, mcf::IntegrityStatus::VerifiedFull);
         assert_eq!(only_tensor(&coded), only_tensor(&out));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tokenizer_paths_from_dir_finds_a_unique_companion_directory() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-tok-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hf-tokenizer")).expect("mkdir");
+        std::fs::write(dir.join("hf-tokenizer/tokenizer.json"), "{}").expect("write");
+        let paths = tokenizer_paths_from_dir(&dir);
+        assert_eq!(
+            paths.tokenizer_json,
+            Some(dir.join("hf-tokenizer/tokenizer.json"))
+        );
+
+        std::fs::create_dir_all(dir.join("tokenizer-compat")).expect("mkdir");
+        std::fs::write(dir.join("tokenizer-compat/tokenizer.json"), "{}").expect("write");
+        let paths = tokenizer_paths_from_dir(&dir);
+        assert_eq!(
+            paths.tokenizer_json,
+            Some(dir.join("tokenizer-compat/tokenizer.json")),
+            "the conventional fallback wins over other subdirectories"
+        );
+
+        std::fs::write(dir.join("tokenizer.json"), "{}").expect("write");
+        let paths = tokenizer_paths_from_dir(&dir);
+        assert_eq!(paths.tokenizer_json, Some(dir.join("tokenizer.json")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
