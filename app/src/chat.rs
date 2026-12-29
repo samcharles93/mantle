@@ -856,6 +856,7 @@ fn converse_loaded(
 }
 
 /// One prompt to each model in turn, same seed, then a table to compare them.
+#[cfg(test)]
 pub fn side_by_side(
     models: &[PathBuf],
     cli: &RunArgs,

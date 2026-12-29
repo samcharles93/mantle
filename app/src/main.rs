@@ -1409,13 +1409,16 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     }
 }
 
+type ResolvedModelSpec = (PathBuf, Option<String>);
+type ResolvedRunTarget = (PathBuf, RunArgs, config::Config);
+
 fn configure_run_targets(
-    resolved: Vec<(PathBuf, Option<String>)>,
+    resolved: Vec<ResolvedModelSpec>,
     cli: &RunArgs,
     matches: &ArgMatches,
     cfg: &config::Config,
     config_dir: Option<&Path>,
-) -> Result<Vec<(PathBuf, RunArgs, config::Config)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ResolvedRunTarget>, Box<dyn std::error::Error>> {
     let models_dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
     let mut out = Vec::with_capacity(resolved.len());
     for (path, profile_key) in resolved {
@@ -1464,7 +1467,7 @@ fn resolve_run_models(
     config_dir: Option<&Path>,
     names: &[String],
     allow_all: bool,
-) -> Result<Vec<(PathBuf, Option<String>)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ResolvedModelSpec>, Box<dyn std::error::Error>> {
     let dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
     let mut terminal = paths::Terminal;
     let interactive = paths::interactive();

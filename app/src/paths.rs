@@ -666,7 +666,9 @@ mod tests {
         std::fs::write(d1.join("sharded-00002-of-00002.mcf"), b"s2").expect("write");
         std::fs::create_dir_all(d1.join("dir.mcf")).expect("mkdir .mcf dir");
 
-        let external = root.join("external_hidden");
+        let external =
+            std::env::temp_dir().join(format!("mantle-paths-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&external);
         std::fs::create_dir_all(&external).expect("mkdir external");
         std::fs::write(external.join("outside.mcf"), b"ext").expect("write");
         #[cfg(unix)]
@@ -685,13 +687,14 @@ mod tests {
         assert_eq!(
             found,
             [
+                "lvl1/lvl2/lvl3/three.mcf",
+                "lvl1/lvl2/two.mcf",
                 "lvl1/one.mcf",
                 "lvl1/sharded-00001-of-00002.mcf",
-                "lvl1/lvl2/two.mcf",
-                "lvl1/lvl2/lvl3/three.mcf",
                 "top.mcf",
             ]
         );
         std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&external).ok();
     }
 }

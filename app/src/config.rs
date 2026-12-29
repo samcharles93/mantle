@@ -1285,6 +1285,7 @@ models:
             mtp: true,
             mtp_steps: Some(4),
             draft_verify_rollback: DraftVerifyRollbackArg::Auto,
+            draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
             draft_model: None,
             draft_tokens: 0,
             draft_confidence: 0.0,

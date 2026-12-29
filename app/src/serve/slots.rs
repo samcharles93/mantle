@@ -2599,6 +2599,7 @@ fn run_decide_worker(
     set_decide_status(&status, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_main_worker(
     opts: ServeLoadOpts,
     model_opts: BTreeMap<String, ServeLoadOpts>,

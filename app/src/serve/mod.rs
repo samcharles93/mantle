@@ -524,18 +524,28 @@ fn bind_listener(
     ))
 }
 
-fn validate_load_flags(
-    backend: &str,
+struct LoadFlagCheck<'a> {
+    backend: &'a str,
     loops: Option<usize>,
     mtp: bool,
     mtp_steps: Option<usize>,
-    draft_model: Option<&PathBuf>,
+    draft_model: Option<&'a PathBuf>,
     lookup: usize,
-    lookup_index: Option<&PathBuf>,
-    label: &str,
-) -> Result<(), String> {
+    lookup_index: Option<&'a PathBuf>,
+}
+
+fn validate_load_flags(flags: LoadFlagCheck<'_>, label: &str) -> Result<(), String> {
+    let LoadFlagCheck {
+        backend,
+        loops,
+        mtp,
+        mtp_steps,
+        draft_model,
+        lookup,
+        lookup_index,
+    } = flags;
     if loops == Some(0) {
-        return Err(format!("{label}: loops must be at least 1"));
+        return Err(format!("{label}: --loops must be at least 1"));
     }
     if mtp && draft_model.is_some() {
         return Err(format!(
@@ -589,13 +599,15 @@ fn validate_load_flags(
 
 pub(crate) fn validate_serve_load_opts(opts: &ServeLoadOpts, label: &str) -> Result<(), String> {
     validate_load_flags(
-        &opts.backend,
-        opts.loops,
-        opts.mtp,
-        opts.mtp_steps,
-        opts.draft_model.as_ref(),
-        opts.lookup,
-        opts.lookup_index.as_ref(),
+        LoadFlagCheck {
+            backend: &opts.backend,
+            loops: opts.loops,
+            mtp: opts.mtp,
+            mtp_steps: opts.mtp_steps,
+            draft_model: opts.draft_model.as_ref(),
+            lookup: opts.lookup,
+            lookup_index: opts.lookup_index.as_ref(),
+        },
         label,
     )
 }
@@ -608,13 +620,15 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
         return Err("--max-body-bytes must be at least 1".to_string());
     }
     validate_load_flags(
-        &args.backend,
-        args.loops,
-        args.mtp,
-        args.mtp_steps,
-        args.draft_model.as_ref(),
-        args.lookup,
-        args.lookup_index.as_ref(),
+        LoadFlagCheck {
+            backend: &args.backend,
+            loops: args.loops,
+            mtp: args.mtp,
+            mtp_steps: args.mtp_steps,
+            draft_model: args.draft_model.as_ref(),
+            lookup: args.lookup,
+            lookup_index: args.lookup_index.as_ref(),
+        },
         "serve",
     )
 }
@@ -635,19 +649,18 @@ fn resolve_profile_target_path(
     Err(format!("target model not found: {}", direct.display()))
 }
 
+type ModelProfiles = (
+    BTreeMap<String, ServeLoadOpts>,
+    BTreeMap<String, crate::SamplerOverrides>,
+);
+
 fn build_model_profiles(
     cfg: &config::Config,
     main_opts: &ServeLoadOpts,
     catalog: &mut ModelCatalog,
     models_dir: Option<&Path>,
     config_dir: Option<&Path>,
-) -> Result<
-    (
-        BTreeMap<String, ServeLoadOpts>,
-        BTreeMap<String, crate::SamplerOverrides>,
-    ),
-    String,
-> {
+) -> Result<ModelProfiles, String> {
     let mut model_opts = BTreeMap::new();
     let mut model_sampling = BTreeMap::new();
     for (key, profile) in &cfg.models {
@@ -3644,6 +3657,7 @@ models:
             mtp: false,
             mtp_steps: None,
             draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
+            draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
             draft_model: None,
             draft_tokens: 0,
             draft_confidence: 0.0,

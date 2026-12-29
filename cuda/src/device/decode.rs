@@ -226,6 +226,7 @@ pub(super) fn run_decoder_layers_inner(
                             prev_post_ffn,
                             false,
                             None,
+                            None,
                         )?;
                         Ok(())
                     })?;
@@ -664,6 +665,7 @@ fn run_stream_decoder_layers_with_sidecar(
             blas,
             scratch,
             layer,
+            &[],
             index,
             dims,
             int8_decode,
