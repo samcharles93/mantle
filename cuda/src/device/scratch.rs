@@ -206,6 +206,7 @@ pub(super) struct Scratch {
     pub(super) argmax_idx: DeviceBuffer,
     pub(super) host_logits: Vec<f32>,
     pub(super) cold_stage: ColdExpertStageSlot,
+    pub(super) host_dense_decode: HostDenseDecodePrefetchState,
 }
 
 impl Scratch {
@@ -294,6 +295,7 @@ impl Scratch {
             argmax_idx: cuda.alloc_i32(1)?,
             host_logits: vec![0.0; dims.vocab],
             cold_stage: ColdExpertStageSlot::new(false),
+            host_dense_decode: HostDenseDecodePrefetchState::Uninitialized,
         })
     }
 

@@ -857,6 +857,7 @@ impl DeviceModel {
         self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
         self.clear_pending_verify();
+        self.scratch.host_dense_decode.drain();
         self.last_verify_rollback_mode = VerifyRollbackMode::None;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {

@@ -680,6 +680,9 @@ impl DeviceModel {
         // largest chunk that does. The scratch is linear in rows, so halving
         // finds it in a few steps; at the tensor-core GEMM's 16-row minimum a
         // batch has nothing left to win over the token-by-token path.
+        if n >= HOST_DENSE_STREAM_MIN_N && max_host_dense_matrix_bytes(&self.layers) > 0 {
+            self.scratch.host_dense_decode.release_device_slot();
+        }
         let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap).max(1);
         let mut evicted_verify = false;
         let mut batch = loop {
@@ -1102,6 +1105,9 @@ impl DeviceModel {
         if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
             self.batch_decode = None;
             let cap = n.next_power_of_two().max(4);
+            if n >= HOST_DENSE_STREAM_MIN_N && max_host_dense_matrix_bytes(&self.layers) > 0 {
+                self.scratch.host_dense_decode.release_device_slot();
+            }
             self.batch_decode = Some(DecodeBatchCache {
                 cap,
                 batch: Batch::new(&self.cuda, self, cap, true)?,
@@ -1672,7 +1678,9 @@ impl DeviceModel {
     /// `verify_device_state`, `hybrid_rollback`, and `ring_saved`) when a
     /// batched prompt prefill needs their VRAM headroom.
     pub(super) fn evict_idle_verify_buffers(&mut self) -> bool {
-        let had_any = self.batch_decode.is_some()
+        let freed_host_dense = self.scratch.host_dense_decode.release_device_slot();
+        let had_any = freed_host_dense
+            || self.batch_decode.is_some()
             || self.verify_device_state.is_some()
             || self.hybrid_rollback.is_some()
             || !self.ring_saved.is_empty();
@@ -2778,6 +2786,9 @@ impl DeviceModel {
         };
 
         self.reset()?;
+        if n >= HOST_DENSE_STREAM_MIN_N && max_host_dense_matrix_bytes(&self.layers) > 0 {
+            self.scratch.host_dense_decode.release_device_slot();
+        }
         let mut batch = Batch::new(&self.cuda, self, n, false)?;
         let owned_end = self.owned_layer_end();
         let run_res = (|| -> Result<mantle_engine::d1::SlotReadout, DeviceError> {

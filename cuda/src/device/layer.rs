@@ -1,6 +1,668 @@
 //! Per-layer device structures: attention, short-conv, DeltaNet, per-layer inputs and FFN kinds.
 
 use super::*;
+use crate::host_transfer::{AsyncEvent, CopyStream, PinnedByteBuffer};
+use std::time::Instant;
+
+/// Upper bound on self-calibrated hybrid decode prefetch stride.
+const MAX_HOST_DENSE_DECODE_STRIDE: usize = 8;
+/// Default number of prefetched layers sampled before locking in the stride.
+const HOST_DENSE_CALIB_SAMPLES: usize = 2;
+
+/// Parses `MANTLE_HOST_DENSE_DECODE`, enabled by default and disabled for
+/// `0`/`false`/`off`/`no`.
+pub(super) fn host_dense_decode_env_enabled(value: Option<&str>) -> bool {
+    crate::host_transfer::pin_experts_env_enabled(value)
+}
+
+fn host_dense_decode_enabled() -> bool {
+    host_dense_decode_env_enabled(std::env::var("MANTLE_HOST_DENSE_DECODE").ok().as_deref())
+}
+
+/// Parses optional `MANTLE_HOST_DENSE_DECODE_STRIDE=<k>` into a clamped
+/// `1..=MAX_HOST_DENSE_DECODE_STRIDE` stride override.
+pub(super) fn host_dense_decode_stride_env(value: Option<&str>) -> Option<usize> {
+    value?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&k| k > 0)
+        .map(|k| k.min(MAX_HOST_DENSE_DECODE_STRIDE))
+}
+
+/// Picks the hybrid decode prefetch stride from measured per-layer timings:
+/// - `0` disables hybrid decode when timings are invalid or unpinned CPU
+///   staging takes `>= 45%` of CPU `gate+down`;
+/// - `1` prefetches every host-dense layer when PCIe DMA fits within `1.15x`
+///   of CPU `gate+down`;
+/// - otherwise the smallest `k in 2..=8` satisfying
+///   `t_pcie_ms <= (1.5 * k - 0.5) * t_cpu_gate_down_ms * 1.05`, capped at `8`.
+pub(super) fn choose_stride(t_pcie_ms: f64, t_cpu_gate_down_ms: f64, t_cpu_stage_ms: f64) -> usize {
+    if !t_pcie_ms.is_finite()
+        || !t_cpu_gate_down_ms.is_finite()
+        || !t_cpu_stage_ms.is_finite()
+        || t_pcie_ms <= 0.0
+        || t_cpu_gate_down_ms <= 0.0
+        || t_cpu_stage_ms < 0.0
+    {
+        return 0;
+    }
+    if t_cpu_stage_ms >= 0.45 * t_cpu_gate_down_ms {
+        return 0;
+    }
+    if t_pcie_ms <= 1.15 * t_cpu_gate_down_ms {
+        return 1;
+    }
+    for k in 2..=MAX_HOST_DENSE_DECODE_STRIDE {
+        let budget = (1.5 * k as f64 - 0.5) * t_cpu_gate_down_ms * 1.05;
+        if t_pcie_ms <= budget {
+            return k;
+        }
+    }
+    MAX_HOST_DENSE_DECODE_STRIDE
+}
+
+/// Timing-enabled CUDA event pair used only during initial stride calibration
+/// to measure exact `copy_stream` H2D DMA duration.
+struct TimingEventPair {
+    start: crate::ffi::CudaEvent,
+    end: crate::ffi::CudaEvent,
+}
+
+impl TimingEventPair {
+    fn new() -> Result<Self, CudaError> {
+        const OP: &str = "cudaEventCreate (host dense decode timing)";
+        let mut start: crate::ffi::CudaEvent = std::ptr::null_mut();
+        // SAFETY: `start` is a valid out-parameter.
+        let code = unsafe { crate::ffi::cudaEventCreate(&mut start) };
+        if code != crate::ffi::CUDA_SUCCESS {
+            let _ = unsafe { crate::ffi::cudaGetLastError() };
+        }
+        crate::check(code, OP)?;
+        if start.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null event"));
+        }
+        let mut end: crate::ffi::CudaEvent = std::ptr::null_mut();
+        // SAFETY: `end` is a valid out-parameter.
+        let code = unsafe { crate::ffi::cudaEventCreate(&mut end) };
+        if code != crate::ffi::CUDA_SUCCESS {
+            let _ = unsafe { crate::ffi::cudaGetLastError() };
+            // SAFETY: `start` was created above and must be released on failure.
+            unsafe {
+                let _ = crate::ffi::cudaEventDestroy(start);
+            }
+        }
+        crate::check(code, OP)?;
+        if end.is_null() {
+            // SAFETY: `start` was created above and must be released on failure.
+            unsafe {
+                let _ = crate::ffi::cudaEventDestroy(start);
+            }
+            return Err(CudaError::invalid(OP, "runtime returned a null event"));
+        }
+        Ok(Self { start, end })
+    }
+
+    fn record_start(&self, stream: crate::ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.start` and `stream` are live handles.
+        crate::check(
+            unsafe { crate::ffi::cudaEventRecord(self.start, stream) },
+            "cudaEventRecord",
+        )
+    }
+
+    fn record_end(&self, stream: crate::ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.end` and `stream` are live handles.
+        crate::check(
+            unsafe { crate::ffi::cudaEventRecord(self.end, stream) },
+            "cudaEventRecord",
+        )
+    }
+
+    fn elapsed_ms(&self) -> Result<f64, CudaError> {
+        let mut ms = 0.0f32;
+        // SAFETY: called only after the stream has synchronized past `self.end`.
+        crate::check(
+            unsafe { crate::ffi::cudaEventElapsedTime(&mut ms, self.start, self.end) },
+            "cudaEventElapsedTime",
+        )?;
+        Ok(f64::from(ms))
+    }
+}
+
+impl Drop for TimingEventPair {
+    fn drop(&mut self) {
+        if !self.start.is_null() {
+            // SAFETY: `self.start` came from `cudaEventCreate` and is destroyed once.
+            unsafe {
+                let _ = crate::ffi::cudaEventDestroy(self.start);
+            }
+        }
+        if !self.end.is_null() {
+            // SAFETY: `self.end` came from `cudaEventCreate` and is destroyed once.
+            unsafe {
+                let _ = crate::ffi::cudaEventDestroy(self.end);
+            }
+        }
+    }
+}
+
+struct InFlightUp {
+    layer_idx: usize,
+    ev: usize,
+    resident: Resident,
+    timed: bool,
+    cpu_stage_ms: f64,
+}
+
+fn find_next_eligible_host_dense(
+    layer_idx: usize,
+    tail: &[DeviceLayer],
+    stride: usize,
+) -> Option<(usize, &HostDenseFfn)> {
+    let skip = stride.checked_sub(1)?;
+    tail.iter()
+        .enumerate()
+        .filter_map(|(offset, layer)| match &layer.ffn {
+            DeviceFfn::HostDense(host) if StagedWeightSpec::from_weight(&host.up).is_some() => {
+                Some((layer_idx + 1 + offset, host.as_ref()))
+            }
+            _ => None,
+        })
+        .nth(skip)
+}
+
+/// Reusable single-slot PCIe prefetch state for hybrid GPU-`up` / CPU-`gate+down`
+/// evaluation of `HostDenseFfn` layers during single-token decode.
+pub(super) struct HostDenseDecodePrefetch {
+    in_flight: Option<InFlightUp>,
+    slot: StagedWeightSlot,
+    pinned_ups: Vec<Option<PinnedStagedWeight>>,
+    pinning_exhausted: bool,
+    pinned_stage: Option<PinnedByteBuffer>,
+    pinned_up: PinnedBuffer,
+    max_device_bytes: usize,
+    stride: usize,
+    forced_stride: Option<usize>,
+    calibrated: bool,
+    calib_samples: usize,
+    calib_target: usize,
+    calib_pcie_ms: f64,
+    calib_cpu_ms: f64,
+    calib_stage_ms: f64,
+    timing: Option<[TimingEventPair; 2]>,
+    h2d_done: [AsyncEvent; 2],
+    h2d_pending: [bool; 2],
+    compute_done: [AsyncEvent; 2],
+    compute_pending: [bool; 2],
+    d2h_up_done: StreamEvent,
+    d2h_up_pending: bool,
+    next_ev: usize,
+    // Declared last so `copy_stream` drops only after `Drop::drop` drains and
+    // all buffers/events referencing it have been destroyed.
+    copy_stream: CopyStream,
+}
+
+impl HostDenseDecodePrefetch {
+    fn try_new(
+        cuda: &Cuda,
+        layers: &[DeviceLayer],
+        forced_stride: Option<usize>,
+        allow_pinning: bool,
+    ) -> Option<Self> {
+        let specs: Vec<StagedWeightSpec<'_>> = layers
+            .iter()
+            .filter_map(|layer| match &layer.ffn {
+                DeviceFfn::HostDense(host) => StagedWeightSpec::from_weight(&host.up),
+                _ => None,
+            })
+            .collect();
+        if specs.is_empty() {
+            return None;
+        }
+        let max_device_bytes = specs.iter().filter_map(|s| s.device_bytes()).max()?;
+        let max_width = specs.iter().map(|s| s.rows).max()?;
+        if max_device_bytes == 0 || max_width == 0 {
+            return None;
+        }
+        let needed = max_device_bytes.saturating_add(PREFILL_WORKSPACE_HEADROOM);
+        let (free, _) = cuda.mem_info().ok()?;
+        if free < needed {
+            return None;
+        }
+        let copy_stream = CopyStream::new().ok()?;
+        let h0 = AsyncEvent::new().ok()?;
+        let h1 = AsyncEvent::new().ok()?;
+        let c0 = AsyncEvent::new().ok()?;
+        let c1 = AsyncEvent::new().ok()?;
+        let d2h_up_done = StreamEvent::new(cuda).ok()?;
+        let pinned_up = PinnedBuffer::new(cuda, max_width).ok()?;
+        let timing = if forced_stride.is_none() {
+            Some([TimingEventPair::new().ok()?, TimingEventPair::new().ok()?])
+        } else {
+            None
+        };
+        let mut slot = StagedWeightSlot::default();
+        let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
+        slot.preallocate_for_specs(cuda, &spec_refs).ok()?;
+        let calib_target = if specs.len() <= 1 {
+            1
+        } else {
+            HOST_DENSE_CALIB_SAMPLES
+        };
+        Some(Self {
+            in_flight: None,
+            slot,
+            pinned_ups: (0..layers.len()).map(|_| None).collect(),
+            pinning_exhausted: !allow_pinning,
+            pinned_stage: None,
+            pinned_up,
+            max_device_bytes,
+            stride: forced_stride.unwrap_or(1),
+            forced_stride,
+            calibrated: forced_stride.is_some(),
+            calib_samples: 0,
+            calib_target,
+            calib_pcie_ms: 0.0,
+            calib_cpu_ms: 0.0,
+            calib_stage_ms: 0.0,
+            timing,
+            h2d_done: [h0, h1],
+            h2d_pending: [false, false],
+            compute_done: [c0, c1],
+            compute_pending: [false, false],
+            d2h_up_done,
+            d2h_up_pending: false,
+            next_ev: 0,
+            copy_stream,
+        })
+    }
+
+    pub(super) fn drain(&mut self) {
+        for ev in 0..2 {
+            if self.h2d_pending[ev] {
+                let _ = self.h2d_done[ev].synchronize();
+                self.h2d_pending[ev] = false;
+            }
+            if self.compute_pending[ev] {
+                let _ = self.compute_done[ev].synchronize();
+                self.compute_pending[ev] = false;
+            }
+        }
+        if self.d2h_up_pending {
+            let _ = self.d2h_up_done.synchronize();
+            self.d2h_up_pending = false;
+        }
+        self.in_flight = None;
+    }
+
+    fn end_token(&mut self) {
+        if self.in_flight.is_some()
+            || self.h2d_pending[0]
+            || self.h2d_pending[1]
+            || self.compute_pending[0]
+            || self.compute_pending[1]
+            || self.d2h_up_pending
+        {
+            self.drain();
+        }
+        if self.calibrated && self.timing.is_some() {
+            self.timing = None;
+        }
+    }
+
+    fn has_in_flight(&self, layer_idx: usize) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.layer_idx == layer_idx)
+    }
+
+    /// Fast-path prefetch queued immediately after layer `L`'s GPU `up` launch
+    /// while `L` is still executing on `cuda.stream`. Succeeds only when
+    /// `pinned_ups[layer_idx]` is already populated and fits `self.slot` with
+    /// zero reallocation or CPU copy.
+    fn try_prefetch_pinned_after_compute(
+        &mut self,
+        layer_idx: usize,
+        prev_ev: usize,
+    ) -> Result<bool, CudaError> {
+        let Some(pw) = self.pinned_ups.get(layer_idx).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        if !self.slot.fits_pinned(pw) {
+            return Ok(false);
+        }
+        let ev = self.next_ev;
+        self.next_ev ^= 1;
+        if self.h2d_pending[ev] {
+            self.h2d_done[ev].synchronize()?;
+            self.h2d_pending[ev] = false;
+        }
+        if self.compute_pending[prev_ev] {
+            self.compute_done[prev_ev].wait_on(self.copy_stream.raw)?;
+        }
+        let timed = !self.calibrated && self.timing.is_some();
+        if timed {
+            self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
+        }
+        let resident = self.slot.upload_from_pinned(&self.copy_stream, pw)?;
+        if timed {
+            self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
+        }
+        self.h2d_done[ev].record(self.copy_stream.raw)?;
+        self.h2d_pending[ev] = true;
+        self.in_flight = Some(InFlightUp {
+            layer_idx,
+            ev,
+            resident,
+            timed,
+            cpu_stage_ms: 0.0,
+        });
+        Ok(true)
+    }
+
+    /// Full prefetch path used at token start (`L0`) or deferred to Step 5
+    /// after `d2h_up_done.synchronize()` when `layer_idx` has not yet been
+    /// pinned or requires resizing `self.slot`.
+    fn prefetch_layer_full(
+        &mut self,
+        cuda: &Cuda,
+        layer_idx: usize,
+        host: &HostDenseFfn,
+    ) -> Result<bool, CudaError> {
+        if self.calibrated && self.timing.is_some() && self.in_flight.is_none() {
+            self.timing = None;
+        }
+        let Some(spec) = StagedWeightSpec::from_weight(&host.up) else {
+            return Ok(false);
+        };
+        if self.pinned_ups.len() <= layer_idx {
+            self.pinned_ups.resize_with(layer_idx + 1, || None);
+        }
+        if self.pinned_ups[layer_idx].is_none() && !self.pinning_exhausted {
+            match PinnedStagedWeight::try_from_spec(&spec) {
+                Some(pw) => self.pinned_ups[layer_idx] = Some(pw),
+                None => self.pinning_exhausted = true,
+            }
+        }
+        let ev = self.next_ev;
+        self.next_ev ^= 1;
+        if self.h2d_pending[ev] {
+            self.h2d_done[ev].synchronize()?;
+            self.h2d_pending[ev] = false;
+        }
+        if let Some(pw) = self.pinned_ups[layer_idx].as_ref() {
+            if !self.slot.fits_pinned(pw) {
+                for c in 0..2 {
+                    if self.compute_pending[c] {
+                        self.compute_done[c].synchronize()?;
+                        self.compute_pending[c] = false;
+                    }
+                }
+                self.slot.ensure_capacity_pinned(cuda, pw)?;
+            }
+            let timed = !self.calibrated && self.timing.is_some();
+            if timed {
+                self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
+            }
+            let resident = self.slot.upload_from_pinned(&self.copy_stream, pw)?;
+            if timed {
+                self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
+            }
+            self.h2d_done[ev].record(self.copy_stream.raw)?;
+            self.h2d_pending[ev] = true;
+            self.in_flight = Some(InFlightUp {
+                layer_idx,
+                ev,
+                resident,
+                timed,
+                cpu_stage_ms: 0.0,
+            });
+            return Ok(true);
+        }
+
+        let Some((_, _, _, total_pinned)) = spec.pinned_layout() else {
+            return Ok(false);
+        };
+        for h in 0..2 {
+            if self.h2d_pending[h] {
+                self.h2d_done[h].synchronize()?;
+                self.h2d_pending[h] = false;
+            }
+        }
+        if self
+            .pinned_stage
+            .as_ref()
+            .is_none_or(|buf| buf.len < total_pinned)
+        {
+            self.pinned_stage = None;
+            self.pinned_stage = Some(PinnedByteBuffer::alloc(total_pinned)?);
+        }
+        if !self.slot.fits(&spec) {
+            for c in 0..2 {
+                if self.compute_pending[c] {
+                    self.compute_done[c].synchronize()?;
+                    self.compute_pending[c] = false;
+                }
+            }
+            self.slot.ensure_capacity(cuda, &spec)?;
+        }
+        let pinned = self
+            .pinned_stage
+            .as_mut()
+            .ok_or_else(|| CudaError::invalid("prefetch_layer_full", "missing pinned stage"))?;
+        let t_stage = (!self.calibrated).then(Instant::now);
+        StagedWeightSlot::stage_into_pinned(pinned, &spec)?;
+        let cpu_stage_ms = t_stage.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let timed = !self.calibrated && self.timing.is_some();
+        if timed {
+            self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
+        }
+        let resident = self
+            .slot
+            .upload_from_pinned_stage(&self.copy_stream, pinned, &spec)?;
+        if timed {
+            self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
+        }
+        self.h2d_done[ev].record(self.copy_stream.raw)?;
+        self.h2d_pending[ev] = true;
+        self.in_flight = Some(InFlightUp {
+            layer_idx,
+            ev,
+            resident,
+            timed,
+            cpu_stage_ms,
+        });
+        Ok(true)
+    }
+}
+
+impl Drop for HostDenseDecodePrefetch {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
+/// Lifecycle state of hybrid CPU + PCIe-overlapped decode for `HostDenseFfn`.
+pub(super) enum HostDenseDecodePrefetchState {
+    Uninitialized,
+    Active(Box<HostDenseDecodePrefetch>),
+    Disabled,
+}
+
+impl HostDenseDecodePrefetchState {
+    pub(super) fn begin_token(
+        &mut self,
+        cuda: &Cuda,
+        layers: &[DeviceLayer],
+        first: usize,
+    ) -> Result<(), DeviceError> {
+        if matches!(self, Self::Uninitialized) {
+            if !host_dense_decode_enabled() {
+                *self = Self::Disabled;
+                return Ok(());
+            }
+            let forced_stride = host_dense_decode_stride_env(
+                std::env::var("MANTLE_HOST_DENSE_DECODE_STRIDE")
+                    .ok()
+                    .as_deref(),
+            );
+            match HostDenseDecodePrefetch::try_new(cuda, layers, forced_stride, true) {
+                Some(prefetch) => *self = Self::Active(Box::new(prefetch)),
+                None => {
+                    *self = Self::Disabled;
+                    return Ok(());
+                }
+            }
+        }
+        let Self::Active(prefetch) = self else {
+            return Ok(());
+        };
+        if prefetch.in_flight.is_some() {
+            prefetch.drain();
+        }
+        if prefetch.pinned_ups.len() < layers.len() {
+            prefetch.pinned_ups.resize_with(layers.len(), || None);
+        }
+        if !prefetch.slot.is_allocated() {
+            let needed = prefetch
+                .max_device_bytes
+                .saturating_add(PREFILL_WORKSPACE_HEADROOM);
+            let Ok((free, _)) = cuda.mem_info() else {
+                return Ok(());
+            };
+            if free < needed {
+                return Ok(());
+            }
+            let specs: Vec<StagedWeightSpec<'_>> = layers
+                .iter()
+                .filter_map(|layer| match &layer.ffn {
+                    DeviceFfn::HostDense(host) => StagedWeightSpec::from_weight(&host.up),
+                    _ => None,
+                })
+                .collect();
+            let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
+            if prefetch
+                .slot
+                .preallocate_for_specs(cuda, &spec_refs)
+                .is_err()
+            {
+                prefetch.slot = StagedWeightSlot::default();
+                return Ok(());
+            }
+        }
+        if let Some((l0, host)) = layers
+            .iter()
+            .enumerate()
+            .skip(first)
+            .find_map(|(idx, layer)| match &layer.ffn {
+                DeviceFfn::HostDense(host) if StagedWeightSpec::from_weight(&host.up).is_some() => {
+                    Some((idx, host.as_ref()))
+                }
+                _ => None,
+            })
+            && prefetch.prefetch_layer_full(cuda, l0, host).is_err()
+        {
+            prefetch.drain();
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_token(&mut self) {
+        if let Self::Active(prefetch) = self {
+            prefetch.end_token();
+        }
+    }
+
+    pub(super) fn drain(&mut self) {
+        if let Self::Active(prefetch) = self {
+            prefetch.drain();
+        }
+    }
+
+    /// Releases the reusable VRAM staging slot for prefill headroom while
+    /// preserving `pinned_ups`, `copy_stream`, events, and calibrated `stride`.
+    pub(super) fn release_device_slot(&mut self) -> bool {
+        let Self::Active(prefetch) = self else {
+            return false;
+        };
+        let had_slot = prefetch.slot.is_allocated();
+        prefetch.drain();
+        prefetch.slot = StagedWeightSlot::default();
+        had_slot
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_layer(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        host: &HostDenseFfn,
+        layer_idx: usize,
+        tail: &[DeviceLayer],
+        activation: FfnActivation,
+        round_bf16: bool,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        ffn_up_dev: &mut DeviceBuffer,
+        bf16_act: &mut DeviceBuffer,
+        x_quant: &mut DeviceBuffer,
+        x_scale: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        if let Self::Active(prefetch) = self
+            && prefetch.has_in_flight(layer_idx)
+        {
+            let should_disable = host.run_hybrid_up_on_gpu(
+                cuda,
+                blas,
+                mode,
+                layer_idx,
+                tail,
+                activation,
+                round_bf16,
+                mlp_gate_scale,
+                mlp_down_scale,
+                x_dev,
+                y_dev,
+                ffn_up_dev,
+                bf16_act,
+                x_quant,
+                x_scale,
+                prefetch,
+            )?;
+            if should_disable {
+                prefetch.drain();
+                *self = Self::Disabled;
+            }
+            return Ok(());
+        }
+        host.run_single_scaled(
+            cuda,
+            x_dev,
+            y_dev,
+            activation,
+            round_bf16,
+            mlp_gate_scale,
+            mlp_down_scale,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        cuda: &Cuda,
+        layers: &[DeviceLayer],
+        forced_stride: Option<usize>,
+        allow_pinning: bool,
+    ) -> Self {
+        match HostDenseDecodePrefetch::try_new(cuda, layers, forced_stride, allow_pinning) {
+            Some(prefetch) => Self::Active(Box::new(prefetch)),
+            None => Self::Disabled,
+        }
+    }
+}
 
 /// Per-layer feed-forward (and per-layer-input) gated activation.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -385,6 +1047,20 @@ impl HostDenseFfn {
         activation: FfnActivation,
         round_bf16: bool,
     ) -> Result<(), DeviceError> {
+        self.run_single_scaled(cuda, x_dev, y_dev, activation, round_bf16, 1.0, 1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_single_scaled(
+        &self,
+        cuda: &Cuda,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        activation: FfnActivation,
+        round_bf16: bool,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+    ) -> Result<(), DeviceError> {
         let hidden = self.hidden;
         let mut bufs = self.bufs.borrow_mut();
         let HostDenseBufs {
@@ -403,7 +1079,7 @@ impl HostDenseFfn {
             h2d_event.synchronize()?;
             *h2d_pending = false;
         }
-        mantle_engine::forward::dense_ffn_host(
+        mantle_engine::forward::dense_ffn_host_scaled(
             &mut pinned_out.as_mut_slice()[..hidden],
             &self.up,
             &self.gate,
@@ -411,6 +1087,8 @@ impl HostDenseFfn {
             &pinned_in.as_slice()[..hidden],
             activation == FfnActivation::Gelu,
             round_bf16,
+            mlp_gate_scale,
+            mlp_down_scale,
             scratch,
         )
         .map_err(|err| unsupported(format!("host dense FFN: {err}")))?;
@@ -418,6 +1096,182 @@ impl HostDenseFfn {
         h2d_event.record(cuda)?;
         *h2d_pending = true;
         Ok(())
+    }
+
+    /// Evaluates one prefetched host-dense FFN layer by running `up` on the GPU
+    /// concurrently with `gate` on the CPU, then finishing activation + `down`
+    /// on the CPU while `copy_stream` prefetches the next scheduled layer.
+    ///
+    /// Returns `Ok(true)` when auto-calibration determined that hybrid decode
+    /// should be disabled (`stride == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_hybrid_up_on_gpu(
+        &self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        layer_idx: usize,
+        tail: &[DeviceLayer],
+        activation: FfnActivation,
+        round_bf16: bool,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        ffn_up_dev: &mut DeviceBuffer,
+        bf16_act: &mut DeviceBuffer,
+        x_quant: &mut DeviceBuffer,
+        x_scale: &mut DeviceBuffer,
+        prefetch: &mut HostDenseDecodePrefetch,
+    ) -> Result<bool, DeviceError> {
+        let in_flight = prefetch
+            .in_flight
+            .take()
+            .ok_or_else(|| shape("host_dense_decode", "missing in-flight prefetch"))?;
+        debug_assert_eq!(in_flight.layer_idx, layer_idx);
+        let ev = in_flight.ev;
+        let hidden = self.hidden;
+        let width = self.up.rows();
+        let mut bufs = self.bufs.borrow_mut();
+        let HostDenseBufs {
+            pinned_in,
+            pinned_out,
+            d2h_event,
+            h2d_event,
+            h2d_pending,
+            scratch,
+            ..
+        } = &mut *bufs;
+
+        // Step 1: Queue `D2H(norm -> pinned_in)` before waiting on `h2d_done`
+        // so the CPU can start `gate[L]` immediately.
+        x_dev.download_f32_into_pinned(cuda, pinned_in, hidden)?;
+        d2h_event.record(cuda)?;
+
+        // Step 2: Wait for `up[L]` H2D on the compute stream, compute
+        // `y_up = up[L] @ norm`, record `compute_done[ev]` (even on error so
+        // `copy_stream` / `drain` stay ordered), and D2H `y_up` into `pinned_up`.
+        if prefetch.h2d_pending[ev] {
+            prefetch.h2d_done[ev].wait_on(cuda.stream)?;
+        }
+        let matvec_res = matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &in_flight.resident,
+            ffn_up_dev,
+            x_dev,
+            bf16_act,
+            x_quant,
+            x_scale,
+            None,
+        );
+        let compute_ev_res = prefetch.compute_done[ev].record(cuda.stream);
+        if compute_ev_res.is_ok() {
+            prefetch.compute_pending[ev] = true;
+        }
+        matvec_res?;
+        compute_ev_res?;
+        ffn_up_dev.download_f32_into_pinned(cuda, &mut prefetch.pinned_up, width)?;
+        prefetch.d2h_up_done.record(cuda)?;
+        prefetch.d2h_up_pending = true;
+
+        // Step 3: Immediately queue `L_next` on `copy_stream` after
+        // `compute_done[ev]` when its pinned copy is ready and fits `slot`;
+        // otherwise defer to Step 5 once `cuda.stream` finishes reading `slot`.
+        let next_candidate = find_next_eligible_host_dense(layer_idx, tail, prefetch.stride);
+        let deferred_next = match next_candidate {
+            Some((l_next, next_host)) => {
+                if prefetch.try_prefetch_pinned_after_compute(l_next, ev)? {
+                    None
+                } else {
+                    Some((l_next, next_host))
+                }
+            }
+            None => None,
+        };
+
+        // Step 4: CPU waits for `pinned_in` and runs `gate[L]` in parallel with
+        // GPU `up[L]` and `D2H(ffn_up)`.
+        d2h_event.synchronize()?;
+        let t_gate = (!prefetch.calibrated).then(Instant::now);
+        mantle_engine::forward::dense_ffn_host_gate(
+            &self.gate,
+            &pinned_in.as_slice()[..hidden],
+            scratch,
+        )
+        .map_err(|err| unsupported(format!("host dense FFN gate: {err}")))?;
+        let gate_ms = t_gate.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+
+        // Step 5: Wait for `y_up` D2H, clear slot-`ev` pending flags, drop
+        // `in_flight.resident`, read calibration DMA timing, launch any
+        // deferred `L_next` prefetch, and ensure `pinned_out` is free.
+        prefetch.d2h_up_done.synchronize()?;
+        prefetch.d2h_up_pending = false;
+        prefetch.h2d_pending[ev] = false;
+        prefetch.compute_pending[ev] = false;
+        drop(in_flight.resident);
+        let pcie_ms = if in_flight.timed {
+            prefetch
+                .timing
+                .as_ref()
+                .and_then(|pair| pair[ev].elapsed_ms().ok())
+        } else {
+            None
+        };
+        if let Some((l_next, next_host)) = deferred_next {
+            let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host);
+        }
+        if *h2d_pending {
+            h2d_event.synchronize()?;
+            *h2d_pending = false;
+        }
+
+        // Step 6: Finish activation + `down[L]` on CPU and update calibration.
+        let t_down = (!prefetch.calibrated).then(Instant::now);
+        mantle_engine::forward::dense_ffn_host_finish_with_up(
+            &mut pinned_out.as_mut_slice()[..hidden],
+            &self.down,
+            &mut prefetch.pinned_up.as_mut_slice()[..width],
+            activation == FfnActivation::Gelu,
+            round_bf16,
+            mlp_gate_scale,
+            mlp_down_scale,
+            scratch,
+        )
+        .map_err(|err| unsupported(format!("host dense FFN finish: {err}")))?;
+        let down_ms = t_down.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+
+        let mut should_disable = false;
+        if prefetch.forced_stride.is_none()
+            && !prefetch.calibrated
+            && let Some(pcie_ms) = pcie_ms
+        {
+            prefetch.calib_samples += 1;
+            prefetch.calib_pcie_ms += pcie_ms;
+            prefetch.calib_cpu_ms += gate_ms + down_ms;
+            prefetch.calib_stage_ms += in_flight.cpu_stage_ms;
+            if prefetch.calib_samples >= prefetch.calib_target {
+                let samples = prefetch.calib_samples as f64;
+                let chosen = choose_stride(
+                    prefetch.calib_pcie_ms / samples,
+                    prefetch.calib_cpu_ms / samples,
+                    prefetch.calib_stage_ms / samples,
+                );
+                prefetch.calibrated = true;
+                if chosen == 0 {
+                    should_disable = true;
+                } else {
+                    prefetch.stride = chosen;
+                }
+            }
+        }
+
+        // Step 7: Queue `H2D(pinned_out -> proj)` and record completion event.
+        y_dev.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+        h2d_event.record(cuda)?;
+        *h2d_pending = true;
+        Ok(should_disable)
     }
 
     pub(super) fn run_batch(
@@ -545,6 +1399,459 @@ mod tests {
             xsc2: cuda.alloc_f32(n * blocks).expect("xsc2"),
             reuse: QuantReuse::default(),
         }
+    }
+
+    #[test]
+    fn host_dense_decode_env_switch_parses_disable_values() {
+        assert!(host_dense_decode_env_enabled(None));
+        assert!(host_dense_decode_env_enabled(Some("1")));
+        assert!(host_dense_decode_env_enabled(Some("true")));
+        assert!(!host_dense_decode_env_enabled(Some("0")));
+        assert!(!host_dense_decode_env_enabled(Some("false")));
+        assert!(!host_dense_decode_env_enabled(Some("OFF")));
+        assert!(!host_dense_decode_env_enabled(Some("no")));
+        assert_eq!(host_dense_decode_stride_env(None), None);
+        assert_eq!(host_dense_decode_stride_env(Some("0")), None);
+        assert_eq!(host_dense_decode_stride_env(Some("abc")), None);
+        assert_eq!(host_dense_decode_stride_env(Some("1")), Some(1));
+        assert_eq!(host_dense_decode_stride_env(Some("2")), Some(2));
+        assert_eq!(
+            host_dense_decode_stride_env(Some("99")),
+            Some(MAX_HOST_DENSE_DECODE_STRIDE)
+        );
+    }
+
+    #[test]
+    fn choose_stride_selects_optimal_stride() {
+        assert_eq!(choose_stride(0.0, 2.0, 0.0), 0);
+        assert_eq!(choose_stride(2.0, 0.0, 0.0), 0);
+        assert_eq!(choose_stride(-1.0, 2.0, 0.0), 0);
+        assert_eq!(choose_stride(2.0, 2.0, -0.1), 0);
+        assert_eq!(choose_stride(f64::NAN, 2.0, 0.0), 0);
+        assert_eq!(choose_stride(f64::INFINITY, 2.0, 0.0), 0);
+        // Unpinned staging >= 45% of CPU gate+down disables hybrid decode.
+        assert_eq!(choose_stride(1.0, 2.0, 0.9), 0);
+        // Unpinned staging < 45% stays enabled.
+        assert_eq!(choose_stride(1.0, 2.0, 0.5), 1);
+        // Carina-like PCIe <= 1.15 * CPU gate+down -> stride 1.
+        assert_eq!(choose_stride(2.3, 2.0, 0.0), 1);
+        // Helix-like PCIe ~ 2.5x CPU gate+down -> stride 2.
+        assert_eq!(choose_stride(5.0, 2.0, 0.0), 2);
+        // Slower bus -> stride 3, and capped at 8.
+        assert_eq!(choose_stride(8.0, 2.0, 0.0), 3);
+        assert_eq!(choose_stride(500.0, 1.0, 0.0), MAX_HOST_DENSE_DECODE_STRIDE);
+    }
+
+    fn make_host_dense_test_layer(
+        cuda: &Cuda,
+        host: HostDenseFfn,
+        hidden: usize,
+        activation: FfnActivation,
+        round_bf16: bool,
+    ) -> DeviceLayer {
+        DeviceLayer {
+            residual: DeviceResidual::Single {
+                attn_norm: cuda.alloc_f32(hidden).expect("attn_norm"),
+                ffn_norm: cuda.alloc_f32(hidden).expect("ffn_norm"),
+            },
+            post_attn_norm: None,
+            post_ffn_norm: None,
+            attention: None,
+            short_conv: None,
+            delta_net: None,
+            mamba: None,
+            ngram_embed: None,
+            ffn: DeviceFfn::HostDense(Box::new(host)),
+            ffn_activation: activation,
+            round_bf16,
+            layer_scale: 1.0,
+            ple: None,
+            block: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hybrid_stack_token(
+        cuda: &Cuda,
+        blas: &Blas,
+        layers: &[DeviceLayer],
+        state: &mut HostDenseDecodePrefetchState,
+        x_init: &[f32],
+        hidden: usize,
+        width: usize,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+    ) -> Vec<f32> {
+        let mut x_host = x_init.to_vec();
+        let x_dev = cuda.alloc_f32(hidden).expect("x_dev");
+        let mut y_dev = cuda.alloc_f32(hidden).expect("y_dev");
+        let mut ffn_up_dev = cuda.alloc_f32(width).expect("ffn_up_dev");
+        let mut bf16_act = cuda.alloc_bf16(hidden.max(width)).expect("bf16_act");
+        let blocks = hidden.max(width).div_ceil(32);
+        let mut x_quant = cuda.alloc_i8(blocks * 32).expect("x_quant");
+        let mut x_scale = cuda.alloc_f32(blocks).expect("x_scale");
+
+        state.begin_token(cuda, layers, 0).expect("begin_token");
+        let mut layer_out = vec![0.0f32; hidden];
+        for (idx, layer) in layers.iter().enumerate() {
+            let DeviceFfn::HostDense(host) = &layer.ffn else {
+                unreachable!("test layers are all HostDense");
+            };
+            x_dev.upload(cuda, &x_host).expect("upload x");
+            state
+                .run_layer(
+                    cuda,
+                    blas,
+                    Int8Decode::Fast,
+                    host,
+                    idx,
+                    &layers[idx + 1..],
+                    layer.ffn_activation,
+                    layer.round_bf16,
+                    mlp_gate_scale,
+                    mlp_down_scale,
+                    &x_dev,
+                    &mut y_dev,
+                    &mut ffn_up_dev,
+                    &mut bf16_act,
+                    &mut x_quant,
+                    &mut x_scale,
+                )
+                .expect("run_layer");
+            y_dev.download(cuda, &mut layer_out).expect("download y");
+            for (dst, &delta) in x_host.iter_mut().zip(layer_out.iter()) {
+                *dst += 0.25 * delta;
+            }
+        }
+        state.end_token();
+        x_host
+    }
+
+    fn run_cpu_stack_token(
+        layers: &[DeviceLayer],
+        x_init: &[f32],
+        hidden: usize,
+        width: usize,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+    ) -> Vec<f32> {
+        let mut x_host = x_init.to_vec();
+        let mut scratch = mantle_engine::forward::DenseFfnHostScratch::new(hidden, width);
+        let mut layer_out = vec![0.0f32; hidden];
+        for layer in layers {
+            let DeviceFfn::HostDense(host) = &layer.ffn else {
+                unreachable!("test layers are all HostDense");
+            };
+            mantle_engine::forward::dense_ffn_host_scaled(
+                &mut layer_out,
+                &host.up,
+                &host.gate,
+                &host.down,
+                &x_host,
+                layer.ffn_activation == FfnActivation::Gelu,
+                layer.round_bf16,
+                mlp_gate_scale,
+                mlp_down_scale,
+                &mut scratch,
+            )
+            .expect("cpu stack layer");
+            for (dst, &delta) in x_host.iter_mut().zip(layer_out.iter()) {
+                *dst += 0.25 * delta;
+            }
+        }
+        x_host
+    }
+
+    fn residual_metrics(got: &[f32], expected: &[f32]) -> (f32, f32, f32) {
+        let mut max_abs = 0.0f32;
+        let mut max_ref = 0.0f32;
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&g, &e) in got.iter().zip(expected.iter()) {
+            max_abs = max_abs.max((g - e).abs());
+            max_ref = max_ref.max(e.abs());
+            let d = f64::from(g - e);
+            let r = f64::from(e);
+            sq_err += d * d;
+            sq_ref += r * r;
+        }
+        let rel_l2 = if sq_ref > 0.0 {
+            (sq_err / sq_ref).sqrt() as f32
+        } else {
+            0.0
+        };
+        (max_abs, max_ref, rel_l2)
+    }
+
+    #[test]
+    fn host_dense_decode_hybrid_matches_cpu_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = Blas::new(&cuda).expect("blas");
+        let hidden = 256usize;
+        let width = 512usize;
+
+        let build_layers = |kind: &str, activation: FfnActivation, round_bf16: bool| {
+            (0..5usize)
+                .map(|i| {
+                    let base = 100 + i as u64 * 100;
+                    let (up, gate, down) = match kind {
+                        "aq4-256" => (
+                            make_aq4_256_weight(&format!("l{i}.up"), width, hidden, base + 1),
+                            make_aq4_256_weight(&format!("l{i}.gate"), width, hidden, base + 2),
+                            make_aq4_256_weight(&format!("l{i}.down"), hidden, width, base + 3),
+                        ),
+                        "nq4-32" => (
+                            make_nq4_weight(&format!("l{i}.up"), width, hidden, base + 11),
+                            make_nq4_weight(&format!("l{i}.gate"), width, hidden, base + 12),
+                            make_nq4_weight(&format!("l{i}.down"), hidden, width, base + 13),
+                        ),
+                        "f16" => (
+                            make_f16_weight(&format!("l{i}.up"), width, hidden, base + 21),
+                            make_f16_weight(&format!("l{i}.gate"), width, hidden, base + 22),
+                            make_f16_weight(&format!("l{i}.down"), hidden, width, base + 23),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let host = HostDenseFfn::new(&cuda, up, gate, down, hidden).expect("host ffn");
+                    make_host_dense_test_layer(&cuda, host, hidden, activation, round_bf16)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        struct HybridCase {
+            kind: &'static str,
+            activation: FfnActivation,
+            round_bf16: bool,
+            gate_scale: f32,
+            down_scale: f32,
+            forced_stride: Option<usize>,
+            allow_pin: bool,
+            max_abs_tol: f32,
+            rel_l2_tol: f32,
+        }
+
+        let matrix = [
+            HybridCase {
+                kind: "aq4-256",
+                activation: FfnActivation::Silu,
+                round_bf16: false,
+                gate_scale: 1.0,
+                down_scale: 1.0,
+                forced_stride: Some(1),
+                allow_pin: true,
+                max_abs_tol: 0.08,
+                rel_l2_tol: 0.04,
+            },
+            HybridCase {
+                kind: "aq4-256",
+                activation: FfnActivation::Gelu,
+                round_bf16: true,
+                gate_scale: 1.2,
+                down_scale: 0.8,
+                forced_stride: Some(2),
+                allow_pin: true,
+                max_abs_tol: 0.08,
+                rel_l2_tol: 0.04,
+            },
+            HybridCase {
+                kind: "nq4-32",
+                activation: FfnActivation::Silu,
+                round_bf16: false,
+                gate_scale: 1.2,
+                down_scale: 0.8,
+                forced_stride: None,
+                allow_pin: true,
+                max_abs_tol: 0.08,
+                rel_l2_tol: 0.04,
+            },
+            HybridCase {
+                kind: "nq4-32",
+                activation: FfnActivation::Gelu,
+                round_bf16: true,
+                gate_scale: 1.0,
+                down_scale: 1.0,
+                forced_stride: Some(1),
+                allow_pin: false,
+                max_abs_tol: 0.08,
+                rel_l2_tol: 0.04,
+            },
+            HybridCase {
+                kind: "f16",
+                activation: FfnActivation::Silu,
+                round_bf16: false,
+                gate_scale: 1.2,
+                down_scale: 0.8,
+                forced_stride: Some(1),
+                allow_pin: true,
+                max_abs_tol: 5e-3,
+                rel_l2_tol: 5e-3,
+            },
+            HybridCase {
+                kind: "f16",
+                activation: FfnActivation::Gelu,
+                round_bf16: true,
+                gate_scale: 1.0,
+                down_scale: 1.0,
+                forced_stride: None,
+                allow_pin: false,
+                max_abs_tol: 1e-2,
+                rel_l2_tol: 1e-2,
+            },
+        ];
+
+        for HybridCase {
+            kind,
+            activation,
+            round_bf16,
+            gate_scale: g_scale,
+            down_scale: d_scale,
+            forced_stride,
+            allow_pin,
+            max_abs_tol,
+            rel_l2_tol,
+        } in matrix
+        {
+            let layers = build_layers(kind, activation, round_bf16);
+            let mut state = HostDenseDecodePrefetchState::new_for_test(
+                &cuda,
+                &layers,
+                forced_stride,
+                allow_pin,
+            );
+            assert!(
+                matches!(state, HostDenseDecodePrefetchState::Active(_)),
+                "{kind}: expected active prefetch state"
+            );
+
+            let mut x_hybrid = seeded_values(hidden, 9001, 0.5);
+            let mut x_cpu = x_hybrid.clone();
+            let wrong_x: Vec<f32> = x_hybrid.iter().map(|&v| -v).collect();
+            let wrong_ref = run_cpu_stack_token(&layers, &wrong_x, hidden, width, g_scale, d_scale);
+
+            for step in 0..3usize {
+                x_hybrid = run_hybrid_stack_token(
+                    &cuda, &blas, &layers, &mut state, &x_hybrid, hidden, width, g_scale, d_scale,
+                );
+                x_cpu = run_cpu_stack_token(&layers, &x_cpu, hidden, width, g_scale, d_scale);
+
+                assert!(
+                    x_hybrid.iter().all(|v| v.is_finite()) && x_cpu.iter().all(|v| v.is_finite()),
+                    "{kind} step={step}: non-finite output"
+                );
+                let (max_abs, max_ref, rel_l2) = residual_metrics(&x_hybrid, &x_cpu);
+                let (wrong_abs, _, wrong_rel_l2) = residual_metrics(&wrong_ref, &x_cpu);
+                assert!(
+                    max_ref > 1e-2,
+                    "{kind} step={step}: degenerate reference max={max_ref}"
+                );
+                assert!(
+                    wrong_rel_l2 > 10.0 * rel_l2.max(1e-6),
+                    "{kind} step={step}: weak test sensitivity residual_rel_l2={rel_l2} vs wrong_input_rel_l2={wrong_rel_l2}"
+                );
+                assert!(
+                    max_abs <= max_abs_tol * max_ref.max(1.0) && rel_l2 <= rel_l2_tol,
+                    "{kind} {activation:?} bf16={round_bf16} scales=({g_scale},{d_scale}) stride={forced_stride:?} pin={allow_pin} step={step}: \
+                     max_abs={max_abs} (max_ref={max_ref}), rel_l2={rel_l2} [wrong_input_max_abs={wrong_abs}, wrong_input_rel_l2={wrong_rel_l2}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_dense_decode_release_slot_and_resume() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = Blas::new(&cuda).expect("blas");
+        let hidden = 256usize;
+        let width = 512usize;
+
+        let layers: Vec<DeviceLayer> = (0..4usize)
+            .map(|i| {
+                let base = 500 + i as u64 * 100;
+                let host = HostDenseFfn::new(
+                    &cuda,
+                    make_f16_weight(&format!("r{i}.up"), width, hidden, base + 1),
+                    make_f16_weight(&format!("r{i}.gate"), width, hidden, base + 2),
+                    make_f16_weight(&format!("r{i}.down"), hidden, width, base + 3),
+                    hidden,
+                )
+                .expect("host ffn");
+                make_host_dense_test_layer(&cuda, host, hidden, FfnActivation::Silu, false)
+            })
+            .collect();
+
+        let mut state = HostDenseDecodePrefetchState::new_for_test(&cuda, &layers, None, true);
+        let x0 = seeded_values(hidden, 4242, 0.5);
+        let _ = run_hybrid_stack_token(
+            &cuda, &blas, &layers, &mut state, &x0, hidden, width, 1.0, 1.0,
+        );
+
+        let (saved_stride, saved_pinned_count) = match &state {
+            HostDenseDecodePrefetchState::Active(p) => {
+                assert!(
+                    p.slot.is_allocated(),
+                    "slot should be allocated after decode"
+                );
+                assert!(p.calibrated, "auto-calibration should complete on token 0");
+                let pinned_count = p.pinned_ups.iter().filter(|entry| entry.is_some()).count();
+                assert!(pinned_count > 0, "expected lazily pinned up weights");
+                (p.stride, pinned_count)
+            }
+            _ => panic!("expected Active state after token 0"),
+        };
+
+        assert!(
+            state.release_device_slot(),
+            "release_device_slot must report freed VRAM slot"
+        );
+        assert!(
+            !state.release_device_slot(),
+            "second release_device_slot must be a no-op"
+        );
+        match &state {
+            HostDenseDecodePrefetchState::Active(p) => {
+                assert!(!p.slot.is_allocated(), "slot must be released");
+                assert!(p.calibrated, "calibration must survive slot release");
+                assert_eq!(p.stride, saved_stride, "stride must survive slot release");
+                assert_eq!(
+                    p.pinned_ups.iter().filter(|entry| entry.is_some()).count(),
+                    saved_pinned_count,
+                    "pinned_ups must survive slot release"
+                );
+            }
+            _ => panic!("release_device_slot must keep state Active"),
+        }
+
+        let x1 = seeded_values(hidden, 7777, 0.5);
+        let got = run_hybrid_stack_token(
+            &cuda, &blas, &layers, &mut state, &x1, hidden, width, 1.2, 0.8,
+        );
+        let expected = run_cpu_stack_token(&layers, &x1, hidden, width, 1.2, 0.8);
+        let wrong = run_cpu_stack_token(
+            &layers,
+            &x1.iter().map(|&v| -v).collect::<Vec<_>>(),
+            hidden,
+            width,
+            1.2,
+            0.8,
+        );
+        match &state {
+            HostDenseDecodePrefetchState::Active(p) => {
+                assert!(p.slot.is_allocated(), "slot must reallocate on resume");
+                assert_eq!(p.stride, saved_stride, "stride must be preserved on resume");
+            }
+            _ => panic!("expected Active state after resume"),
+        }
+        let (max_abs, max_ref, rel_l2) = residual_metrics(&got, &expected);
+        let (wrong_abs, _, wrong_rel_l2) = residual_metrics(&wrong, &expected);
+        assert!(
+            max_abs <= 5e-3 * max_ref.max(1.0) && rel_l2 <= 5e-3,
+            "resume parity failed: max_abs={max_abs} (max_ref={max_ref}), rel_l2={rel_l2} \
+             [wrong_input_max_abs={wrong_abs}, wrong_input_rel_l2={wrong_rel_l2}]"
+        );
     }
 
     #[test]

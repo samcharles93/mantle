@@ -93,86 +93,141 @@ pub(super) fn run_decoder_layers_inner(
     let mut ready: Option<usize> = None;
     let mut pending_residual = false;
 
-    if use_segments {
-        upload_step_meta(cuda, step_meta, token, pos, rope_pos)?;
-        let graphs_ref = graphs.expect("checked above");
-        let mut idx = first;
-        while idx < layers.len() {
-            if layer_segment_graphable(&layers[idx], kv, pos) {
-                let mut end = idx + 1;
-                while end < layers.len() && layer_segment_graphable(&layers[end], kv, pos) {
-                    end += 1;
-                }
-                let key = SegmentGraphKey {
-                    start: idx,
-                    end,
-                    pre_ffn_only: false,
-                    pending_wb_in: pending_residual,
-                    mode: int8_decode,
-                    chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
-                    qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..end], kv, pos),
-                };
-                let (prev, rest) = layers.split_at_mut(idx);
-                let prev_post_ffn = if pending_residual {
-                    prev.last().and_then(|l| l.post_ffn_norm.as_ref())
-                } else {
-                    None
-                };
-                let seg_layers = &mut rest[..end - idx];
-                graphs_ref.run_segment(cuda, key, |cuda| {
-                    run_single_layer_segment(
+    scratch.host_dense_decode.begin_token(cuda, layers, first)?;
+    let loop_res: Result<(), DeviceError> = (|| {
+        if use_segments {
+            upload_step_meta(cuda, step_meta, token, pos, rope_pos)?;
+            let graphs_ref = graphs.as_deref_mut().expect("checked above");
+            let mut idx = first;
+            while idx < layers.len() {
+                if layer_segment_graphable(&layers[idx], kv, pos) {
+                    let mut end = idx + 1;
+                    while end < layers.len() && layer_segment_graphable(&layers[end], kv, pos) {
+                        end += 1;
+                    }
+                    let key = SegmentGraphKey {
+                        start: idx,
+                        end,
+                        pre_ffn_only: false,
+                        pending_wb_in: pending_residual,
+                        mode: int8_decode,
+                        chunk_counts: attention_chunk_counts(
+                            &layers[idx..end],
+                            pos,
+                            cuda.sm_count(),
+                        ),
+                        qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..end], kv, pos),
+                    };
+                    let (prev, rest) = layers.split_at_mut(idx);
+                    let prev_post_ffn = if pending_residual {
+                        prev.last().and_then(|l| l.post_ffn_norm.as_ref())
+                    } else {
+                        None
+                    };
+                    let seg_layers = &mut rest[..end - idx];
+                    graphs_ref.run_segment(cuda, key, |cuda| {
+                        run_single_layer_segment(
+                            cuda,
+                            blas,
+                            seg_layers,
+                            idx,
+                            kv,
+                            scratch,
+                            pos,
+                            rope_pos,
+                            dims,
+                            rms_epsilon,
+                            post_norm_eps,
+                            residual_scale,
+                            attn_logit_softcap,
+                            mamba_cfg,
+                            int8_decode,
+                            Some(step_meta),
+                            pending_residual,
+                            prev_post_ffn,
+                        )
+                    })?;
+                    pending_residual = true;
+                    idx = end;
+                } else if layer_pre_ffn_graphable(&layers[idx], kv, pos) {
+                    let key = SegmentGraphKey {
+                        start: idx,
+                        end: idx + 1,
+                        pre_ffn_only: true,
+                        pending_wb_in: pending_residual,
+                        mode: int8_decode,
+                        chunk_counts: attention_chunk_counts(
+                            &layers[idx..idx + 1],
+                            pos,
+                            cuda.sm_count(),
+                        ),
+                        qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..idx + 1], kv, pos),
+                    };
+                    let (prev, rest) = layers.split_at_mut(idx);
+                    let prev_post_ffn = if pending_residual {
+                        prev.last().and_then(|l| l.post_ffn_norm.as_ref())
+                    } else {
+                        None
+                    };
+                    let (layer, tail) = rest.split_first_mut().expect("idx < layers.len()");
+                    let ffn_ready = ffn_quantised_width(layer, int8_decode);
+                    graphs_ref.run_segment(cuda, key, |cuda| {
+                        let _ = run_single_layer_pre_ffn(
+                            cuda,
+                            blas,
+                            layer,
+                            idx,
+                            kv,
+                            None,
+                            scratch,
+                            pos,
+                            rope_pos,
+                            dims,
+                            rms_epsilon,
+                            post_norm_eps,
+                            residual_scale,
+                            attn_logit_softcap,
+                            mamba_cfg,
+                            int8_decode,
+                            Some(step_meta),
+                            None,
+                            pending_residual,
+                            prev_post_ffn,
+                            false,
+                            None,
+                        )?;
+                        Ok(())
+                    })?;
+                    run_single_layer_ffn(
                         cuda,
                         blas,
-                        seg_layers,
-                        idx,
-                        kv,
                         scratch,
-                        pos,
-                        rope_pos,
+                        layer,
+                        tail,
+                        idx,
                         dims,
-                        rms_epsilon,
-                        post_norm_eps,
-                        residual_scale,
-                        attn_logit_softcap,
-                        mamba_cfg,
                         int8_decode,
-                        Some(step_meta),
-                        pending_residual,
-                        prev_post_ffn,
-                    )
-                })?;
-                pending_residual = true;
-                idx = end;
-            } else if layer_pre_ffn_graphable(&layers[idx], kv, pos) {
-                let key = SegmentGraphKey {
-                    start: idx,
-                    end: idx + 1,
-                    pre_ffn_only: true,
-                    pending_wb_in: pending_residual,
-                    mode: int8_decode,
-                    chunk_counts: attention_chunk_counts(
-                        &layers[idx..idx + 1],
-                        pos,
-                        cuda.sm_count(),
-                    ),
-                    qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..idx + 1], kv, pos),
-                };
-                let (prev, rest) = layers.split_at_mut(idx);
-                let prev_post_ffn = if pending_residual {
-                    prev.last().and_then(|l| l.post_ffn_norm.as_ref())
+                        ffn_ready,
+                        Some(graphs_ref),
+                    )?;
+                    pending_residual = true;
+                    idx += 1;
                 } else {
-                    None
-                };
-                let layer = &mut rest[0];
-                let ffn_ready = ffn_quantised_width(layer, int8_decode);
-                graphs_ref.run_segment(cuda, key, |cuda| {
-                    let _ = run_single_layer_pre_ffn(
+                    // Non-graphable layer (e.g. SpeCache, ring overflow, or Gemma 4 rounded FFN).
+                    let (prev, rest) = layers.split_at_mut(idx);
+                    let prev_post_ffn = if pending_residual {
+                        prev.last().and_then(|l| l.post_ffn_norm.as_ref())
+                    } else {
+                        None
+                    };
+                    let (layer, tail) = rest.split_first_mut().expect("idx < layers.len()");
+                    let ffn_ready = run_single_layer_pre_ffn(
                         cuda,
                         blas,
                         layer,
                         idx,
                         kv,
-                        None,
+                        specache.as_deref_mut(),
                         scratch,
                         pos,
                         rope_pos,
@@ -183,42 +238,60 @@ pub(super) fn run_decoder_layers_inner(
                         attn_logit_softcap,
                         mamba_cfg,
                         int8_decode,
-                        Some(step_meta),
                         None,
+                        Some(graphs_ref),
                         pending_residual,
                         prev_post_ffn,
                         false,
                         None,
                     )?;
-                    Ok(())
-                })?;
-                run_single_layer_ffn(
-                    cuda,
-                    blas,
-                    scratch,
-                    layer,
-                    idx,
-                    dims,
-                    int8_decode,
-                    ffn_ready,
-                    Some(graphs_ref),
-                )?;
-                pending_residual = true;
-                idx += 1;
-            } else {
-                // Non-graphable layer (e.g. SpeCache, ring overflow, or Gemma 4 rounded FFN).
-                let (prev, rest) = layers.split_at_mut(idx);
-                let prev_post_ffn = if pending_residual {
-                    prev.last().and_then(|l| l.post_ffn_norm.as_ref())
-                } else {
-                    None
-                };
-                let layer = &mut rest[0];
+                    if layer.round_bf16 {
+                        run_rounded_ffn_block(
+                            cuda,
+                            blas,
+                            scratch,
+                            layer,
+                            tail,
+                            per_layer,
+                            idx,
+                            dims,
+                            rms_epsilon,
+                            post_norm_eps,
+                            int8_decode,
+                            ffn_ready,
+                            Some(graphs_ref),
+                        )?;
+                        pending_residual = false;
+                    } else {
+                        run_single_layer_ffn(
+                            cuda,
+                            blas,
+                            scratch,
+                            layer,
+                            tail,
+                            idx,
+                            dims,
+                            int8_decode,
+                            ffn_ready,
+                            Some(graphs_ref),
+                        )?;
+                        pending_residual = true;
+                    }
+                    idx += 1;
+                }
+            }
+        } else {
+            for index in first..layers.len() {
+                let (head, tail) = layers.split_at_mut(index + 1);
+                let layer = &mut head[index];
+                let next = tail.first();
+                nvtx::set_layer(index);
+                let _layer = nvtx_range!("L{index} layer [1 row]");
                 let ffn_ready = run_single_layer_pre_ffn(
                     cuda,
                     blas,
                     layer,
-                    idx,
+                    index,
                     kv,
                     specache.as_deref_mut(),
                     scratch,
@@ -231,178 +304,122 @@ pub(super) fn run_decoder_layers_inner(
                     attn_logit_softcap,
                     mamba_cfg,
                     int8_decode,
-                    None,
-                    Some(graphs_ref),
-                    pending_residual,
-                    prev_post_ffn,
+                    dev_meta,
+                    graphs.as_deref_mut(),
                     false,
                     None,
+                    attn_norm_done,
+                    ready.take(),
                 )?;
+                attn_norm_done = false;
+
                 if layer.round_bf16 {
+                    let _p = PhaseScope::new(cuda, Phase::Ffn);
+                    let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
                     run_rounded_ffn_block(
                         cuda,
                         blas,
                         scratch,
                         layer,
+                        tail,
                         per_layer,
-                        idx,
+                        index,
                         dims,
                         rms_epsilon,
                         post_norm_eps,
                         int8_decode,
                         ffn_ready,
-                        Some(graphs_ref),
+                        graphs.as_deref_mut(),
                     )?;
-                    pending_residual = false;
+                    drop(_n);
+                    drop(_p);
                 } else {
                     run_single_layer_ffn(
                         cuda,
                         blas,
                         scratch,
                         layer,
-                        idx,
+                        tail,
+                        index,
                         dims,
                         int8_decode,
                         ffn_ready,
-                        Some(graphs_ref),
+                        graphs.as_deref_mut(),
                     )?;
-                    pending_residual = true;
-                }
-                idx += 1;
-            }
-        }
-    } else {
-        for index in first..layers.len() {
-            let (head, tail) = layers.split_at_mut(index + 1);
-            let layer = &mut head[index];
-            let next = tail.first();
-            nvtx::set_layer(index);
-            let _layer = nvtx_range!("L{index} layer [1 row]");
-            let ffn_ready = run_single_layer_pre_ffn(
-                cuda,
-                blas,
-                layer,
-                index,
-                kv,
-                specache.as_deref_mut(),
-                scratch,
-                pos,
-                rope_pos,
-                dims,
-                rms_epsilon,
-                post_norm_eps,
-                residual_scale,
-                attn_logit_softcap,
-                mamba_cfg,
-                int8_decode,
-                dev_meta,
-                graphs.as_deref_mut(),
-                false,
-                None,
-                attn_norm_done,
-                ready.take(),
-            )?;
-            attn_norm_done = false;
 
-            if layer.round_bf16 {
-                let _p = PhaseScope::new(cuda, Phase::Ffn);
-                let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
-                run_rounded_ffn_block(
-                    cuda,
-                    blas,
-                    scratch,
-                    layer,
-                    per_layer,
-                    index,
-                    dims,
-                    rms_epsilon,
-                    post_norm_eps,
-                    int8_decode,
-                    ffn_ready,
-                    graphs.as_deref_mut(),
-                )?;
-                drop(_n);
-                drop(_p);
-            } else {
-                run_single_layer_ffn(
-                    cuda,
-                    blas,
-                    scratch,
-                    layer,
-                    index,
-                    dims,
-                    int8_decode,
-                    ffn_ready,
-                    graphs.as_deref_mut(),
-                )?;
-
-                // The FFN residual and the norm that follows it (the next
-                // layer's attention norm, or the output norm after the last
-                // layer) share a launch. A tap wants the residual stream
-                // between them, so a tapped run keeps them apart.
-                let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
-                let (norm_weight, norm_label) = match next {
-                    Some(next) => (next.single_norms()?.0, "attn_norm"),
-                    None => (output_norm, "output_norm"),
-                };
-                if taps.is_none() && (next.is_some() || !skip_head) {
-                    ready = match next {
-                        Some(next) => attn_quantised_width(next, int8_decode),
-                        None => {
-                            lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen)
-                        }
+                    // The FFN residual and the norm that follows it (the next
+                    // layer's attention norm, or the output norm after the last
+                    // layer) share a launch. A tap wants the residual stream
+                    // between them, so a tapped run keeps them apart.
+                    let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
+                    let (norm_weight, norm_label) = match next {
+                        Some(next) => (next.single_norms()?.0, "attn_norm"),
+                        None => (output_norm, "output_norm"),
                     };
-                    let _n = span!(
-                        cuda,
-                        Op::ResidualNorm,
-                        cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
-                        "L{index} ffn_residual_{norm_label} [1x{}]",
-                        dims.hidden
-                    );
-                    ResidualRmsNorm {
-                        x: &mut scratch.x,
-                        branch: Some(&scratch.proj),
-                        post_weight: layer.post_ffn_norm.as_ref(),
-                        scale: residual_scale,
-                        norm_weight,
-                        out: &mut scratch.norm,
-                        quant: ready.map(|cols| QuantTarget {
-                            xq: &mut scratch.x_quant,
-                            xs: &mut scratch.x_scale,
-                            cols,
-                        }),
-                        eps: rms_epsilon,
-                        n: dims.hidden,
-                        round_x: false,
-                        round_norm: false,
-                    }
-                    .run_with_post_eps(cuda, post_norm_eps)?;
-                    attn_norm_done = true;
-                } else {
-                    let _n = span!(
-                        cuda,
-                        Op::Residual,
-                        cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
-                        "L{index} ffn_residual [1x{}]",
-                        dims.hidden
-                    );
-                    if let Some(post) = &layer.post_ffn_norm {
-                        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, post_norm_eps)?;
-                        residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
+                    if taps.is_none() && (next.is_some() || !skip_head) {
+                        ready = match next {
+                            Some(next) => attn_quantised_width(next, int8_decode),
+                            None => lm_head_quantised_width_for_screen(
+                                output,
+                                int8_decode,
+                                lm_head_screen,
+                            ),
+                        };
+                        let _n = span!(
+                            cuda,
+                            Op::ResidualNorm,
+                            cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
+                            "L{index} ffn_residual_{norm_label} [1x{}]",
+                            dims.hidden
+                        );
+                        ResidualRmsNorm {
+                            x: &mut scratch.x,
+                            branch: Some(&scratch.proj),
+                            post_weight: layer.post_ffn_norm.as_ref(),
+                            scale: residual_scale,
+                            norm_weight,
+                            out: &mut scratch.norm,
+                            quant: ready.map(|cols| QuantTarget {
+                                xq: &mut scratch.x_quant,
+                                xs: &mut scratch.x_scale,
+                                cols,
+                            }),
+                            eps: rms_epsilon,
+                            n: dims.hidden,
+                            round_x: false,
+                            round_norm: false,
+                        }
+                        .run_with_post_eps(cuda, post_norm_eps)?;
+                        attn_norm_done = true;
                     } else {
-                        residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
+                        let _n = span!(
+                            cuda,
+                            Op::Residual,
+                            cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
+                            "L{index} ffn_residual [1x{}]",
+                            dims.hidden
+                        );
+                        if let Some(post) = &layer.post_ffn_norm {
+                            rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, post_norm_eps)?;
+                            residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
+                        } else {
+                            residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
+                        }
                     }
+                    drop(_p);
                 }
-                drop(_p);
-            }
 
-            if let Some(taps) = taps.as_deref_mut() {
-                let mut row = vec![0.0; dims.hidden];
-                scratch.x.download(cuda, &mut row)?;
-                taps.push(row);
+                if let Some(taps) = taps.as_deref_mut() {
+                    let mut row = vec![0.0; dims.hidden];
+                    scratch.x.download(cuda, &mut row)?;
+                    taps.push(row);
+                }
             }
         }
-    }
+        Ok(())
+    })();
+    scratch.host_dense_decode.end_token();
+    loop_res?;
 
     if skip_head {
         if pending_residual {
@@ -689,11 +706,63 @@ fn run_single_layer_pre_ffn(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_host_dense_decode(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    layer: &DeviceLayer,
+    host: &HostDenseFfn,
+    index: usize,
+    tail: &[DeviceLayer],
+    hidden: usize,
+    mode: Int8Decode,
+) -> Result<(), DeviceError> {
+    let _p = PhaseScope::new(cuda, Phase::Ffn);
+    let _n = span!(
+        cuda,
+        Op::GateUp,
+        Cost::traffic(0),
+        "L{index} host_ffn [1x{hidden}]"
+    );
+    let mlp_gate_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_gate);
+    let mlp_down_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_down);
+    let Scratch {
+        norm,
+        proj,
+        ffn_up,
+        bf16_act,
+        x_quant,
+        x_scale,
+        host_dense_decode,
+        ..
+    } = scratch;
+    host_dense_decode.run_layer(
+        cuda,
+        blas,
+        mode,
+        host,
+        index,
+        tail,
+        layer.ffn_activation,
+        layer.round_bf16,
+        mlp_gate_scale,
+        mlp_down_scale,
+        norm,
+        proj,
+        ffn_up,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_single_layer_ffn(
     cuda: &Cuda,
     blas: &Blas,
     scratch: &mut Scratch,
     layer: &mut DeviceLayer,
+    tail: &[DeviceLayer],
     index: usize,
     dims: &Dims,
     int8_decode: Int8Decode,
@@ -702,6 +771,19 @@ fn run_single_layer_ffn(
 ) -> Result<(), DeviceError> {
     let _p = PhaseScope::new(cuda, Phase::Ffn);
     let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
+    if let DeviceFfn::HostDense(host) = &layer.ffn {
+        return run_host_dense_decode(
+            cuda,
+            blas,
+            scratch,
+            layer,
+            host,
+            index,
+            tail,
+            dims.hidden,
+            int8_decode,
+        );
+    }
     let mut ran_routed = false;
     match &mut layer.ffn {
         DeviceFfn::HostRouted(routed) => {
@@ -827,6 +909,7 @@ fn run_single_layer_segment(
             blas,
             scratch,
             layer,
+            &[],
             index,
             dims,
             int8_decode,
@@ -1671,12 +1754,16 @@ pub(super) fn run_ffn(
             "L{} host_ffn [1x{hidden}]",
             nvtx::layer()
         );
-        return host.run_single(
+        let mlp_gate_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_gate);
+        let mlp_down_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_down);
+        return host.run_single_scaled(
             cuda,
             &scratch.norm,
             &mut scratch.proj,
             layer.ffn_activation,
             layer.round_bf16,
+            mlp_gate_scale,
+            mlp_down_scale,
         );
     }
     if let Some(graphs) = graphs
@@ -1901,6 +1988,7 @@ pub(super) fn run_rounded_ffn_block(
     blas: &Blas,
     scratch: &mut Scratch,
     layer: &DeviceLayer,
+    tail: &[DeviceLayer],
     per_layer: Option<&DevicePerLayerInputs>,
     index: usize,
     dims: &Dims,
@@ -1911,7 +1999,11 @@ pub(super) fn run_rounded_ffn_block(
     graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
     let hidden = dims.hidden;
-    run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, graphs)?;
+    if let DeviceFfn::HostDense(host) = &layer.ffn {
+        run_host_dense_decode(cuda, blas, scratch, layer, host, index, tail, hidden, mode)?;
+    } else {
+        run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, graphs)?;
+    }
 
     // Round the branch output, then its post-FFN norm when the layer has one,
     // and round the update as the reference does.

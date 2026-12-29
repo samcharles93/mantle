@@ -62,16 +62,14 @@ const GATED_ACT_PAR_MIN_ELEMS: usize = 131_072;
 /// SIMD lanes and any scalar tail match the serial pass bit-for-bit.
 const GATED_ACT_CHUNK_ELEMS: usize = 16_384;
 
-fn apply_gated_activation_chunk(
+fn apply_gated_activation_prerounded_chunk(
     act: &mut [f32],
-    gate: &mut [f32],
-    up: &mut [f32],
+    gate: &[f32],
+    up: &[f32],
     use_gelu: bool,
     round_bf16_act: bool,
 ) {
     if round_bf16_act {
-        round_bf16_in_place(up);
-        round_bf16_in_place(gate);
         for i in 0..act.len() {
             let a = if use_gelu {
                 exact_gelu_tanh_f64(gate[i])
@@ -90,6 +88,40 @@ fn apply_gated_activation_chunk(
             act[i] *= up[i];
         }
     }
+}
+
+fn apply_gated_activation_chunk(
+    act: &mut [f32],
+    gate: &mut [f32],
+    up: &mut [f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+) {
+    if round_bf16_act {
+        round_bf16_in_place(up);
+        round_bf16_in_place(gate);
+    }
+    apply_gated_activation_prerounded_chunk(act, gate, up, use_gelu, round_bf16_act);
+}
+
+fn apply_gated_activation_prerounded(
+    act: &mut [f32],
+    gate: &[f32],
+    up: &[f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+) {
+    if act.len() < GATED_ACT_PAR_MIN_ELEMS {
+        apply_gated_activation_prerounded_chunk(act, gate, up, use_gelu, round_bf16_act);
+        return;
+    }
+    mantle_kernels::parallel::init();
+    act.par_chunks_mut(GATED_ACT_CHUNK_ELEMS)
+        .zip(gate.par_chunks(GATED_ACT_CHUNK_ELEMS))
+        .zip(up.par_chunks(GATED_ACT_CHUNK_ELEMS))
+        .for_each(|((act_c, gate_c), up_c)| {
+            apply_gated_activation_prerounded_chunk(act_c, gate_c, up_c, use_gelu, round_bf16_act);
+        });
 }
 
 pub(crate) fn apply_gated_activation(
@@ -114,6 +146,159 @@ pub(crate) fn apply_gated_activation(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_gated_down(
+    out: &mut [f32],
+    down_w: &Weight,
+    up: &mut [f32],
+    gate: &mut [f32],
+    act: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+    mlp_gate_scale: f32,
+    mlp_down_scale: f32,
+) -> Result<(), ForwardError> {
+    if mlp_gate_scale == 1.0 {
+        apply_gated_activation(act, gate, up, use_gelu, round_bf16_act);
+    } else {
+        if round_bf16_act {
+            round_bf16_in_place(up);
+            round_bf16_in_place(gate);
+        }
+        for value in gate.iter_mut() {
+            *value *= mlp_gate_scale;
+        }
+        apply_gated_activation_prerounded(act, gate, up, use_gelu, round_bf16_act);
+    }
+    matvec(out, down_w, act, quant_q16, quant_scales)?;
+    let out_len = down_w.rows();
+    if round_bf16_act {
+        round_bf16_in_place(&mut out[..out_len]);
+    }
+    if mlp_down_scale != 1.0 {
+        for value in &mut out[..out_len] {
+            *value *= mlp_down_scale;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates only the gate projection (`scratch.gate[..width] = gate @ x`) for
+/// one host-resident dense FFN layer so the GPU can evaluate `up` concurrently.
+pub fn dense_ffn_host_gate(
+    gate_w: &Weight,
+    x: &[f32],
+    scratch: &mut DenseFfnHostScratch,
+) -> Result<(), ForwardError> {
+    let ffn_len = gate_w.rows();
+    scratch.ensure_rows(1, x.len(), ffn_len);
+    matvec(
+        &mut scratch.gate[..ffn_len],
+        gate_w,
+        x,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )
+}
+
+/// Finishes one host-resident dense FFN layer after `scratch.gate` has been
+/// filled by [`dense_ffn_host_gate`] and `up` has been supplied externally
+/// (for example, computed on the GPU).
+#[allow(clippy::too_many_arguments)]
+pub fn dense_ffn_host_finish_with_up(
+    out: &mut [f32],
+    down_w: &Weight,
+    up: &mut [f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+    mlp_gate_scale: f32,
+    mlp_down_scale: f32,
+    scratch: &mut DenseFfnHostScratch,
+) -> Result<(), ForwardError> {
+    let ffn_len = down_w.cols();
+    if up.len() < ffn_len {
+        return Err(shape_error(
+            down_w.name(),
+            "up projection shorter than down projection columns",
+        ));
+    }
+    if scratch.gate.len() < ffn_len {
+        return Err(shape_error(
+            down_w.name(),
+            "gate scratch shorter than down projection columns",
+        ));
+    }
+    scratch.ensure_rows(1, out.len(), ffn_len);
+    let DenseFfnHostScratch {
+        gate,
+        act,
+        quant_q16,
+        quant_scales,
+        ..
+    } = scratch;
+    finish_gated_down(
+        out,
+        down_w,
+        &mut up[..ffn_len],
+        &mut gate[..ffn_len],
+        &mut act[..ffn_len],
+        quant_q16,
+        quant_scales,
+        use_gelu,
+        round_bf16_act,
+        mlp_gate_scale,
+        mlp_down_scale,
+    )
+}
+
+/// Evaluates one host-resident dense gated FFN (`up`, `gate`, activation, `down`)
+/// with optional Mamba gate/down output multipliers for a single `[hidden]` vector.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_ffn_host_scaled(
+    out: &mut [f32],
+    up_w: &Weight,
+    gate_w: &Weight,
+    down_w: &Weight,
+    x: &[f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+    mlp_gate_scale: f32,
+    mlp_down_scale: f32,
+    scratch: &mut DenseFfnHostScratch,
+) -> Result<(), ForwardError> {
+    let ffn_len = up_w.rows();
+    scratch.ensure_rows(1, x.len().max(out.len()), ffn_len);
+    let DenseFfnHostScratch {
+        up,
+        gate,
+        act,
+        quant_q16,
+        quant_scales,
+    } = scratch;
+    matvec_group(
+        [&mut up[..ffn_len], &mut gate[..ffn_len]],
+        [up_w, gate_w],
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    finish_gated_down(
+        out,
+        down_w,
+        &mut up[..ffn_len],
+        &mut gate[..ffn_len],
+        &mut act[..ffn_len],
+        quant_q16,
+        quant_scales,
+        use_gelu,
+        round_bf16_act,
+        mlp_gate_scale,
+        mlp_down_scale,
+    )
+}
+
 /// Evaluates one host-resident dense gated FFN (`up`, `gate`, activation, `down`)
 /// for a single `[hidden]` input vector.
 #[allow(clippy::too_many_arguments)]
@@ -127,30 +312,18 @@ pub fn dense_ffn_host(
     round_bf16_act: bool,
     scratch: &mut DenseFfnHostScratch,
 ) -> Result<(), ForwardError> {
-    let ffn_len = up_w.rows();
-    scratch.ensure_rows(1, x.len(), ffn_len);
-    let up = &mut scratch.up[..ffn_len];
-    let gate = &mut scratch.gate[..ffn_len];
-    let act = &mut scratch.act[..ffn_len];
-    matvec_group(
-        [up, gate],
-        [up_w, gate_w],
-        x,
-        &mut scratch.quant_q16,
-        &mut scratch.quant_scales,
-    )?;
-    apply_gated_activation(act, gate, up, use_gelu, round_bf16_act);
-    matvec(
+    dense_ffn_host_scaled(
         out,
+        up_w,
+        gate_w,
         down_w,
-        act,
-        &mut scratch.quant_q16,
-        &mut scratch.quant_scales,
-    )?;
-    if round_bf16_act {
-        round_bf16_in_place(out);
-    }
-    Ok(())
+        x,
+        use_gelu,
+        round_bf16_act,
+        1.0,
+        1.0,
+        scratch,
+    )
 }
 
 /// The routed-expert activation for one gate/up pair.
@@ -399,6 +572,112 @@ mod tests {
                     got_up.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     want_up.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "up mismatch len={len} gelu={use_gelu} bf16={round_bf16_act}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_ffn_host_split_matches_dense_ffn_host_bit_for_bit() {
+        let hidden = 64usize;
+        let width = 128usize;
+
+        let make_weight = |name: &str, rows: usize, cols: usize, seed: usize| -> Weight {
+            let mut raw = Vec::with_capacity(rows * cols * 4);
+            for i in 0..(rows * cols) {
+                let v = (((i * 37 + seed * 19 + 11) % 251) as f32 / 125.0 - 1.0) * 0.25;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let mat = crate::model::Mat::from_owned(rows, cols, mcf::DType::F32, raw)
+                .expect("dense f32 mat");
+            Weight::Dense {
+                name: name.to_string(),
+                mat,
+            }
+        };
+
+        let up_w = make_weight("ffn_up", width, hidden, 1);
+        let gate_w = make_weight("ffn_gate", width, hidden, 2);
+        let down_w = make_weight("ffn_down", hidden, width, 3);
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 53 + 7) % 197) as f32 / 98.0 - 1.0) * 1.5)
+            .collect();
+
+        let mut ref_scratch = DenseFfnHostScratch::new(hidden, width);
+        let mut split_scratch = DenseFfnHostScratch::new(hidden, width);
+        let mut up_scratch = DenseFfnHostScratch::new(hidden, width);
+
+        for (use_gelu, round_bf16_act) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            for (gate_scale, down_scale) in [(1.0f32, 1.0f32), (1.2f32, 0.8f32)] {
+                let mut ref_out = vec![0.0f32; hidden];
+                dense_ffn_host_scaled(
+                    &mut ref_out,
+                    &up_w,
+                    &gate_w,
+                    &down_w,
+                    &x,
+                    use_gelu,
+                    round_bf16_act,
+                    gate_scale,
+                    down_scale,
+                    &mut ref_scratch,
+                )
+                .expect("dense_ffn_host_scaled");
+
+                if gate_scale == 1.0 && down_scale == 1.0 {
+                    let mut unscaled_out = vec![0.0f32; hidden];
+                    dense_ffn_host(
+                        &mut unscaled_out,
+                        &up_w,
+                        &gate_w,
+                        &down_w,
+                        &x,
+                        use_gelu,
+                        round_bf16_act,
+                        &mut ref_scratch,
+                    )
+                    .expect("dense_ffn_host");
+                    assert_eq!(
+                        unscaled_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "unscaled delegation mismatch gelu={use_gelu} bf16={round_bf16_act}"
+                    );
+                }
+
+                let mut up_vec = vec![0.0f32; width];
+                matvec(
+                    &mut up_vec,
+                    &up_w,
+                    &x,
+                    &mut up_scratch.quant_q16,
+                    &mut up_scratch.quant_scales,
+                )
+                .expect("up matvec");
+
+                dense_ffn_host_gate(&gate_w, &x, &mut split_scratch).expect("dense_ffn_host_gate");
+                let mut split_out = vec![0.0f32; hidden];
+                dense_ffn_host_finish_with_up(
+                    &mut split_out,
+                    &down_w,
+                    &mut up_vec,
+                    use_gelu,
+                    round_bf16_act,
+                    gate_scale,
+                    down_scale,
+                    &mut split_scratch,
+                )
+                .expect("dense_ffn_host_finish_with_up");
+
+                assert!(
+                    ref_out.iter().any(|&v| v != 0.0),
+                    "expected non-zero reference gelu={use_gelu} bf16={round_bf16_act}"
+                );
+                assert_eq!(
+                    split_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "split mismatch gelu={use_gelu} bf16={round_bf16_act} scales=({gate_scale}, {down_scale})"
                 );
             }
         }
