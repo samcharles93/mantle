@@ -215,10 +215,11 @@ pub enum DeviceError {
     Unsupported(String),
     /// A tensor does not have the shape the device path validated at load.
     Shape { tensor: String, message: String },
-    /// The resident set does not fit in the available device memory. `weights`,
-    /// `kv` and `scratch` add up to `needed`; `kv` is for `context` positions.
-    /// Once weights are uploaded, `weights` is the larger of the plan and the
-    /// measured upload.
+    /// The resident set does not fit in the available device memory. `kv` is
+    /// for `context` positions (the fitting floor when `fit_context` is set,
+    /// otherwise the requested context), and `needed` adds `weights`, `kv`,
+    /// `scratch`, and any required fitting headroom. Once weights are uploaded,
+    /// `weights` is the larger of the plan and the measured upload.
     InsufficientVram {
         needed: usize,
         free: usize,
@@ -253,14 +254,27 @@ impl std::fmt::Display for DeviceError {
                 context,
             } => {
                 let bytes = |n: &usize| u64::try_from(*n).unwrap_or(u64::MAX).human_count_bytes();
-                write!(
-                    formatter,
-                    "needs {} VRAM (weights {}, KV {} @ {context} ctx), {} free",
-                    bytes(needed),
-                    bytes(weights),
-                    bytes(kv),
-                    bytes(free)
-                )
+                let overhead = needed.saturating_sub(weights.saturating_add(*kv));
+                if overhead > 0 {
+                    write!(
+                        formatter,
+                        "needs {} VRAM (weights {}, KV {} @ {context} ctx, overhead {}), {} free",
+                        bytes(needed),
+                        bytes(weights),
+                        bytes(kv),
+                        bytes(&overhead),
+                        bytes(free)
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "needs {} VRAM (weights {}, KV {} @ {context} ctx), {} free",
+                        bytes(needed),
+                        bytes(weights),
+                        bytes(kv),
+                        bytes(free)
+                    )
+                }
             }
             Self::ContextExceeded { pos, max } => {
                 write!(formatter, "context length exceeded: {pos} >= {max}")

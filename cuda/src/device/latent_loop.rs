@@ -10,7 +10,6 @@
 //! `(weights, passes)` and are precomputed on the host at load.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
@@ -27,12 +26,12 @@ use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse};
 use super::{
     DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
     DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident,
-    ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv_storage, attend_kv_storage,
-    branch_scale, check_weight_shape, copy_dense_row, ensure_prefill_headroom, host_embedding_row,
-    lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
+    ResidentLayout, Scratch, WeightCache, WeightSeen, account_weight, allocate_kv_storage,
+    attend_kv_storage, branch_scale, check_weight_shape, copy_dense_row, ensure_prefill_headroom,
+    host_embedding_row, lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
     push_kv_park_slices, quant_view, quantised_width, require_device_embedding,
     require_device_weight, run_lm_head, shape, try_dp4a_group, unsupported, upload_conv_kernel,
-    upload_values, upload_weight,
+    upload_values, upload_weight, weight_seen_footprint,
 };
 use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
@@ -445,7 +444,7 @@ pub(super) fn dims_of_latent_loop(instance: &Instance) -> Result<Dims, DeviceErr
 pub(super) fn account_latent_loop_weights(
     instance: &Instance,
     dense_mlp_on_device: Option<&[bool]>,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     let globals = latent_loop_weights(instance)?;
@@ -4126,9 +4125,12 @@ pub(super) fn order_latent_loop_mlp_candidates(instance: &Instance, passes: usiz
     rec
 }
 
-/// Planned bytes for one two-matrix `"mlp"` layer (`up_proj` + `down_proj`).
-pub(super) fn latent_loop_mlp_weight_bytes(layer: &Layer) -> Result<usize, DeviceError> {
-    let mut seen = HashMap::new();
+/// Planned exact bytes and granule-rounded VRAM footprint for one two-matrix
+/// `"mlp"` layer (`up_proj` + `down_proj`).
+pub(super) fn latent_loop_mlp_weight_bytes_and_footprint(
+    layer: &Layer,
+) -> Result<(usize, usize), DeviceError> {
+    let mut seen = WeightSeen::new();
     let mut total = 0usize;
     if let Some(up) = &layer.ffn_up {
         account_weight(up, &mut seen, &mut total)?;
@@ -4136,5 +4138,5 @@ pub(super) fn latent_loop_mlp_weight_bytes(layer: &Layer) -> Result<usize, Devic
     if let Some(down) = &layer.ffn_down {
         account_weight(down, &mut seen, &mut total)?;
     }
-    Ok(total)
+    Ok((total, weight_seen_footprint(&seen, total)))
 }

@@ -150,6 +150,27 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     })
 }
 
+/// Deduplication map for planned device weights, storing each unique matrix's
+/// individual `[primary, scales, sub_scales]` buffer byte lengths.
+pub(super) type WeightSeen = HashMap<(usize, usize, u8), [usize; 3]>;
+
+/// Converts an exact weight total plus its deduplicated matrix buffer sizes
+/// into an allocator-granule-rounded VRAM footprint.
+pub(super) fn weight_seen_footprint(seen: &WeightSeen, total: usize) -> usize {
+    let mut exact_matrices = 0usize;
+    let mut rounded_matrices = 0usize;
+    for bufs in seen.values() {
+        for &b in bufs {
+            if b > 0 {
+                exact_matrices = exact_matrices.saturating_add(b);
+                rounded_matrices = rounded_matrices.saturating_add(granule_round(b));
+            }
+        }
+    }
+    let extra_aux = total.saturating_sub(exact_matrices);
+    rounded_matrices.saturating_add(extra_aux)
+}
+
 #[cfg(test)]
 pub(super) fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
     let all_host = vec![false; instance.layers.len()];
@@ -175,13 +196,33 @@ pub(super) fn planned_weight_bytes_with(
     )
 }
 
+/// Allocator-granule-rounded device VRAM footprint of the resident matrices
+/// matching [`planned_weight_bytes_with`].
+pub(super) fn planned_weight_footprint_with(
+    instance: &Instance,
+    resident_embedding: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+) -> Result<usize, DeviceError> {
+    Ok(planned_weight_bytes_and_footprint_inner(
+        instance,
+        resident_embedding,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        None,
+    )?
+    .1)
+}
+
 fn account_layer_weights(
     layer: &Layer,
     index: usize,
     moe_on_device: bool,
     shared_on_device: bool,
     dense_ffn_on_device: bool,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     // A shared-KV consumer never projects K or V, so neither weight is
@@ -265,7 +306,49 @@ pub(super) fn planned_weight_bytes_inner(
     shared_on_device: &[bool],
     dense_ffn_on_device: Option<&[bool]>,
 ) -> Result<usize, DeviceError> {
-    let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
+    Ok(planned_weight_bytes_and_footprint_inner(
+        instance,
+        resident_embedding,
+        resident_markov_w1,
+        resident_vision,
+        moe_on_device,
+        shared_on_device,
+        dense_ffn_on_device,
+    )?
+    .0)
+}
+
+pub(super) fn planned_weight_footprint_inner(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    resident_vision: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
+) -> Result<usize, DeviceError> {
+    Ok(planned_weight_bytes_and_footprint_inner(
+        instance,
+        resident_embedding,
+        resident_markov_w1,
+        resident_vision,
+        moe_on_device,
+        shared_on_device,
+        dense_ffn_on_device,
+    )?
+    .1)
+}
+
+pub(super) fn planned_weight_bytes_and_footprint_inner(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    resident_vision: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
+) -> Result<(usize, usize), DeviceError> {
+    let mut seen = WeightSeen::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
     if let Some(tower) = &instance.audio {
@@ -284,11 +367,11 @@ pub(super) fn planned_weight_bytes_inner(
             &mut seen,
             &mut total,
         )?;
-        return Ok(total);
+        return Ok((total, weight_seen_footprint(&seen, total)));
     }
     if mistral5::is_mistral5_model(instance) {
         mistral5::account_mistral5_weights(instance, &mut seen, &mut total)?;
-        return Ok(total);
+        return Ok((total, weight_seen_footprint(&seen, total)));
     }
     for (index, layer) in instance.layers.iter().enumerate() {
         account_layer_weights(
@@ -325,15 +408,15 @@ pub(super) fn planned_weight_bytes_inner(
             &mut total,
         )?;
     }
-    Ok(total)
+    Ok((total, weight_seen_footprint(&seen, total)))
 }
 
 pub(super) fn account_weight(
     weight: &Weight,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
-    let (key, bytes) = match weight {
+    let (key, bufs) = match weight {
         Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
             let layout = match mat.dtype {
                 ModelDType::BF16 => ResidentLayout::DenseBf16,
@@ -357,41 +440,39 @@ pub(super) fn account_weight(
                 .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
             (
                 (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
-                bytes,
+                [bytes, 0, 0],
             )
         }
         Weight::Quant { mat, cache, .. } => {
             let layout = ResidentLayout::CachedInt8 {
                 blocks_per_row: cache.blocks_per_row,
             };
-            let bytes = cache
-                .q
+            let scale_bytes = cache
+                .scales
                 .len()
-                .checked_add(
-                    cache
-                        .scales
-                        .len()
-                        .checked_mul(4)
-                        .ok_or_else(|| quant_error(weight.name(), "scale size overflows"))?,
-                )
-                .ok_or_else(|| quant_error(weight.name(), "resident size overflows"))?;
+                .checked_mul(4)
+                .ok_or_else(|| quant_error(weight.name(), "scale size overflows"))?;
             (
                 (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
-                bytes,
+                [cache.q.len(), scale_bytes, 0],
             )
         }
         Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
-            let (layout, bytes) = raw_quant_residency(weight, mat)?;
+            let (layout, bufs) = raw_quant_buffer_sizes(weight, mat)?;
             (
                 (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
-                bytes,
+                bufs,
             )
         }
     };
     if seen.contains_key(&key) {
         return Ok(());
     }
-    seen.insert(key, bytes);
+    let bytes = bufs[0]
+        .checked_add(bufs[1])
+        .and_then(|v| v.checked_add(bufs[2]))
+        .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+    seen.insert(key, bufs);
     *total = total
         .checked_add(bytes)
         .ok_or_else(|| shape("residency", "resident size overflows usize"))?;

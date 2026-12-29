@@ -100,7 +100,7 @@ fn map_weights<M, V>(
 
 pub(super) fn account(
     tower: &AudioTower,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     let mut aux = std::mem::size_of_val(tower.inv_freq());

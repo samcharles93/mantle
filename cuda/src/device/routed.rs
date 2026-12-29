@@ -402,6 +402,8 @@ impl MoeBatchScratch {
         let mut host_routed_hidden: Option<usize> = None;
         let mut table_shape: Option<(usize, usize, usize, usize)> = None;
         let mut native_shape: Option<(usize, usize, usize, usize)> = None;
+        let mut has_device_table = false;
+        let mut max_pool_step = 0usize;
 
         let record_shared = |acc: &mut Option<(usize, usize, bool)>, s: &DeviceSharedFfn| {
             let need_gate = s.output_gate.is_some();
@@ -442,10 +444,12 @@ impl MoeBatchScratch {
                                 pool.table.hidden(),
                             ),
                         );
+                        max_pool_step = max_pool_step.max(pool.table.prefill_step());
                     }
                 }
                 DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
                     DeviceRoutedFfn::Table(table) => {
+                        has_device_table = true;
                         if let Some(shared) = &table.shared {
                             record_shared(&mut shared_shape, shared);
                         }
@@ -478,9 +482,21 @@ impl MoeBatchScratch {
             scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
         }
         if let Some((experts, top_k, width, hidden)) = table_shape {
-            scratch
-                .table
-                .ensure(cuda, n, experts, top_k, width, hidden)?;
+            if has_device_table {
+                scratch
+                    .table
+                    .ensure(cuda, n, experts, top_k, width, hidden)?;
+            } else {
+                scratch.table.ensure_pooled(
+                    cuda,
+                    n,
+                    experts,
+                    top_k,
+                    width,
+                    hidden,
+                    max_pool_step.max(1),
+                )?;
+            }
         }
         if let Some((experts, top_k, width, hidden)) = native_shape {
             scratch

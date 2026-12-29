@@ -686,12 +686,12 @@ pub(super) struct RawRegions<'a> {
     pub(super) sub: Option<&'a [u8]>,
 }
 
-/// Residency bytes for a raw q4/k4 payload, computed from the shape so a
-/// malformed payload is rejected before any allocation.
-pub(super) fn raw_quant_residency(
+/// Individual device buffer sizes `[primary, scales, sub_scales]` for a raw
+/// quantized payload, matching the buffers [`upload_weight`] allocates.
+pub(super) fn raw_quant_buffer_sizes(
     weight: &Weight,
     mat: &Mat,
-) -> Result<(ResidentLayout, usize), DeviceError> {
+) -> Result<(ResidentLayout, [usize; 3]), DeviceError> {
     let blocks_per_row = mat
         .cols
         .checked_add(31)
@@ -711,9 +711,7 @@ pub(super) fn raw_quant_residency(
                 .ok_or_else(|| quant_error(weight.name(), "q4 scale size overflows"))?;
             Ok((
                 ResidentLayout::RawQ4 { blocks_per_row },
-                data_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or_else(|| quant_error(weight.name(), "q4 size overflows"))?,
+                [data_bytes, scale_bytes, 0],
             ))
         }
         ModelDType::K4 | ModelDType::K6 => {
@@ -733,16 +731,12 @@ pub(super) fn raw_quant_residency(
             let data_bytes = total_blocks
                 .checked_mul(block_bytes)
                 .ok_or_else(|| quant_error(weight.name(), "k data size overflows"))?;
-            let total = super_bytes
-                .checked_add(total_blocks)
-                .and_then(|v| v.checked_add(data_bytes))
-                .ok_or_else(|| quant_error(weight.name(), "k size overflows"))?;
             let layout = if mat.dtype == ModelDType::K6 {
                 ResidentLayout::RawK6 { blocks_per_row }
             } else {
                 ResidentLayout::RawK4 { blocks_per_row }
             };
-            Ok((layout, total))
+            Ok((layout, [data_bytes, super_bytes, total_blocks]))
         }
         dtype if dtype.is_nq() || dtype.is_tq() || dtype.is_tc() => {
             let format = TableFormat::for_dtype(dtype)
@@ -754,9 +748,7 @@ pub(super) fn raw_quant_residency(
                     blocks_per_row,
                     format,
                 },
-                data_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or_else(|| quant_error(weight.name(), "table size overflows"))?,
+                [data_bytes, scale_bytes, 0],
             ))
         }
         dtype if dtype.is_aq() => {
@@ -771,17 +763,13 @@ pub(super) fn raw_quant_residency(
             let data_bytes = total_blocks
                 .checked_mul(16)
                 .ok_or_else(|| quant_error(weight.name(), "aq data size overflows"))?;
-            let total = scale_bytes
-                .checked_mul(2)
-                .and_then(|v| v.checked_add(data_bytes))
-                .ok_or_else(|| quant_error(weight.name(), "aq size overflows"))?;
             Ok((
                 ResidentLayout::RawAq4 {
                     blocks_per_row,
                     group,
                     form,
                 },
-                total,
+                [data_bytes, scale_bytes, scale_bytes],
             ))
         }
         ModelDType::Q8 => {
@@ -793,9 +781,7 @@ pub(super) fn raw_quant_residency(
                 .ok_or_else(|| quant_error(weight.name(), "int8 scale size overflows"))?;
             Ok((
                 ResidentLayout::CachedInt8 { blocks_per_row },
-                data_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or_else(|| quant_error(weight.name(), "int8 size overflows"))?,
+                [data_bytes, scale_bytes, 0],
             ))
         }
         other => Err(unsupported(format!(
@@ -803,6 +789,20 @@ pub(super) fn raw_quant_residency(
             weight.name()
         ))),
     }
+}
+
+/// Residency bytes for a raw q4/k4 payload, computed from the shape so a
+/// malformed payload is rejected before any allocation.
+pub(super) fn raw_quant_residency(
+    weight: &Weight,
+    mat: &Mat,
+) -> Result<(ResidentLayout, usize), DeviceError> {
+    let (layout, [primary, scales, sub_scales]) = raw_quant_buffer_sizes(weight, mat)?;
+    let total = primary
+        .checked_add(scales)
+        .and_then(|v| v.checked_add(sub_scales))
+        .ok_or_else(|| quant_error(weight.name(), "quantized size overflows"))?;
+    Ok((layout, total))
 }
 
 /// Scale and packed-data bytes of a raw level-table payload.

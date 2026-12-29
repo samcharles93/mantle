@@ -79,9 +79,64 @@ fn a_tight_budget_fits_the_context_and_a_floor_refuses() {
         .expect("decode at the fitted context");
     drop(model);
 
-    // A floor above what fits refuses with the requested context's breakdown.
-    let refused = load(&DeviceOptions {
+    // A floor just above the full-GPU target either offloads optional weights
+    // (untied embeddings or dense FFNs) to meet the floor or refuses with the
+    // floor context's breakdown.
+    let borderline_floor = load(&DeviceOptions {
         fit_context: Some(target + 1),
+        ..fitting
+    })
+    .expect("present");
+    match borderline_floor {
+        Ok(mut model) => {
+            let report = *model.residency();
+            assert!(
+                report.host_dense_ffn_layers > 0 || report.weight_bytes < reference.weight_bytes,
+                "floor {} exceeds full-GPU room, so loading must offload weights (host_dense={}, weights={} vs ref {})",
+                target + 1,
+                report.host_dense_ffn_layers,
+                report.weight_bytes,
+                reference.weight_bytes
+            );
+            assert!(
+                report.context > target,
+                "fitted context {} must meet floor {}",
+                report.context,
+                target + 1
+            );
+            model
+                .forward_token(1000)
+                .expect("decode with offloaded weights");
+            drop(model);
+        }
+        Err(DeviceError::InsufficientVram {
+            needed,
+            free,
+            weights,
+            kv,
+            scratch,
+            context,
+        }) => {
+            assert_eq!(free, budget);
+            assert_eq!(context, target + 1);
+            assert!(weights > 0);
+            assert_eq!(kv, (target + 1) * per_position);
+            assert_eq!(needed, weights + kv + scratch + FIT_HEADROOM);
+            assert!(needed > free, "needed {needed} must exceed free {free}");
+        }
+        Err(other) => panic!("expected offload or InsufficientVram, got {other}"),
+    }
+
+    // A floor whose KV cache alone exceeds `budget - FIT_HEADROOM` cannot fit
+    // even with every optional weight offloaded, and must refuse with the floor
+    // context's breakdown (including headroom), not the unfitted model maximum.
+    let unfit_floor = (budget - FIT_HEADROOM) / per_position + 1;
+    assert!(
+        unfit_floor < model_max,
+        "unfit floor {unfit_floor} must stay below model maximum {model_max}"
+    );
+    let refused = load(&DeviceOptions {
+        fit_context: Some(unfit_floor),
         ..fitting
     })
     .expect("present");
@@ -95,13 +150,14 @@ fn a_tight_budget_fits_the_context_and_a_floor_refuses() {
             context,
         }) => {
             assert_eq!(free, budget);
-            assert_eq!(context, model_max);
-            assert!(weights + scratch >= fixed, "drift only adds to the plan");
-            assert_eq!(kv, model_max * per_position);
-            assert_eq!(needed, weights + kv + scratch);
+            assert_eq!(context, unfit_floor);
+            assert!(weights > 0);
+            assert_eq!(kv, unfit_floor * per_position);
+            assert_eq!(needed, weights + kv + scratch + FIT_HEADROOM);
+            assert!(needed > free, "needed {needed} must exceed free {free}");
         }
         Err(other) => panic!("expected InsufficientVram, got {other}"),
-        Ok(_) => panic!("a floor above the fitted context must refuse"),
+        Ok(_) => panic!("a floor above what even full offload fits must refuse"),
     }
 
     // Without fitting the same budget refuses outright.
@@ -176,16 +232,31 @@ fn an_explicit_context_past_measured_memory_is_refused_not_a_cuda_error() {
         return;
     }
 
-    // The plan says this fits in free memory, but the upload takes `drift`
-    // more than planned, so only the measurement can tell it does not.
+    // The plan says this fits in free memory with all weights resident, but
+    // the upload takes `drift` more than planned. Either automatic dense FFN
+    // host offload makes room on the device, or the measured check refuses.
     let free = free_now();
     let context = (free - fixed - drift / 2) / per_position;
-    let refused = load(&DeviceOptions {
+    let borderline = load(&DeviceOptions {
         max_context: context,
         ..DeviceOptions::default()
     })
     .expect("present");
-    match refused {
+    match borderline {
+        Ok(mut model) => {
+            let report = *model.residency();
+            assert!(
+                report.host_dense_ffn_layers > 0 || report.weight_bytes < reference.weight_bytes,
+                "context {context} exceeds measured full-GPU memory, so loading must offload weights (host_dense={}, weights={} vs ref {})",
+                report.host_dense_ffn_layers,
+                report.weight_bytes,
+                reference.weight_bytes
+            );
+            model
+                .forward_token(1000)
+                .expect("decode with offloaded weights");
+            drop(model);
+        }
         Err(DeviceError::InsufficientVram {
             needed,
             free: reported,
@@ -203,7 +274,40 @@ fn an_explicit_context_past_measured_memory_is_refused_not_a_cuda_error() {
             );
             assert!(weights + scratch >= fixed + drift / 2);
         }
+        Err(other) => panic!("expected dense FFN offload or InsufficientVram, got {other}"),
+    }
+
+    // An explicit context whose KV cache alone fills measured free memory
+    // cannot fit even with every dense FFN offloaded; it must be refused with
+    // `InsufficientVram` rather than failing inside `cudaMalloc`.
+    let free = free_now();
+    let over_context = free / per_position;
+    let refused = load(&DeviceOptions {
+        max_context: over_context,
+        ..DeviceOptions::default()
+    })
+    .expect("present");
+    match refused {
+        Err(DeviceError::InsufficientVram {
+            needed,
+            free: reported,
+            weights,
+            kv,
+            scratch,
+            context: asked,
+        }) => {
+            assert_eq!(asked, over_context);
+            assert_eq!(kv, over_context * per_position);
+            assert!(
+                needed >= weights + kv + scratch,
+                "needed {needed} must cover weights {weights} + kv {kv} + scratch {scratch}"
+            );
+            assert!(
+                needed > reported,
+                "needed {needed} must exceed free {reported}"
+            );
+        }
         Err(other) => panic!("expected InsufficientVram, got {other}"),
-        Ok(_) => panic!("a context that only fits the plan must be refused"),
+        Ok(_) => panic!("an explicit context past measured memory must be refused"),
     }
 }

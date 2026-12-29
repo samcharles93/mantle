@@ -169,7 +169,7 @@ fn map_vision_weights<M, V>(
 
 pub(super) fn account(
     tower: &VisionTower,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     let mut aux = 0usize;

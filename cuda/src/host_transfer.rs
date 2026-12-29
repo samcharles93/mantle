@@ -4,6 +4,116 @@
 
 use crate::ffi;
 use crate::{CudaError, DeviceBuffer, OwnedEvent, check};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Minimum unpinned host memory kept available before pinning stacked MoE
+/// experts for direct PCIe DMA (6 GiB).
+pub(crate) const MIN_UNPINNED_HOST_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Minimum percentage of pre-pin available host memory kept unpinned.
+pub(crate) const MIN_UNPINNED_HOST_PERCENT: u64 = 55;
+
+/// Total host bytes currently pinned across all live `PinnedStackedExperts`.
+static PINNED_EXPERT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Parses `MANTLE_PIN_EXPERTS`, enabled by default and disabled for `0`/`false`/`off`/`no`.
+pub(crate) fn pin_experts_env_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| {
+        !v.eq_ignore_ascii_case("0")
+            && !v.eq_ignore_ascii_case("false")
+            && !v.eq_ignore_ascii_case("off")
+            && !v.eq_ignore_ascii_case("no")
+    })
+}
+
+pub(crate) fn pin_experts_enabled() -> bool {
+    pin_experts_env_enabled(std::env::var("MANTLE_PIN_EXPERTS").ok().as_deref())
+}
+
+/// Parses `MemAvailable:` from Linux `/proc/meminfo` text into bytes.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn parse_meminfo_available_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let value: u64 = parts.next()?.parse().ok()?;
+        let mult = match parts.next().unwrap_or("kB") {
+            "kB" | "KiB" => 1024u64,
+            "B" => 1u64,
+            "mB" | "MiB" => 1024 * 1024,
+            _ => return None,
+        };
+        return value.checked_mul(mult);
+    }
+    None
+}
+
+fn linux_mem_available_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_available_bytes(&content)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when pinning `request_bytes` leaves at least
+/// `max(6 GiB, 55% of baseline available RAM)` unpinned, where `baseline`
+/// reconstructs pre-pin available RAM from `mem_available_bytes + already_pinned_bytes`.
+pub(crate) fn can_pin_host_bytes(
+    mem_available_bytes: u64,
+    already_pinned_bytes: u64,
+    request_bytes: u64,
+) -> bool {
+    if request_bytes == 0 {
+        return false;
+    }
+    let Some(remaining) = mem_available_bytes.checked_sub(request_bytes) else {
+        return false;
+    };
+    let baseline = mem_available_bytes.saturating_add(already_pinned_bytes);
+    let pct_floor =
+        (u128::from(baseline) * u128::from(MIN_UNPINNED_HOST_PERCENT)).div_ceil(100) as u64;
+    let floor = MIN_UNPINNED_HOST_BYTES.max(pct_floor);
+    remaining >= floor
+}
+
+/// Reserves `request_bytes` against the host pinned-memory safety cap.
+pub(crate) fn try_reserve_pinned_host_bytes(request_bytes: u64) -> bool {
+    let mut current = PINNED_EXPERT_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(mem_available) = linux_mem_available_bytes() else {
+            return false;
+        };
+        if !can_pin_host_bytes(mem_available, current, request_bytes) {
+            return false;
+        }
+        let Some(next) = current.checked_add(request_bytes) else {
+            return false;
+        };
+        match PINNED_EXPERT_BYTES.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Releases `bytes` previously reserved by [`try_reserve_pinned_host_bytes`].
+pub(crate) fn release_pinned_host_bytes(bytes: u64) {
+    let _ = PINNED_EXPERT_BYTES.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
 
 /// `cudaHostAllocWriteCombined`: bypasses CPU cache on H2D-only staging writes,
 /// eliminating read-for-ownership traffic on host RAM during expert streaming.

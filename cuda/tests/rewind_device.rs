@@ -19,6 +19,10 @@ use mantle_cuda::{
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator, Model};
 use mantle_engine::kv::{AttnCache, KvDtype, RopeShift};
+use mcf::{
+    FLAG_TENSOR_DATA_ALIGNED64, SectionType, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord,
+    Writer, encode_tensor_index_section,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -152,6 +156,210 @@ fn checkpoints_enable_gpu_rewind_for_recurrent_qsa_and_looped() {
     check_checkpoint_rewind_gpu("qwen4_moe", 12, 5e-3);
     // kept_len=12 wraps inkling's tiny sliding_window_size (8), exercising looped + conv + ring KV.
     check_checkpoint_rewind_gpu("inkling", 12, 5e-3);
+}
+
+struct TempMcf(PathBuf);
+
+impl Drop for TempMcf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Repacks `oracle/inkling/tiny-model/tiny.mcf` from `head_dim=16` (`4` Q / `2` KV heads)
+/// to `head_dim=32` (`2` Q / `1` KV head) so `q_dim=64` and `kv_stride=32` stay unchanged
+/// while meeting `DeviceKvType::Q8`'s 32-element head-dimension requirement.
+fn make_head_dim32_inkling_mcf(tag: &str) -> TempMcf {
+    let src = mcf::File::open(fixture("inkling")).expect("open inkling tiny.mcf");
+    let pid = std::process::id();
+    let dst_path = std::env::temp_dir().join(format!("mantle-inkling-hd32-{tag}-{pid}.mcf"));
+    let out = std::fs::File::create(&dst_path).expect("create temp inkling mcf");
+    let mut writer = Writer::new(out).expect("writer");
+    writer.require_minor(4).expect("minor 4");
+    writer
+        .add_flags(FLAG_TENSOR_DATA_ALIGNED64)
+        .expect("align64 flag");
+
+    for sec in src.sections() {
+        if matches!(
+            sec.ty,
+            SectionType::TENSOR_DATA
+                | SectionType::TENSOR_INDEX
+                | SectionType::QUANT_INFO
+                | SectionType::AUX_DATA
+        ) {
+            continue;
+        }
+        let mut payload = src.read_section(sec).expect("read section");
+        if sec.ty == SectionType::HF_CONFIG_JSON {
+            let mut cfg: serde_json::Value =
+                serde_json::from_slice(&payload).expect("parse inkling hf config");
+            for (key, val) in [
+                ("head_dim", 32u64),
+                ("swa_head_dim", 32),
+                ("num_attention_heads", 2),
+                ("swa_num_attention_heads", 2),
+                ("num_key_value_heads", 1),
+                ("swa_num_key_value_heads", 1),
+            ] {
+                let slot = cfg
+                    .get_mut(key)
+                    .unwrap_or_else(|| panic!("missing {key} in tiny inkling config"));
+                *slot = serde_json::Value::from(val);
+            }
+            payload = serde_json::to_vec(&cfg).expect("encode inkling hf config");
+        }
+        writer
+            .write_section(sec.ty, sec.version, &payload)
+            .expect("write metadata section");
+    }
+
+    let index_sec = src
+        .section(SectionType::TENSOR_INDEX)
+        .expect("tensor index");
+    let index_bytes = src.read_section(index_sec).expect("read index");
+    let src_index = TensorIndex::parse(&index_bytes).expect("parse tensor index");
+    let mut td = writer
+        .begin_section(SectionType::TENSOR_DATA, 1)
+        .expect("begin tensor data");
+    let mut new_records = Vec::with_capacity(src_index.count());
+    for i in 0..src_index.count() {
+        let entry = src_index.entry(i).expect("entry");
+        let name = src_index.name(i).expect("name");
+        let shape = src_index.shape(i).expect("shape");
+        let bytes = src
+            .read_range(entry.data_off, entry.data_size)
+            .expect("read tensor bytes");
+        let (new_shape, slice): (Vec<u64>, &[u8]) = if name.ends_with(".attn.q_l2_clip.scale") {
+            assert_eq!(shape.as_slice(), [4, 16], "unexpected shape for {name}");
+            (vec![2, 32], &bytes)
+        } else if name.ends_with(".attn.attn_sink_proj.weight") {
+            assert_eq!(shape.as_slice(), [4, 64], "unexpected shape for {name}");
+            (vec![2, 64], &bytes[..bytes.len() / 2])
+        } else if name.ends_with(".attn.wr_du.weight") {
+            assert_eq!(shape.as_slice(), [16, 64], "unexpected shape for {name}");
+            (vec![8, 64], &bytes[..bytes.len() / 2])
+        } else if name.ends_with(".attn.rel_l2_clip.scale") {
+            assert_eq!(shape.as_slice(), [4, 4], "unexpected shape for {name}");
+            (vec![2, 4], &bytes[..bytes.len() / 2])
+        } else if name.ends_with(".attn.k_sconv.weight_proj")
+            || name.ends_with(".attn.v_sconv.weight_proj")
+        {
+            assert_eq!(shape.as_slice(), [8, 64], "unexpected shape for {name}");
+            (vec![4, 64], &bytes[..bytes.len() / 2])
+        } else {
+            (shape, &bytes)
+        };
+        td.align(64).expect("align64");
+        let off = td.current_abs_offset().expect("abs offset");
+        td.write_all(slice).expect("write tensor bytes");
+        new_records.push(TensorIndexRecord {
+            name: name.to_string(),
+            dtype: entry.dtype,
+            shape: new_shape,
+            shard_index: 0,
+            data_off: off,
+            data_size: slice.len() as u64,
+        });
+    }
+    td.end().expect("end tensor data");
+    let index = encode_tensor_index_section(&new_records).expect("encode index");
+    writer
+        .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &index)
+        .expect("write index");
+    writer.finalise().expect("finalise");
+    TempMcf(dst_path)
+}
+
+#[test]
+fn looped_q8_ring_wrap_checkpoint_rewind_matches_fresh_prefill() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let mcf_file = make_head_dim32_inkling_mcf("q8-ring-rewind");
+    let load_q8 = || {
+        let options = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            kv_type: DeviceKvType::Q8,
+            ..DeviceOptions::default()
+        };
+        let model = DeviceModel::load(Cuda::new().expect("CUDA"), &mcf_file.0, &options)
+            .expect("device Q8 load");
+        assert_eq!(model.kv_type(), DeviceKvType::Q8);
+        model
+    };
+
+    // sliding_window_size = 8: kept (12) wraps the Q8 ring before checkpoint,
+    // dropped (10) + dec_extra (2) overwrite every ring slot past the checkpoint,
+    // and tail (8) + final_tok verify both batched Q8 prefill and decode after rewind.
+    let kept = tokens(3, 12);
+    let dropped = tokens(29, 10);
+    let dec_extra = tokens(19, 2);
+    let tail = tokens(47, 8);
+    let final_tok = 17;
+
+    let mut fresh = load_q8();
+    let want_tail =
+        Model::prefill(&mut fresh, &[kept.as_slice(), &tail].concat()).expect("fresh Q8 prefill");
+    let want_dec = Model::forward_token(&mut fresh, final_tok).expect("fresh Q8 decode");
+    drop(fresh);
+
+    let mut model = load_q8();
+    assert!(
+        Model::needs_checkpoint(&model),
+        "looped Q8 ring model requires checkpointing"
+    );
+    Model::prefill(&mut model, &kept).expect("kept Q8 prefill");
+    Model::checkpoint(&mut model);
+    Model::prefill(&mut model, &dropped).expect("dropped Q8 prefill");
+    for &tok in &dec_extra {
+        Model::forward_token(&mut model, tok).expect("dropped Q8 decode");
+    }
+    assert!(!Model::rewind(&mut model, kept.len() + 3));
+    assert_eq!(
+        Model::rewind_to(&mut model, kept.len() + 3),
+        Some(kept.len())
+    );
+    let got_tail = Model::prefill(&mut model, &tail).expect("tail Q8 prefill");
+    let got_dec = Model::forward_token(&mut model, final_tok).expect("tail Q8 decode");
+    drop(model);
+
+    let mut stale = load_q8();
+    Model::prefill(
+        &mut stale,
+        &[kept.as_slice(), &dropped, &dec_extra].concat(),
+    )
+    .expect("stale Q8 prefill");
+    let wrong_tail = Model::prefill(&mut stale, &tail).expect("stale Q8 tail");
+    let wrong_dec = Model::forward_token(&mut stale, final_tok).expect("stale Q8 decode");
+
+    let tail_residual = relative(&got_tail, &want_tail);
+    let tail_without_rewind = relative(&wrong_tail, &want_tail);
+    let dec_residual = relative(&got_dec, &want_dec);
+    let dec_without_rewind = relative(&wrong_dec, &want_dec);
+    eprintln!(
+        "inkling Q8 ring rewind: tail {tail_residual:.2e} (stale {tail_without_rewind:.2e}), \
+         decode {dec_residual:.2e} (stale {dec_without_rewind:.2e})"
+    );
+    assert!(
+        tail_residual < 5e-3,
+        "inkling Q8 tail rewound residual {tail_residual:.2e}"
+    );
+    assert!(
+        dec_residual < 5e-3,
+        "inkling Q8 decode rewound residual {dec_residual:.2e}"
+    );
+    assert!(
+        tail_without_rewind > 1e-2,
+        "inkling Q8 tail check cannot tell ({tail_without_rewind:.2e})"
+    );
+    assert!(
+        dec_without_rewind > 1e-2,
+        "inkling Q8 decode check cannot tell ({dec_without_rewind:.2e})"
+    );
 }
 
 struct StubDecoder;

@@ -10,8 +10,6 @@
 //!   latent bottleneck experts, optional latent RMSNorm, and optional shared expert,
 //! - Mixer-only blocks with no FFN (`Mistral5Ffn::None`).
 
-use std::collections::HashMap;
-
 use mantle_engine::runtime::{
     DsaIndexerMode, GdpChannelOrder, GdpLayer, Instance, Layer, Mistral5Config, Mistral5Ffn,
     Mistral5Globals, Mistral5Layer, WideResidualConn,
@@ -22,11 +20,11 @@ use super::prefill::{Gemm, GemmScratch, QuantReuse};
 use super::{
     DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
     DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, Resident, Scratch,
-    WeightCache, account_weight, allocate_kv_storage, attend_kv_storage, check_weight_shape,
-    ensure_prefill_headroom, host_embedding_row, lm_head_quantised_width_for_screen,
-    matvec_selected_ready, push_kv_park_slices, quantised_width, require_device_embedding,
-    require_device_weight, run_lm_head, shape, try_dp4a_group, unsupported, upload_conv_kernel,
-    upload_values, upload_weight,
+    WeightCache, WeightSeen, account_weight, allocate_kv_storage, attend_kv_storage,
+    check_weight_shape, ensure_prefill_headroom, host_embedding_row,
+    lm_head_quantised_width_for_screen, matvec_selected_ready, push_kv_park_slices,
+    quantised_width, require_device_embedding, require_device_weight, run_lm_head, shape,
+    try_dp4a_group, unsupported, upload_conv_kernel, upload_values, upload_weight,
 };
 use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
@@ -388,7 +386,7 @@ pub(super) fn dims_of_mistral5(instance: &Instance) -> Result<Dims, DeviceError>
 
 pub(super) fn account_mistral5_weights(
     instance: &Instance,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     for (index, layer) in instance.layers.iter().enumerate() {

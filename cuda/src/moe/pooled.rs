@@ -37,6 +37,18 @@ pub(super) fn enqueue_pooled_chunk(
     Ok(did_async)
 }
 
+/// Minimum batch length at which direct pinned PCIe DMA + GPU MMA skips
+/// `HostExpertSplit` to avoid host-RAM bandwidth contention and extra syncs.
+pub(crate) const PINNED_DMA_SKIP_HOST_SPLIT_MIN_N: usize = 32;
+
+/// Returns `true` when pooled prefill should split cold experts onto the CPU.
+/// Direct pinned DMA saturates PCIe without CPU staging copies, so large
+/// batched prefills (`n >= 32`) stay purely on the GPU to avoid extra D2H/H2D
+/// syncs, thread spawns, and host-RAM contention.
+pub(crate) fn should_use_host_expert_split(direct_pinned_dma: bool, n: usize) -> bool {
+    !(direct_pinned_dma && n >= PINNED_DMA_SKIP_HOST_SPLIT_MIN_N)
+}
+
 /// A host-resident routed layer whose experts may be split between the CPU
 /// and the streamed device pool within one batch.
 #[derive(Clone, Copy)]
@@ -329,11 +341,7 @@ pub(super) fn routed_table_pooled_chunk(
 
         let num_tiles = grouped.num_tiles;
         let double_buffer = pool.can_double_buffer();
-        let step = if double_buffer {
-            pool.cap() / 2
-        } else {
-            pool.cap()
-        };
+        let step = pool.prefill_step();
         let mut chunks: Vec<PooledChunkWork> = Vec::new();
         let mut tile0 = 0usize;
         let mut row0 = 0usize;
@@ -536,11 +544,7 @@ pub fn routed_table_ffn_batch_pooled(
     }
     validate_routed_shape(OP, hidden, top_k, experts)?;
     validate_routed_batch_io(OP, x, out, router, bias_len, n, hidden, experts)?;
-    let pool_step = if pool.can_double_buffer() {
-        pool.cap() / 2
-    } else {
-        pool.cap()
-    };
+    let pool_step = pool.prefill_step();
     let cap = scratch
         .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step)?
         .cap_tokens;
@@ -610,4 +614,144 @@ pub fn routed_table_ffn_batch_pooled(
         },
     )?;
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_transfer::{
+        MIN_UNPINNED_HOST_BYTES, can_pin_host_bytes, parse_meminfo_available_bytes,
+        pin_experts_env_enabled,
+    };
+    use crate::moe::PinnedStackedLayout;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn host_pin_budget_fits_64g_inkling_and_caps_smaller_machines() {
+        // 64 GiB laptop (~50 GiB available) pinning 24 x 533 MiB (~12.8 GB) layers.
+        let layer_bytes: u64 = 533 * 1024 * 1024;
+        let mut avail = 50 * GIB;
+        let mut pinned = 0u64;
+        for layer in 0..24 {
+            assert!(
+                can_pin_host_bytes(avail, pinned, layer_bytes),
+                "layer {layer} should fit within 50 GiB available RAM"
+            );
+            avail -= layer_bytes;
+            pinned += layer_bytes;
+        }
+        assert!(avail > 37 * GIB);
+
+        // 16 GiB machine (~12 GiB available): caps at 55% floor (~6.6 GiB free).
+        let mut avail_16g = 12 * GIB;
+        let mut pinned_16g = 0u64;
+        let mut pinned_layers = 0usize;
+        for _ in 0..24 {
+            if can_pin_host_bytes(avail_16g, pinned_16g, layer_bytes) {
+                avail_16g -= layer_bytes;
+                pinned_16g += layer_bytes;
+                pinned_layers += 1;
+            }
+        }
+        assert!(pinned_layers > 0 && pinned_layers < 24);
+        assert!(avail_16g >= MIN_UNPINNED_HOST_BYTES);
+        assert!(avail_16g * 100 >= 12 * GIB * 55);
+
+        // Exact 6 GiB hard floor when 55% of MemAvailable is below 6 GiB.
+        assert!(can_pin_host_bytes(10 * GIB, 0, 4 * GIB));
+        assert!(!can_pin_host_bytes(10 * GIB, 0, 4 * GIB + 1));
+
+        // Exact 55% floor when 55% of MemAvailable exceeds 6 GiB.
+        assert!(can_pin_host_bytes(20 * GIB, 0, 9 * GIB));
+        assert!(!can_pin_host_bytes(20 * GIB, 0, 9 * GIB + 1));
+        assert!(can_pin_host_bytes(15 * GIB, 5 * GIB, 4 * GIB));
+        assert!(!can_pin_host_bytes(15 * GIB, 5 * GIB, 4 * GIB + 1));
+
+        // Low-RAM and degenerate requests are refused.
+        assert!(!can_pin_host_bytes(5 * GIB, 0, 1024));
+        assert!(!can_pin_host_bytes(50 * GIB, 0, 0));
+    }
+
+    #[test]
+    fn meminfo_and_env_guard_parsing() {
+        let sample = "\
+MemTotal:       65536000 kB\n\
+MemFree:        12345678 kB\n\
+MemAvailable:   52428800 kB\n\
+Buffers:         1024000 kB\n";
+        assert_eq!(
+            parse_meminfo_available_bytes(sample),
+            Some(52_428_800 * 1024)
+        );
+        assert_eq!(parse_meminfo_available_bytes("MemTotal: 100 kB\n"), None);
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: bad kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 1024 GB\n"),
+            None
+        );
+
+        assert!(pin_experts_env_enabled(None));
+        assert!(pin_experts_env_enabled(Some("1")));
+        assert!(pin_experts_env_enabled(Some("true")));
+        assert!(!pin_experts_env_enabled(Some("0")));
+        assert!(!pin_experts_env_enabled(Some(" 0 ")));
+        assert!(!pin_experts_env_enabled(Some("false")));
+        assert!(!pin_experts_env_enabled(Some("OFF")));
+        assert!(!pin_experts_env_enabled(Some("no")));
+    }
+
+    #[test]
+    fn pinned_stacked_layout_aligns_regions_and_checks_run_bounds() {
+        let layout = PinnedStackedLayout::compute(8, 100, 14, 70, 10).expect("valid layout");
+        assert_eq!(layout.gu_q_off, 0);
+        assert_eq!(layout.gu_q_len, 800);
+        assert!(layout.gu_s_off.is_multiple_of(64));
+        assert!(layout.gu_s_off >= layout.gu_q_off + layout.gu_q_len);
+        assert_eq!(layout.gu_s_len, 112);
+        assert!(layout.dn_q_off.is_multiple_of(64));
+        assert!(layout.dn_q_off >= layout.gu_s_off + layout.gu_s_len);
+        assert_eq!(layout.dn_q_len, 560);
+        assert!(layout.dn_s_off.is_multiple_of(64));
+        assert!(layout.dn_s_off >= layout.dn_q_off + layout.dn_q_len);
+        assert_eq!(layout.dn_s_len, 80);
+        assert_eq!(layout.total_bytes, layout.dn_s_off + layout.dn_s_len);
+
+        assert_eq!(
+            layout.gu_q_span(2, 3).unwrap(),
+            (layout.gu_q_off + 200, 300)
+        );
+        assert_eq!(layout.gu_s_span(2, 3).unwrap(), (layout.gu_s_off + 28, 42));
+        assert_eq!(
+            layout.dn_q_span(5, 3).unwrap(),
+            (layout.dn_q_off + 350, 210)
+        );
+        assert_eq!(layout.dn_s_span(5, 3).unwrap(), (layout.dn_s_off + 50, 30));
+        assert_eq!(layout.gu_q_span(8, 0).unwrap(), (layout.gu_q_off + 800, 0));
+
+        assert!(layout.gu_q_span(6, 3).is_err());
+        assert!(layout.dn_s_span(8, 1).is_err());
+        assert!(layout.gu_q_span(usize::MAX, 1).is_err());
+
+        assert!(PinnedStackedLayout::compute(0, 64, 16, 64, 16).is_err());
+        assert!(PinnedStackedLayout::compute(4, 64, 15, 64, 16).is_err());
+        assert!(PinnedStackedLayout::compute(4, 64, 16, 64, 15).is_err());
+        assert!(PinnedStackedLayout::compute(usize::MAX, 64, 16, 64, 16).is_err());
+    }
+
+    #[test]
+    fn host_expert_split_policy_skips_large_pinned_batches_only() {
+        assert!(should_use_host_expert_split(false, 1));
+        assert!(should_use_host_expert_split(false, 31));
+        assert!(should_use_host_expert_split(false, 32));
+        assert!(should_use_host_expert_split(false, 512));
+
+        assert!(should_use_host_expert_split(true, 1));
+        assert!(should_use_host_expert_split(true, 31));
+        assert!(!should_use_host_expert_split(true, 32));
+        assert!(!should_use_host_expert_split(true, 512));
+    }
 }

@@ -1941,6 +1941,69 @@ fn auto_placement_reserves_working_context_when_fitting() {
 }
 
 #[test]
+fn weight_seen_footprint_rounds_large_buffers_to_alloc_granule() {
+    let mut seen = super::WeightSeen::new();
+    let large = super::ALLOC_GRANULE + 4096;
+    let small = 16 * 1024;
+    let aux = 1024;
+    seen.insert((1, large, 0), [large, small, 0]);
+    let total = large + small + aux;
+    let footprint = super::weight_seen_footprint(&seen, total);
+    assert_eq!(
+        footprint,
+        (2 * super::ALLOC_GRANULE) + small + aux,
+        "buffers >= ALLOC_GRANULE must round up individually while sub-granule buffers and aux stay exact"
+    );
+}
+
+#[test]
+fn planned_weight_footprint_counts_trunk_granule_rounding() {
+    // 1024 x 640 F32 = 2.5 MiB -> cudaMalloc rounds to 4 MiB (+1.5 MiB).
+    let mut instance = supported_instance_with_heads(2, 2, 32);
+    instance.output = seeded_f32_weight("output", 1024, 640, 7, 0.1);
+    let no_moe = vec![false; instance.layers.len()];
+    let exact = planned_weight_bytes_with(&instance, false, &no_moe, &no_moe).expect("exact");
+    let footprint = super::planned_weight_footprint_with(&instance, false, &no_moe, &no_moe)
+        .expect("footprint");
+    assert_eq!(
+        footprint - exact,
+        (4 << 20) - (1024 * 640 * 4),
+        "footprint must include 2 MiB granule rounding of the trunk output weight"
+    );
+}
+
+#[test]
+fn insufficient_vram_display_shows_overhead_when_present() {
+    let with_overhead = DeviceError::InsufficientVram {
+        needed: 2 << 30,
+        free: 1 << 30,
+        weights: 1 << 30,
+        kv: 512 << 20,
+        scratch: 256 << 20,
+        context: 4096,
+    };
+    let rendered = with_overhead.to_string();
+    assert!(
+        rendered.contains("@ 4096 ctx, overhead "),
+        "expected floor context and overhead in message: {rendered}"
+    );
+
+    let no_overhead = DeviceError::InsufficientVram {
+        needed: 1536 << 20,
+        free: 1 << 30,
+        weights: 1 << 30,
+        kv: 512 << 20,
+        scratch: 0,
+        context: 2048,
+    };
+    let rendered_no_overhead = no_overhead.to_string();
+    assert!(
+        !rendered_no_overhead.contains("overhead"),
+        "zero overhead should be omitted: {rendered_no_overhead}"
+    );
+}
+
+#[test]
 fn prefill_splices_rows_across_chunks_and_on_single_token_fallback() {
     use mantle_engine::generate::Model;
     let _guard = mantle_testkit::gpu_lock();

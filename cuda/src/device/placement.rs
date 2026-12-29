@@ -163,13 +163,12 @@ pub(super) fn planned_shared_ffn_footprint(
     shared: &MoEShared,
     hidden: usize,
 ) -> Result<usize, DeviceError> {
-    let mut seen = HashMap::new();
-    let mut footprint = 0usize;
+    let mut seen = WeightSeen::new();
+    let mut total = 0usize;
     for w in [&shared.up, &shared.gate, &shared.down] {
-        let mut w_bytes = 0usize;
-        account_weight(w, &mut seen, &mut w_bytes)?;
-        footprint = footprint.saturating_add(granule_round(w_bytes));
+        account_weight(w, &mut seen, &mut total)?;
     }
+    let footprint = weight_seen_footprint(&seen, total);
     Ok(footprint.saturating_add(DeviceSharedFfn::planned_aux_bytes(shared, hidden).0))
 }
 
@@ -318,8 +317,11 @@ pub(super) fn host_placement_running_base(
     floor_context: usize,
     requested: usize,
 ) -> Result<usize, DeviceError> {
-    let base_matrices =
-        planned_weight_bytes_with(instance, false, moe_on_device, shared_on_device)?;
+    let base_matrices = if custom_budget {
+        planned_weight_bytes_with(instance, false, moe_on_device, shared_on_device)?
+    } else {
+        planned_weight_footprint_with(instance, false, moe_on_device, shared_on_device)?
+    };
     let (base_aux, _) = planned_aux_bytes_with(
         instance,
         moe_on_device,
@@ -554,19 +556,50 @@ pub(super) fn host_expert_pool_footprint(
     if cap == 0 {
         return Ok(0);
     }
-    let MoEExperts::Stacked(stacked) = &moe.experts else {
-        return host_expert_pool_cost(moe, hidden, shared_on_device, cap);
+    let (table, experts, width) = match &moe.experts {
+        MoEExperts::Stacked(stacked) => {
+            let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) =
+                (&stacked.gate_up, &stacked.down)
+            else {
+                return host_expert_pool_cost(moe, hidden, shared_on_device, cap);
+            };
+            let bufs = crate::moe::TableExpertPool::planned_buffer_sizes(
+                gate_up,
+                down,
+                stacked.experts,
+                stacked.intermediate,
+                hidden,
+                cap,
+            )?;
+            let table: usize = bufs.into_iter().map(granule_round).sum();
+            (table, stacked.experts, stacked.intermediate)
+        }
+        MoEExperts::Separate(list) => {
+            let gates: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.gate))
+                .collect::<Result<_, _>>()?;
+            let ups: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.up))
+                .collect::<Result<_, _>>()?;
+            let downs: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.down))
+                .collect::<Result<_, _>>()?;
+            let intermediate = ups[0].rows;
+            let bufs = crate::moe::TableExpertPool::planned_separate_buffer_sizes(
+                &gates,
+                &ups,
+                &downs,
+                intermediate,
+                hidden,
+                cap,
+            )?;
+            let table: usize = bufs.into_iter().map(granule_round).sum();
+            (table, list.len(), intermediate)
+        }
     };
-    let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) = (&stacked.gate_up, &stacked.down)
-    else {
-        return host_expert_pool_cost(moe, hidden, shared_on_device, cap);
-    };
-    let experts = stacked.experts;
-    let width = stacked.intermediate;
-    let bufs = crate::moe::TableExpertPool::planned_buffer_sizes(
-        gate_up, down, experts, width, hidden, cap,
-    )?;
-    let table: usize = bufs.into_iter().map(granule_round).sum();
     let router = granule_round(router_planned_bytes(moe, experts, hidden));
     let bias = if moe.expert_bias.is_empty() {
         0
@@ -621,7 +654,7 @@ fn host_pool_running_base(
     let n = instance.layers.len();
     let all_host = vec![false; n];
     let hidden = instance.config.embedding_length;
-    let base_matrices = planned_weight_bytes_with(instance, false, &all_host, &all_host)?;
+    let base_matrices = planned_weight_footprint_with(instance, false, &all_host, &all_host)?;
     let (base_aux, _) = planned_aux_bytes(instance, &all_host, &all_host, loop_passes)?;
     let kv_reserve = moe_kv_reserve(
         instance,
@@ -1009,8 +1042,11 @@ pub(super) fn plan_all_moe_residency_with(
 
             let hidden = instance.config.embedding_length;
             let is_looped = looped::is_block_residual_model(instance);
-            let base_matrices =
-                planned_weight_bytes_with(instance, false, &moe_on_device, &no_shared)?;
+            let base_matrices = if custom_budget {
+                planned_weight_bytes_with(instance, false, &moe_on_device, &no_shared)?
+            } else {
+                planned_weight_footprint_with(instance, false, &moe_on_device, &no_shared)?
+            };
             let (base_aux, _) =
                 planned_aux_bytes(instance, &moe_on_device, &no_shared, loop_passes)?;
             let kv_reserve = moe_kv_reserve(
@@ -1311,15 +1347,27 @@ pub(super) fn plan_dense_ffn_residency(
     }
 
     let floor_kv = planned_kv_bytes_with(instance, kv_type, floor_context, loop_passes, specache)?;
-    let full_matrices = planned_weight_bytes_inner(
-        instance,
-        false,
-        false,
-        false,
-        moe_on_device,
-        shared_on_device,
-        Some(&all_device),
-    )?;
+    let full_matrices = if custom_budget {
+        planned_weight_bytes_inner(
+            instance,
+            false,
+            false,
+            false,
+            moe_on_device,
+            shared_on_device,
+            Some(&all_device),
+        )?
+    } else {
+        planned_weight_footprint_inner(
+            instance,
+            false,
+            false,
+            false,
+            moe_on_device,
+            shared_on_device,
+            Some(&all_device),
+        )?
+    };
     let full_fixed = full_matrices
         .saturating_add(aux_bytes)
         .saturating_add(scratch_bytes);
@@ -1341,15 +1389,27 @@ pub(super) fn plan_dense_ffn_residency(
     }
 
     let none_device = vec![false; n];
-    let base_matrices = planned_weight_bytes_inner(
-        instance,
-        false,
-        false,
-        false,
-        moe_on_device,
-        shared_on_device,
-        Some(&none_device),
-    )?;
+    let base_matrices = if custom_budget {
+        planned_weight_bytes_inner(
+            instance,
+            false,
+            false,
+            false,
+            moe_on_device,
+            shared_on_device,
+            Some(&none_device),
+        )?
+    } else {
+        planned_weight_footprint_inner(
+            instance,
+            false,
+            false,
+            false,
+            moe_on_device,
+            shared_on_device,
+            Some(&none_device),
+        )?
+    };
     let base_fixed = base_matrices
         .saturating_add(aux_bytes)
         .saturating_add(scratch_bytes);
@@ -1406,7 +1466,9 @@ pub(super) fn plan_dense_ffn_residency(
     let mut running = base_fixed;
     if is_latent_loop {
         for index in latent_loop::order_latent_loop_mlp_candidates(instance, loop_passes) {
-            let ffn_bytes = latent_loop::latent_loop_mlp_weight_bytes(&instance.layers[index])?;
+            let (exact, footprint) =
+                latent_loop::latent_loop_mlp_weight_bytes_and_footprint(&instance.layers[index])?;
+            let ffn_bytes = if custom_budget { exact } else { footprint };
             if running
                 .saturating_add(ffn_bytes)
                 .saturating_add(total_reserve)
@@ -1423,18 +1485,23 @@ pub(super) fn plan_dense_ffn_residency(
             continue;
         }
         let (up, gate, down) = dense_ffn_weights(layer, index)?;
-        let mut seen = HashMap::new();
+        let mut seen = WeightSeen::new();
         let mut ffn_bytes = 0usize;
         account_weight(up, &mut seen, &mut ffn_bytes)?;
         account_weight(gate, &mut seen, &mut ffn_bytes)?;
         account_weight(down, &mut seen, &mut ffn_bytes)?;
+        let ffn_cost = if custom_budget {
+            ffn_bytes
+        } else {
+            weight_seen_footprint(&seen, ffn_bytes)
+        };
         if running
-            .saturating_add(ffn_bytes)
+            .saturating_add(ffn_cost)
             .saturating_add(total_reserve)
             <= budget
         {
             dense_on_device[index] = true;
-            running = running.saturating_add(ffn_bytes);
+            running = running.saturating_add(ffn_cost);
         }
     }
     Ok(dense_on_device)

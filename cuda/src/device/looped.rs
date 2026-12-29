@@ -7,8 +7,6 @@
 //! states, and passes after the first mix messages from the previous pass into
 //! the layer inputs through low-rank tanh-gated controllers.
 
-use std::collections::HashMap;
-
 use mantle_engine::inkling::{
     AdaptiveExitRule, AdaptiveLoopStats, KvSkipPolicy, top1_and_margin, vec_l2_and_cos,
 };
@@ -22,9 +20,9 @@ use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvSnapshot, DeviceKvStorage,
     DeviceKvType, DeviceLayer, DeviceModel, DeviceSequenceState, GraphCache, HeadOutput,
-    Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout, Scratch, WeightCache,
-    account_weight, allocate_kv, allocate_kv_storage, branch_scale, check_weight_shape,
-    ffn_quantised_width, host_embedding_row, layer_head_count, matvec_selected,
+    Int8Decode, MmaTerms, MoeBatchScratch, PhaseScope, Resident, ResidentLayout, Scratch,
+    WeightCache, WeightSeen, account_weight, allocate_kv, allocate_kv_storage, branch_scale,
+    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count, matvec_selected,
     matvec_selected_ready, push_kv_park_slices, quantised_width, require_device_weight,
     routed_activation, run_ffn, shape, try_dp4a_group, unsupported, upload_router_and_bias,
     upload_values, upload_weight,
@@ -795,6 +793,7 @@ struct LoopedScratchSizes {
 
 pub(super) struct LoopedCheckpoint {
     conv: Vec<Vec<[Option<Vec<u8>>; 4]>>,
+    kv_valid: Vec<(usize, usize, Vec<u8>)>,
     ring_kv: Vec<(usize, usize, DeviceKvSnapshot)>,
 }
 
@@ -1324,6 +1323,12 @@ impl DeviceLooped {
         self.taps.is_some()
     }
 
+    fn wants_final_tap(&self) -> bool {
+        self.taps
+            .as_ref()
+            .is_some_and(|dt| dt.slots.last().is_some_and(|&slot| slot != usize::MAX))
+    }
+
     pub(super) fn has_adaptive(&self) -> bool {
         self.adaptive.is_some()
     }
@@ -1386,6 +1391,58 @@ impl DeviceLooped {
         Ok(())
     }
 
+    /// Marks the `count` KV slots starting at `start_pos` (modulo each visit's
+    /// cache length) as valid without disturbing earlier masked-out slots.
+    fn mark_kv_valid_range(
+        &self,
+        cuda: &Cuda,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<(), DeviceError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let max_copy = self
+            .visits
+            .iter()
+            .flatten()
+            .filter_map(|v| v.kv_valid.as_ref())
+            .map(|buf| count.min(buf.len()))
+            .max()
+            .unwrap_or(0);
+        if max_copy == 0 {
+            return Ok(());
+        }
+        let ones = vec![1u8; max_copy];
+        let mut upload_res: Result<(), DeviceError> = Ok(());
+        for visit in self.visits.iter().flatten() {
+            let Some(buf) = &visit.kv_valid else {
+                continue;
+            };
+            let len = buf.len();
+            let step_res = if count >= len {
+                buf.upload_bytes_at(cuda, 0, &ones[..len])
+            } else {
+                let first = start_pos % len;
+                let head = count.min(len - first);
+                let mut res = buf.upload_bytes_at(cuda, first, &ones[..head]);
+                let tail = count - head;
+                if res.is_ok() && tail > 0 {
+                    res = buf.upload_bytes_at(cuda, 0, &ones[..tail]);
+                }
+                res
+            };
+            if let Err(err) = step_res {
+                upload_res = Err(err.into());
+                break;
+            }
+        }
+        let sync_res = cuda.synchronize();
+        upload_res?;
+        sync_res?;
+        Ok(())
+    }
+
     pub(super) fn finish_decode_step(&mut self) {
         self.verify_start = None;
         self.verify_len = 0;
@@ -1442,6 +1499,7 @@ impl DeviceLooped {
 
     pub(super) fn checkpoint_async(&self, cuda: &Cuda) -> Result<LoopedCheckpoint, DeviceError> {
         let mut conv = Vec::with_capacity(self.visits.len());
+        let mut kv_valid = Vec::new();
         let mut ring_kv = Vec::new();
         for (l, layer_visits) in self.visits.iter().enumerate() {
             let mut layer_conv = Vec::with_capacity(layer_visits.len());
@@ -1453,6 +1511,9 @@ impl DeviceLooped {
                     }
                 }
                 layer_conv.push(conv_slots);
+                if let Some(buf) = &visit.kv_valid {
+                    kv_valid.push((l, v, buf.snapshot_bytes_async(cuda)?));
+                }
                 if visit.kv.ring {
                     ring_kv.push((
                         l,
@@ -1463,7 +1524,11 @@ impl DeviceLooped {
             }
             conv.push(layer_conv);
         }
-        Ok(LoopedCheckpoint { conv, ring_kv })
+        Ok(LoopedCheckpoint {
+            conv,
+            kv_valid,
+            ring_kv,
+        })
     }
 
     pub(super) fn restore_checkpoint_async(
@@ -1482,6 +1547,15 @@ impl DeviceLooped {
                     if let (Some(dst), Some(src)) = (dst.as_ref(), src.as_ref()) {
                         dst.upload_bytes_at(cuda, 0, src)?;
                     }
+                }
+            }
+        }
+        if ckpt.kv_valid.is_empty() {
+            self.reset_kv_valid(cuda)?;
+        } else {
+            for (l, v, saved) in &ckpt.kv_valid {
+                if let Some(dst) = &self.visits[*l][*v].kv_valid {
+                    dst.upload_bytes_at(cuda, 0, saved)?;
                 }
             }
         }
@@ -1603,7 +1677,7 @@ pub(super) fn validate_block_layer(
 /// looped features on `layer`.
 pub(super) fn account_block_layer_weights(
     layer: &Layer,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     if let Some(rb) = &layer.relative_bias {
@@ -4650,6 +4724,18 @@ fn run_looped_layer(
 /// chunks while still stepping down gracefully under tight VRAM.
 const LOOPED_PREFILL_CHUNK: usize = 1024;
 
+/// Cross-pass scratch only allocated when the looped block runs more than one pass.
+struct LoopedMultiPassBatch {
+    pre_hidden: DeviceBuffer,
+    previous_rows: DeviceBuffer,
+    previous_hidden: DeviceBuffer,
+    message_out: DeviceBuffer,
+    gate_concat: DeviceBuffer,
+    gate_rank: DeviceBuffer,
+    gate_forget: DeviceBuffer,
+    gate_gain: DeviceBuffer,
+}
+
 /// Reusable device scratch for batched prefill of up to `cap` tokens.
 struct LoopedBatch {
     cap: usize,
@@ -4666,21 +4752,14 @@ struct LoopedBatch {
     k: DeviceBuffer,
     v: DeviceBuffer,
     attn_out: DeviceBuffer,
-    gate: DeviceBuffer,
+    gate: Option<DeviceBuffer>,
     proj: DeviceBuffer,
-    rel: DeviceBuffer,
-    sinks: DeviceBuffer,
-    dynamic_rows: DeviceBuffer,
+    rel: Option<DeviceBuffer>,
+    sinks: Option<DeviceBuffer>,
+    dynamic_rows: Option<DeviceBuffer>,
     block_rows: DeviceBuffer,
-    block_outs: DeviceBuffer,
-    pre_hidden: DeviceBuffer,
-    previous_rows: DeviceBuffer,
-    previous_hidden: DeviceBuffer,
-    message_out: DeviceBuffer,
-    gate_concat: DeviceBuffer,
-    gate_rank: DeviceBuffer,
-    gate_forget: DeviceBuffer,
-    gate_gain: DeviceBuffer,
+    block_outs: Option<DeviceBuffer>,
+    multi_pass: Option<LoopedMultiPassBatch>,
     mlp_input: DeviceBuffer,
     mlp_normed: DeviceBuffer,
     row_in: DeviceBuffer,
@@ -4701,7 +4780,12 @@ struct LoopedBatch {
 }
 
 impl LoopedBatch {
-    fn new(cuda: &Cuda, model: &DeviceModel, cap: usize) -> Result<Self, CudaError> {
+    fn new(
+        cuda: &Cuda,
+        model: &DeviceModel,
+        cap: usize,
+        need_block_outs: bool,
+    ) -> Result<Self, CudaError> {
         if model.inject_batch_alloc_failure {
             cuda.alloc_u8(usize::MAX / 2)?;
         }
@@ -4718,6 +4802,30 @@ impl LoopedBatch {
         let max_dynamic = looped.scratch.dynamic_row.len().max(1);
         let max_rank = looped.scratch.gate_rank.len().max(1);
         let max_rows = looped.scratch.max_rows;
+        let has_attn_gate = model
+            .layers
+            .iter()
+            .any(|l| l.attention.as_ref().is_some_and(|a| a.gate.is_some()));
+        let has_sinks = model
+            .layers
+            .iter()
+            .any(|l| l.block.as_ref().is_some_and(|b| b.attn_sink.is_some()));
+        let has_dynamic_conv = model.layers.iter().any(|l| {
+            l.block.as_ref().is_some_and(|b| {
+                [
+                    b.key_conv.as_ref(),
+                    b.value_conv.as_ref(),
+                    b.post_attn_conv.as_ref(),
+                    b.post_ffn_conv.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|c| matches!(c, DeviceDepthwiseConv::Dynamic { .. }))
+            })
+        });
+        let loop_start = looped.loop_start.min(model.layers.len());
+        let loop_end = looped.loop_end.min(model.layers.len());
+        let has_multi_pass = loop_start < loop_end && looped.passes > 1;
         let max_extent = model
             .layers
             .iter()
@@ -4749,16 +4857,56 @@ impl LoopedBatch {
             None
         };
 
-        let widest = dims.max_activation().max(2 * hidden);
+        let widest = if has_multi_pass {
+            dims.max_activation().max(2 * hidden).max(max_rank)
+        } else {
+            dims.max_activation()
+        };
         let blocks = widest.div_ceil(32);
+        let two_term = model.mma_terms == MmaTerms::Two;
         let bf16 = vec![cuda.alloc_bf16(cap * widest)?];
         let gemm = GemmScratch {
             bf16,
             xq: cuda.alloc_i8(cap * blocks * 32)?,
             xsc: cuda.alloc_f32(cap * blocks)?,
-            xq2: cuda.alloc_i8(cap * blocks * 32)?,
-            xsc2: cuda.alloc_f32(cap * blocks)?,
+            // Single-term MMA never writes residual activations; a 1-element
+            // allocation keeps the 256-byte cudaMalloc alignment that `hilo`
+            // checks without reserving the full `[cap, blocks * 32]` buffer.
+            xq2: cuda.alloc_i8(if two_term { cap * blocks * 32 } else { 1 })?,
+            xsc2: cuda.alloc_f32(if two_term { cap * blocks } else { 1 })?,
             reuse: Default::default(),
+        };
+
+        let gate = has_attn_gate
+            .then(|| cuda.alloc_f32(cap * max_q_dim))
+            .transpose()?;
+        let rel = max_extent
+            .is_some()
+            .then(|| cuda.alloc_f32(cap * max_rel))
+            .transpose()?;
+        let sinks = has_sinks
+            .then(|| cuda.alloc_f32(cap * max_heads))
+            .transpose()?;
+        let dynamic_rows = has_dynamic_conv
+            .then(|| cuda.alloc_f32(cap * max_dynamic))
+            .transpose()?;
+        // The output block residual only ever evaluates 1 query across `n` rows.
+        let block_outs = need_block_outs
+            .then(|| cuda.alloc_f32(cap * hidden))
+            .transpose()?;
+        let multi_pass = if has_multi_pass {
+            Some(LoopedMultiPassBatch {
+                pre_hidden: cuda.alloc_f32(cap * hidden)?,
+                previous_rows: cuda.alloc_f32(max_rows * cap * hidden)?,
+                previous_hidden: cuda.alloc_f32(cap * hidden)?,
+                message_out: cuda.alloc_f32(4 * cap * hidden)?,
+                gate_concat: cuda.alloc_f32(cap * 2 * hidden)?,
+                gate_rank: cuda.alloc_f32(cap * max_rank)?,
+                gate_forget: cuda.alloc_f32(cap * hidden)?,
+                gate_gain: cuda.alloc_f32(cap * hidden)?,
+            })
+        } else {
+            None
         };
 
         let batch = Self {
@@ -4776,21 +4924,14 @@ impl LoopedBatch {
             k: cuda.alloc_f32(cap * max_kv_stride)?,
             v: cuda.alloc_f32(cap * max_kv_stride)?,
             attn_out: cuda.alloc_f32(cap * max_q_dim)?,
-            gate: cuda.alloc_f32(cap * max_q_dim)?,
+            gate,
             proj: cuda.alloc_f32(cap * hidden)?,
-            rel: cuda.alloc_f32(cap * max_rel)?,
-            sinks: cuda.alloc_f32(cap * max_heads)?,
-            dynamic_rows: cuda.alloc_f32(cap * max_dynamic)?,
+            rel,
+            sinks,
+            dynamic_rows,
             block_rows: cuda.alloc_f32(max_rows * cap * hidden)?,
-            block_outs: cuda.alloc_f32(4 * cap * hidden)?,
-            pre_hidden: cuda.alloc_f32(cap * hidden)?,
-            previous_rows: cuda.alloc_f32(max_rows * cap * hidden)?,
-            previous_hidden: cuda.alloc_f32(cap * hidden)?,
-            message_out: cuda.alloc_f32(4 * cap * hidden)?,
-            gate_concat: cuda.alloc_f32(cap * 2 * hidden)?,
-            gate_rank: cuda.alloc_f32(cap * max_rank)?,
-            gate_forget: cuda.alloc_f32(cap * hidden)?,
-            gate_gain: cuda.alloc_f32(cap * hidden)?,
+            block_outs,
+            multi_pass,
             mlp_input: cuda.alloc_f32(cap * hidden)?,
             mlp_normed: cuda.alloc_f32(cap * hidden)?,
             row_in: cuda.alloc_f32(hidden)?,
@@ -4844,13 +4985,17 @@ impl DeviceModel {
             Some(tcap) => max_cap.min(tcap),
             None => max_cap,
         };
+        let need_block_outs = self
+            .looped
+            .as_deref()
+            .is_some_and(DeviceLooped::wants_final_tap);
         // Step down by balanced chunk counts (`ceil(n / chunks)`) before
         // halving, so an 840-token prompt tries 420 -> 280 -> 210 rather than
         // dropping straight from 256 to 128 and doubling host-expert passes.
         let mut chunks_try = n.div_ceil(max_cap.max(1)).max(1);
         let mut cap = max_cap;
         let mut batch = loop {
-            match LoopedBatch::new(&self.cuda, self, cap) {
+            match LoopedBatch::new(&self.cuda, self, cap, need_block_outs) {
                 Ok(b) => break b,
                 Err(_) if cap > 2 => {
                     chunks_try += 1;
@@ -4870,10 +5015,15 @@ impl DeviceModel {
         };
         let chunk_rows = batch.cap;
         let total_chunks = n.div_ceil(chunk_rows);
+        let start_pos = self.pos;
         if let Some(looped) = self.looped.as_deref_mut()
             && looped.has_adaptive()
         {
-            looped.reset_kv_valid(&self.cuda)?;
+            if start_pos == 0 {
+                looped.reset_kv_valid(&self.cuda)?;
+            } else {
+                looped.mark_kv_valid_range(&self.cuda, start_pos, n)?;
+            }
         }
         let mut logits = Vec::new();
         for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
@@ -4959,7 +5109,7 @@ impl DeviceModel {
             .and_then(|l| l.verify_batch.take())
         {
             Some(b) => b,
-            None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify)?),
+            None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify, true)?),
         };
         batch.tiled = !self.untiled_prefill_attention;
         let start = self.pos;
@@ -5064,7 +5214,7 @@ impl DeviceModel {
                 .is_none_or(|cache| cache.cap < n);
             if need_alloc {
                 let cap = n.next_power_of_two().max(4);
-                let batch = LoopedBatch::new(&self.cuda, self, cap)?;
+                let batch = LoopedBatch::new(&self.cuda, self, cap, true)?;
                 let logits = self.cuda.alloc_f32(cap * vocab)?;
                 Box::new(LoopedDecodeCache { cap, batch, logits })
             } else {
@@ -5215,9 +5365,15 @@ impl DeviceModel {
         }
 
         if loop_start < loop_end {
-            copy_d2d(cuda, &batch.pre_hidden, 0, &batch.x, 0, tok_elems)?;
             let pre_count = block_count;
             let mut previous_count = 0usize;
+            if passes > 1 {
+                let mp = batch
+                    .multi_pass
+                    .as_ref()
+                    .ok_or_else(|| unsupported("missing multi-pass scratch"))?;
+                copy_d2d(cuda, &mp.pre_hidden, 0, &batch.x, 0, tok_elems)?;
+            }
 
             for index in loop_start..loop_end {
                 if !is_decode && let Some(dt) = &mut looped.taps {
@@ -5250,22 +5406,34 @@ impl DeviceModel {
                 )?;
                 exec_visit += 1;
             }
-            save_previous_rows(
-                cuda,
-                &batch.previous_rows,
-                &batch.previous_hidden,
-                &batch.block_rows,
-                &batch.x,
-                pre_count,
-                block_count,
-                batch.max_rows,
-                tok_elems,
-                row_stride,
-                &mut previous_count,
-            )?;
+            if passes > 1 {
+                let mp = batch
+                    .multi_pass
+                    .as_ref()
+                    .ok_or_else(|| unsupported("missing multi-pass scratch"))?;
+                save_previous_rows(
+                    cuda,
+                    &mp.previous_rows,
+                    &mp.previous_hidden,
+                    &batch.block_rows,
+                    &batch.x,
+                    pre_count,
+                    block_count,
+                    batch.max_rows,
+                    tok_elems,
+                    row_stride,
+                    &mut previous_count,
+                )?;
+            }
 
             for pass in 1..passes {
-                copy_d2d(cuda, &batch.x, 0, &batch.pre_hidden, 0, tok_elems)?;
+                {
+                    let mp = batch
+                        .multi_pass
+                        .as_ref()
+                        .ok_or_else(|| unsupported("missing multi-pass scratch"))?;
+                    copy_d2d(cuda, &batch.x, 0, &mp.pre_hidden, 0, tok_elems)?;
+                }
                 block_count = pre_count;
                 for index in loop_start..loop_end {
                     if !is_decode && let Some(dt) = &mut looped.taps {
@@ -5276,24 +5444,30 @@ impl DeviceModel {
                         unsupported(format!("loop layer {loop_idx} has no message queries"))
                     })?;
                     let rows = previous_count + 1;
-                    block_residual_multi(
-                        cuda,
-                        if previous_count > 0 {
-                            Some(&batch.previous_rows)
-                        } else {
-                            None
-                        },
-                        &batch.previous_hidden,
-                        mq,
-                        &mut batch.message_out,
-                        BLOCK_RESIDUAL_EPS,
-                        rows,
-                        4,
-                        n,
-                        hidden,
-                        row_stride,
-                        row_stride,
-                    )?;
+                    {
+                        let mp = batch
+                            .multi_pass
+                            .as_mut()
+                            .ok_or_else(|| unsupported("missing multi-pass scratch"))?;
+                        block_residual_multi(
+                            cuda,
+                            if previous_count > 0 {
+                                Some(&mp.previous_rows)
+                            } else {
+                                None
+                            },
+                            &mp.previous_hidden,
+                            mq,
+                            &mut mp.message_out,
+                            BLOCK_RESIDUAL_EPS,
+                            rows,
+                            4,
+                            n,
+                            hidden,
+                            row_stride,
+                            row_stride,
+                        )?;
+                    }
                     prefill_looped_layer(
                         &gemm,
                         &mut layers[index],
@@ -5321,19 +5495,25 @@ impl DeviceModel {
                     )?;
                     exec_visit += 1;
                 }
-                save_previous_rows(
-                    cuda,
-                    &batch.previous_rows,
-                    &batch.previous_hidden,
-                    &batch.block_rows,
-                    &batch.x,
-                    pre_count,
-                    block_count,
-                    batch.max_rows,
-                    tok_elems,
-                    row_stride,
-                    &mut previous_count,
-                )?;
+                if pass + 1 < passes {
+                    let mp = batch
+                        .multi_pass
+                        .as_ref()
+                        .ok_or_else(|| unsupported("missing multi-pass scratch"))?;
+                    save_previous_rows(
+                        cuda,
+                        &mp.previous_rows,
+                        &mp.previous_hidden,
+                        &batch.block_rows,
+                        &batch.x,
+                        pre_count,
+                        block_count,
+                        batch.max_rows,
+                        tok_elems,
+                        row_stride,
+                        &mut previous_count,
+                    )?;
+                }
             }
         }
 
@@ -5388,6 +5568,10 @@ impl DeviceModel {
         let lm_scale = branch_scale(*lm_head_multiplier);
 
         if all_logits || want_final_tap {
+            let block_outs = batch
+                .block_outs
+                .as_mut()
+                .ok_or_else(|| unsupported("missing block_outs scratch"))?;
             // Compute final block residual + output norm for ALL `n` rows in parallel.
             let section = span!(
                 cuda,
@@ -5404,7 +5588,7 @@ impl DeviceModel {
                 },
                 &batch.x,
                 &looped.output_residual_query,
-                &mut batch.block_outs,
+                block_outs,
                 BLOCK_RESIDUAL_EPS,
                 final_rows,
                 1,
@@ -5416,7 +5600,7 @@ impl DeviceModel {
             rmsnorm_rows(
                 cuda,
                 &mut batch.mlp_normed,
-                &batch.block_outs,
+                block_outs,
                 output_norm,
                 eps,
                 hidden,
@@ -5579,7 +5763,7 @@ fn run_depthwise_conv_batch_in_place(
     data: &mut DeviceBuffer,
     state: &mut Option<DeviceBuffer>,
     rollback: Option<&DeviceBuffer>,
-    dynamic_rows: &mut DeviceBuffer,
+    dynamic_rows: Option<&mut DeviceBuffer>,
     n: usize,
 ) -> Result<(), DeviceError> {
     if let (Some(rb), Some(st)) = (rollback, state.as_ref()) {
@@ -5616,6 +5800,8 @@ fn run_depthwise_conv_batch_in_place(
             head_dim,
             kernel,
         } => {
+            let dynamic_rows =
+                dynamic_rows.ok_or_else(|| unsupported("missing dynamic short-conv scratch"))?;
             let dyn_in = dynamic_input.unwrap_or(data);
             gemm.project(
                 Op::QkNormRope,
@@ -5733,7 +5919,7 @@ fn run_depthwise_conv_target_in_place(
     conv_slot: usize,
     target: &mut LoopedBatchTarget<'_, '_>,
     record_rollback: bool,
-    dynamic_rows: &mut DeviceBuffer,
+    dynamic_rows: Option<&mut DeviceBuffer>,
     n: usize,
 ) -> Result<(), DeviceError> {
     match target {
@@ -5787,6 +5973,8 @@ fn run_depthwise_conv_target_in_place(
                 head_dim,
                 kernel,
             } => {
+                let dynamic_rows = dynamic_rows
+                    .ok_or_else(|| unsupported("missing dynamic short-conv scratch"))?;
                 let dyn_in = dynamic_input.unwrap_or(data);
                 gemm.project(
                     Op::QkNormRope,
@@ -5918,6 +6106,10 @@ fn prefill_looped_layer(
             .controllers
             .as_ref()
             .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
+        let mp = batch
+            .multi_pass
+            .as_mut()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing multi-pass scratch")))?;
         for (slot, gate, target) in [
             (0usize, &ctrl.attn, &mut batch.q_input),
             (1, &ctrl.key, &mut batch.k_input),
@@ -5928,16 +6120,16 @@ fn prefill_looped_layer(
                 &mut batch.gemm,
                 gate,
                 target,
-                &batch.message_out,
+                &mp.message_out,
                 slot,
                 row_stride,
                 hidden,
                 n,
                 eps,
-                &mut batch.gate_concat,
-                &mut batch.gate_rank,
-                &mut batch.gate_forget,
-                &mut batch.gate_gain,
+                &mut mp.gate_concat,
+                &mut mp.gate_rank,
+                &mut mp.gate_forget,
+                &mut mp.gate_gain,
             )?;
         }
     }
@@ -6016,13 +6208,24 @@ fn prefill_looped_layer(
             q_targets.push((wv, &mut batch.v));
         }
         if let Some(rb) = &blk.relative_bias {
-            q_targets.push((&rb.w, &mut batch.rel));
+            let rel = batch.rel.as_mut().ok_or_else(|| {
+                unsupported(format!("layer {index}: missing relative bias scratch"))
+            })?;
+            q_targets.push((&rb.w, rel));
         }
         if let Some(sink_w) = &blk.attn_sink {
-            q_targets.push((sink_w, &mut batch.sinks));
+            let sinks = batch
+                .sinks
+                .as_mut()
+                .ok_or_else(|| unsupported(format!("layer {index}: missing attn sink scratch")))?;
+            q_targets.push((sink_w, sinks));
         }
         if let Some(gate_w) = &attn.gate {
-            q_targets.push((gate_w, &mut batch.gate));
+            let gate = batch
+                .gate
+                .as_mut()
+                .ok_or_else(|| unsupported(format!("layer {index}: missing attn gate scratch")))?;
+            q_targets.push((gate_w, gate));
         }
         project_group_batch(
             Op::QkvProj,
@@ -6072,7 +6275,7 @@ fn prefill_looped_layer(
             0,
             &mut target,
             record_rollback,
-            &mut batch.dynamic_rows,
+            batch.dynamic_rows.as_mut(),
             n,
         )?;
     }
@@ -6100,7 +6303,7 @@ fn prefill_looped_layer(
             1,
             &mut target,
             record_rollback,
-            &mut batch.dynamic_rows,
+            batch.dynamic_rows.as_mut(),
             n,
         )?;
     }
@@ -6153,9 +6356,13 @@ fn prefill_looped_layer(
     // 6. Relative-position bias clip and full-layer position log scale.
     let rel_width = heads * d_rel;
     if let Some(rb) = &blk.relative_bias {
+        let rel = batch
+            .rel
+            .as_mut()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing relative bias scratch")))?;
         l2_clip_headwise_in_place(
             cuda,
-            &mut batch.rel,
+            rel,
             Some(&rb.clip_scale),
             d_rel,
             heads,
@@ -6167,7 +6374,7 @@ fn prefill_looped_layer(
                 LoopedBatchTarget::Prefill { start_pos } => {
                     log_scale_positions_in_place(
                         cuda,
-                        &mut batch.rel,
+                        rel,
                         rel_width,
                         n,
                         *start_pos,
@@ -6177,7 +6384,7 @@ fn prefill_looped_layer(
                 }
                 LoopedBatchTarget::Decode { seqs } => {
                     for (row, seq) in seqs.iter().enumerate() {
-                        let mut rel_row = batch.rel.view(row * rel_width, rel_width)?;
+                        let mut rel_row = rel.view(row * rel_width, rel_width)?;
                         log_scale_positions_in_place(
                             cuda,
                             &mut rel_row,
@@ -6220,10 +6427,16 @@ fn prefill_looped_layer(
             copy_d2d(cuda, &scratch.k, 0, &batch.k, row * kv_dim, kv_dim)?;
             copy_d2d(cuda, &scratch.v, 0, &batch.v, row * kv_dim, kv_dim)?;
             if blk.attn_sink.is_some() {
-                copy_d2d(cuda, &ls.sinks, 0, &batch.sinks, row * heads, heads)?;
+                let sinks = batch.sinks.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing attn sink scratch"))
+                })?;
+                copy_d2d(cuda, &ls.sinks, 0, sinks, row * heads, heads)?;
             }
             if blk.relative_bias.is_some() {
-                copy_d2d(cuda, &ls.rel, 0, &batch.rel, row * rel_width, rel_width)?;
+                let rel = batch.rel.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing relative bias scratch"))
+                })?;
+                copy_d2d(cuda, &ls.rel, 0, rel, row * rel_width, rel_width)?;
             }
             store_and_attend_row(
                 cuda,
@@ -6279,24 +6492,29 @@ fn prefill_looped_layer(
         }
 
         if tiled {
-            let rel = match (&blk.relative_bias, batch.rel_table.as_mut()) {
-                (Some(rb), Some(table)) => {
-                    rel_bias_table(
-                        cuda, &batch.rel, &rb.proj, table, n, heads, d_rel, rb.extent,
-                    )?;
+            let rel = match (
+                &blk.relative_bias,
+                batch.rel.as_ref(),
+                batch.rel_table.as_mut(),
+            ) {
+                (Some(rb), Some(rel_buf), Some(table)) => {
+                    rel_bias_table(cuda, rel_buf, &rb.proj, table, n, heads, d_rel, rb.extent)?;
                     Some((&*table, rb.extent))
                 }
-                (Some(_), None) => {
+                (Some(_), _, _) => {
                     return Err(unsupported(format!(
-                        "layer {index}: relative bias without a bias table"
+                        "layer {index}: relative bias without scratch or bias table"
                     )));
                 }
-                (None, _) => None,
+                (None, _, _) => None,
             };
-            let bias = PrefillBias {
-                sinks: blk.attn_sink.as_ref().map(|_| &batch.sinks),
-                rel,
+            let sinks = match &blk.attn_sink {
+                Some(_) => Some(batch.sinks.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing attn sink scratch"))
+                })?),
+                None => None,
             };
+            let bias = PrefillBias { sinks, rel };
             match &mut cache.storage {
                 DeviceKvStorage::F16 { k, v } => {
                     attention_prefill_f16(
@@ -6499,13 +6717,22 @@ fn prefill_looped_layer(
                 }
             }
         } else if fits_batch {
-            let extras = AttentionBiasInputs {
-                sinks: blk.attn_sink.as_ref().map(|_| &batch.sinks),
-                rel_bias: blk
-                    .relative_bias
-                    .as_ref()
-                    .map(|rb| (&batch.rel, &rb.proj, d_rel, rb.extent)),
+            let sinks = match &blk.attn_sink {
+                Some(_) => Some(batch.sinks.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing attn sink scratch"))
+                })?),
+                None => None,
             };
+            let rel_bias = match &blk.relative_bias {
+                Some(rb) => {
+                    let rel = batch.rel.as_ref().ok_or_else(|| {
+                        unsupported(format!("layer {index}: missing relative bias scratch"))
+                    })?;
+                    Some((rel, &rb.proj, d_rel, rb.extent))
+                }
+                None => None,
+            };
+            let extras = AttentionBiasInputs { sinks, rel_bias };
             match &mut cache.storage {
                 DeviceKvStorage::F16 { k, v } => {
                     store_kv_f16_rows(
@@ -6665,10 +6892,16 @@ fn prefill_looped_layer(
                 copy_d2d(cuda, &scratch.k, 0, &batch.k, row * kv_dim, kv_dim)?;
                 copy_d2d(cuda, &scratch.v, 0, &batch.v, row * kv_dim, kv_dim)?;
                 if blk.attn_sink.is_some() {
-                    copy_d2d(cuda, &ls.sinks, 0, &batch.sinks, row * heads, heads)?;
+                    let sinks = batch.sinks.as_ref().ok_or_else(|| {
+                        unsupported(format!("layer {index}: missing attn sink scratch"))
+                    })?;
+                    copy_d2d(cuda, &ls.sinks, 0, sinks, row * heads, heads)?;
                 }
                 if blk.relative_bias.is_some() {
-                    copy_d2d(cuda, &ls.rel, 0, &batch.rel, row * rel_width, rel_width)?;
+                    let rel = batch.rel.as_ref().ok_or_else(|| {
+                        unsupported(format!("layer {index}: missing relative bias scratch"))
+                    })?;
+                    copy_d2d(cuda, &ls.rel, 0, rel, row * rel_width, rel_width)?;
                 }
                 store_and_attend_row(
                     cuda,
@@ -6708,7 +6941,11 @@ fn prefill_looped_layer(
     drop(section);
     // 8. Output sigmoid gate and O projection.
     if attn.gate.is_some() {
-        mul_sigmoid(cuda, &mut batch.attn_out, &batch.gate, n * q_dim)?;
+        let gate = batch
+            .gate
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing attn gate scratch")))?;
+        mul_sigmoid(cuda, &mut batch.attn_out, gate, n * q_dim)?;
     }
     gemm.project(
         Op::OProj,
@@ -6739,7 +6976,7 @@ fn prefill_looped_layer(
             2,
             &mut target,
             record_rollback,
-            &mut batch.dynamic_rows,
+            batch.dynamic_rows.as_mut(),
             n,
         )?;
     }
@@ -6797,21 +7034,25 @@ fn prefill_looped_layer(
             .controllers
             .as_ref()
             .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
+        let mp = batch
+            .multi_pass
+            .as_mut()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing multi-pass scratch")))?;
         run_message_gate_batch(
             gemm,
             &mut batch.gemm,
             &ctrl.mlp,
             &mut batch.mlp_input,
-            &batch.message_out,
+            &mp.message_out,
             3,
             row_stride,
             hidden,
             n,
             eps,
-            &mut batch.gate_concat,
-            &mut batch.gate_rank,
-            &mut batch.gate_forget,
-            &mut batch.gate_gain,
+            &mut mp.gate_concat,
+            &mut mp.gate_rank,
+            &mut mp.gate_forget,
+            &mut mp.gate_gain,
         )?;
     }
 
@@ -6911,7 +7152,7 @@ fn prefill_looped_layer(
             3,
             &mut target,
             record_rollback,
-            &mut batch.dynamic_rows,
+            batch.dynamic_rows.as_mut(),
             n,
         )?;
     }

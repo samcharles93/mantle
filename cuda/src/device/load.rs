@@ -161,7 +161,11 @@ impl DeviceModel {
             .map_or(0, |m| m.config.block_size);
 
         let (free_before, total_vram) = cuda.mem_info()?;
-        let budget = options.vram_budget.unwrap_or(free_before);
+        let blas = Blas::new(&cuda)?;
+        let (free_after_blas, _) = cuda.mem_info()?;
+        let blas_bytes = free_before.saturating_sub(free_after_blas);
+        let budget = options.vram_budget.unwrap_or(free_after_blas);
+        let reported_budget = options.vram_budget.unwrap_or(free_before);
         let resolved_specache = resolve_auto_qsa_specache(
             &instance,
             options,
@@ -189,6 +193,13 @@ impl DeviceModel {
         )?;
         let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
         let floor_kv = planned_kv_bytes_with(
+            &instance,
+            options.kv_type,
+            floor_context,
+            loop_passes,
+            specache_opts,
+        )?;
+        let floor_kv_footprint = planned_kv_footprint_with(
             &instance,
             options.kv_type,
             floor_context,
@@ -284,15 +295,16 @@ impl DeviceModel {
             floor_context,
             requested,
         )?;
-        let planned_matrices = planned_weight_bytes_inner(
-            &instance,
-            false,
-            false,
-            false,
-            &moe_on_device,
-            &shared_on_device,
-            Some(&dense_ffn_on_device),
-        )?;
+        let (planned_matrices, planned_matrices_footprint) =
+            planned_weight_bytes_and_footprint_inner(
+                &instance,
+                false,
+                false,
+                false,
+                &moe_on_device,
+                &shared_on_device,
+                Some(&dense_ffn_on_device),
+            )?;
         let mut planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
@@ -340,160 +352,45 @@ impl DeviceModel {
                 .checked_add(scratch_bytes)
                 .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         }
-        // The embedding table goes on the device when it is free (tied to the
-        // output projection) or when it fits beside the smallest
-        // context the caller accepts. Otherwise one row per token is decoded on
-        // the host.
-        let embedding_extra = if embedding_gatherable(&instance.embeddings) {
-            planned_weight_bytes_inner(
-                &instance,
-                true,
-                false,
-                false,
-                &moe_on_device,
-                &shared_on_device,
-                Some(&dense_ffn_on_device),
-            )?
-            .saturating_sub(planned_matrices)
-        } else {
-            usize::MAX
-        };
-        let has_host_pools = pool_experts.iter().any(|&c| c > 0);
-        let pool_prefill_reserve = if has_host_pools && options.vram_budget.is_none() {
-            placement::host_pool_headroom_for_budget(budget)
-        } else {
-            0
-        };
-        let embed_kv_reserve = if options.vram_budget.is_some() {
-            if options.fit_context.is_some() {
-                floor_kv.saturating_add(FIT_HEADROOM)
+        let refuse = |free: usize, weights: usize, kv_override: Option<usize>| {
+            let (ctx, kv, headroom) = if options.fit_context.is_some() {
+                (floor_context, kv_override.unwrap_or(floor_kv), FIT_HEADROOM)
             } else {
-                floor_kv
+                (requested, kv_override.unwrap_or(requested_kv), 0)
+            };
+            DeviceError::InsufficientVram {
+                needed: weights
+                    .saturating_add(kv)
+                    .saturating_add(scratch_bytes)
+                    .saturating_add(headroom),
+                free,
+                weights,
+                kv,
+                scratch: scratch_bytes,
+                context: ctx,
             }
-        } else if options.fit_context.is_some() {
-            planned_kv_footprint_with(
-                &instance,
-                options.kv_type,
-                floor_context,
-                loop_passes,
-                specache_opts,
-            )?
-            .saturating_add(FIT_HEADROOM.max(pool_prefill_reserve))
-            .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
-        } else {
-            planned_kv_footprint_with(
-                &instance,
-                options.kv_type,
-                floor_context,
-                loop_passes,
-                specache_opts,
-            )?
-            .saturating_add(pool_prefill_reserve)
-            .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
-        };
-        let vision_screen_reserve = if options.vram_budget.is_none() {
-            screen_plan_bytes_pre.saturating_add(if options.fit_context.is_none() {
-                LM_HEAD_SCREEN_HEADROOM
-            } else {
-                0
-            })
-        } else {
-            0
-        };
-        let device_embedding = embedding_extra == 0
-            || (embedding_extra != usize::MAX
-                && fixed
-                    .saturating_add(embedding_extra)
-                    .saturating_add(embed_kv_reserve)
-                    <= budget);
-        let (planned_weights, fixed) = if device_embedding {
-            (
-                planned_weights.saturating_add(embedding_extra),
-                fixed.saturating_add(embedding_extra),
-            )
-        } else {
-            (planned_weights, fixed)
-        };
-        let matrices_after_embed =
-            planned_matrices.saturating_add(if device_embedding { embedding_extra } else { 0 });
-        let markov_w1_extra = match instance.tap_drafter.as_deref() {
-            Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
-                planned_weight_bytes_inner(
-                    &instance,
-                    device_embedding,
-                    true,
-                    false,
-                    &moe_on_device,
-                    &shared_on_device,
-                    Some(&dense_ffn_on_device),
-                )?
-                .saturating_sub(matrices_after_embed)
-            }
-            _ => usize::MAX,
-        };
-        let device_markov_w1 = markov_w1_extra == 0
-            || (markov_w1_extra != usize::MAX
-                && fixed
-                    .saturating_add(markov_w1_extra)
-                    .saturating_add(embed_kv_reserve)
-                    <= budget);
-        let (planned_weights, fixed) = if device_markov_w1 {
-            (
-                planned_weights.saturating_add(markov_w1_extra),
-                fixed.saturating_add(markov_w1_extra),
-            )
-        } else {
-            (planned_weights, fixed)
-        };
-        let matrices_after_markov =
-            matrices_after_embed.saturating_add(if device_markov_w1 { markov_w1_extra } else { 0 });
-        let vision_extra = match &instance.vision {
-            Some(tower) if validate_vision(tower).is_ok() => planned_weight_bytes_inner(
-                &instance,
-                device_embedding,
-                device_markov_w1,
-                true,
-                &moe_on_device,
-                &shared_on_device,
-                Some(&dense_ffn_on_device),
-            )?
-            .saturating_sub(matrices_after_markov),
-            _ => usize::MAX,
-        };
-        let device_vision = vision_extra != usize::MAX
-            && fixed
-                .saturating_add(vision_extra)
-                .saturating_add(embed_kv_reserve)
-                .saturating_add(vision_screen_reserve)
-                <= budget;
-        let (planned_weights, fixed) = if device_vision {
-            (
-                planned_weights.saturating_add(vision_extra),
-                fixed.saturating_add(vision_extra),
-            )
-        } else {
-            (planned_weights, fixed)
-        };
-        let refuse = |free: usize, weights: usize| DeviceError::InsufficientVram {
-            needed: weights
-                .saturating_add(requested_kv)
-                .saturating_add(scratch_bytes),
-            free,
-            weights,
-            kv: requested_kv,
-            scratch: scratch_bytes,
-            context: requested,
         };
         // The plan only refuses early and cheaply, before anything is
-        // uploaded: the smallest context the caller accepts must fit.
-        if fixed.saturating_add(floor_kv) > budget {
-            return Err(refuse(budget, planned_weights));
+        // uploaded: the smallest context the caller accepts must fit alongside
+        // the fitting headroom when context fitting is enabled.
+        let floor_min_need = if options.fit_context.is_some() {
+            floor_kv.saturating_add(FIT_HEADROOM)
+        } else {
+            floor_kv
+        };
+        if fixed.saturating_add(floor_min_need) > budget {
+            let early_weights = planned_weights.saturating_add(if options.vram_budget.is_some() {
+                0
+            } else {
+                blas_bytes
+            });
+            return Err(refuse(reported_budget, early_weights, None));
         }
         let mut dims = dims_of(&instance)?;
 
-        // Everything that does not depend on the context goes first, so the
-        // KV cache is sized from the memory that is really left.
-        let blas = Blas::new(&cuda)?;
+        // Mandatory weights and context-independent state go up first so that
+        // optional large tables (untied token embeddings, vision tower, MTP
+        // Markov table) and the KV cache are sized from the VRAM really left.
         let mut cache: WeightCache = HashMap::new();
         let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
         let output = upload_weight(&cuda, &instance.output, &mut cache)?;
@@ -502,21 +399,6 @@ impl DeviceModel {
             .as_ref()
             .map(|tower| audio::DeviceAudio::upload(&cuda, tower, &mut cache).map(Box::new))
             .transpose()?;
-        let vision = if device_vision {
-            instance
-                .vision
-                .as_ref()
-                .map(|tower| {
-                    vision::DeviceVisionTower::upload(&cuda, tower, &mut cache)
-                        .map(|t| vision::DeviceVision::Gpu(Box::new(t)))
-                })
-                .transpose()?
-        } else {
-            instance
-                .vision
-                .take()
-                .map(|tower| vision::DeviceVision::Host(Box::new(tower)))
-        };
         let mrope_axis_map = match &instance.mrope {
             Some(spec) if !spec.axis_map.is_empty() => {
                 let buf = cuda.alloc_i32(spec.axis_map.len())?;
@@ -525,11 +407,6 @@ impl DeviceModel {
                 Some(buf)
             }
             _ => None,
-        };
-        let resident_embedding = if device_embedding {
-            Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
-        } else {
-            None
         };
         let head_input = match &instance.head_input {
             HeadInput::Norm(norm) => DeviceHeadInput::Norm(upload_values(&cuda, norm)?),
@@ -622,16 +499,6 @@ impl DeviceModel {
         } else {
             None
         };
-        let mtp_static = match (instance.tap_drafter.as_deref(), mtp_draft_tokens) {
-            (Some(mtp_w), Some(draft_tokens)) => Some(mtp::MtpStatic::build(
-                &cuda,
-                mtp_w,
-                draft_tokens,
-                device_markov_w1,
-                &mut cache,
-            )?),
-            _ => None,
-        };
         let nextn_static = match (instance.nextn_mtp.as_deref(), nextn_draft_tokens) {
             (Some(nextn_w), Some(draft_tokens)) => Some(nextn_mtp::NextnMtpStatic::build(
                 &cuda,
@@ -643,6 +510,245 @@ impl DeviceModel {
                 &mut v_ones_cache,
             )?),
             _ => None,
+        };
+
+        // Decide optional device placements (untied token embeddings, MTP
+        // Markov table, vision tower) against both the plan and live post-core
+        // free VRAM so they never starve the working KV cache.
+        let has_host_pools = pool_experts.iter().any(|&c| c > 0);
+        let pool_prefill_reserve = if has_host_pools && options.vram_budget.is_none() {
+            placement::host_pool_headroom_for_budget(budget)
+        } else {
+            0
+        };
+        let optional_kv_context = if options.vram_budget.is_none() && options.fit_context.is_some()
+        {
+            requested
+                .min(AUTO_MOE_FIT_CONTEXT_RESERVE)
+                .max(floor_context)
+        } else {
+            floor_context
+        };
+        let optional_kv_footprint = planned_kv_footprint_with(
+            &instance,
+            options.kv_type,
+            optional_kv_context,
+            loop_passes,
+            specache_opts,
+        )?;
+        let embed_plan_reserve = if options.vram_budget.is_some() {
+            if options.fit_context.is_some() {
+                floor_kv.saturating_add(FIT_HEADROOM)
+            } else {
+                floor_kv
+            }
+        } else if options.fit_context.is_some() {
+            optional_kv_footprint
+                .saturating_add(FIT_HEADROOM.max(pool_prefill_reserve))
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        } else {
+            optional_kv_footprint
+                .saturating_add(pool_prefill_reserve)
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        };
+        let embed_live_reserve = if options.fit_context.is_some() {
+            optional_kv_footprint
+                .saturating_add(FIT_HEADROOM.max(pool_prefill_reserve))
+                .saturating_add(32 << 20)
+        } else {
+            optional_kv_footprint
+                .saturating_add(pool_prefill_reserve)
+                .saturating_add(32 << 20)
+        };
+        let vision_screen_reserve = if options.vram_budget.is_none() {
+            screen_plan_bytes_pre.saturating_add(if options.fit_context.is_none() {
+                LM_HEAD_SCREEN_HEADROOM
+            } else {
+                0
+            })
+        } else {
+            0
+        };
+
+        let mut matrices_exact = planned_matrices;
+        let mut matrices_fp = planned_matrices_footprint;
+        let base_non_matrix = aux_bytes.saturating_add(scratch_bytes);
+
+        let (embed_extra_exact, embed_extra_fp) = if embedding_gatherable(&instance.embeddings) {
+            let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+                &instance,
+                true,
+                false,
+                false,
+                &moe_on_device,
+                &shared_on_device,
+                Some(&dense_ffn_on_device),
+            )?;
+            (
+                exact.saturating_sub(matrices_exact),
+                fp.saturating_sub(matrices_fp),
+            )
+        } else {
+            (usize::MAX, usize::MAX)
+        };
+        let device_embedding = if embed_extra_exact == 0 {
+            true
+        } else if embed_extra_exact == usize::MAX {
+            false
+        } else {
+            let plan_fits = if options.vram_budget.is_some() {
+                fixed
+                    .saturating_add(embed_extra_exact)
+                    .saturating_add(embed_plan_reserve)
+                    <= budget
+            } else {
+                matrices_fp
+                    .saturating_add(base_non_matrix)
+                    .saturating_add(embed_extra_fp)
+                    .saturating_add(embed_plan_reserve)
+                    <= budget
+            };
+            if plan_fits && options.vram_budget.is_none() {
+                let (free_opt, _) = cuda.mem_info()?;
+                embed_extra_fp.saturating_add(embed_live_reserve) <= free_opt
+            } else {
+                plan_fits
+            }
+        };
+        let resident_embedding = if device_embedding {
+            if embed_extra_exact > 0 {
+                matrices_exact = matrices_exact.saturating_add(embed_extra_exact);
+                matrices_fp = matrices_fp.saturating_add(embed_extra_fp);
+                planned_weights = planned_weights.saturating_add(embed_extra_exact);
+                fixed = fixed.saturating_add(embed_extra_exact);
+            }
+            Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
+        } else {
+            None
+        };
+
+        let (markov_extra_exact, markov_extra_fp) = match instance.tap_drafter.as_deref() {
+            Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
+                let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+                    &instance,
+                    device_embedding,
+                    true,
+                    false,
+                    &moe_on_device,
+                    &shared_on_device,
+                    Some(&dense_ffn_on_device),
+                )?;
+                (
+                    exact.saturating_sub(matrices_exact),
+                    fp.saturating_sub(matrices_fp),
+                )
+            }
+            _ => (usize::MAX, usize::MAX),
+        };
+        let device_markov_w1 = if markov_extra_exact == 0 {
+            true
+        } else if markov_extra_exact == usize::MAX {
+            false
+        } else {
+            let plan_fits = if options.vram_budget.is_some() {
+                fixed
+                    .saturating_add(markov_extra_exact)
+                    .saturating_add(embed_plan_reserve)
+                    <= budget
+            } else {
+                matrices_fp
+                    .saturating_add(base_non_matrix)
+                    .saturating_add(markov_extra_fp)
+                    .saturating_add(embed_plan_reserve)
+                    <= budget
+            };
+            if plan_fits && options.vram_budget.is_none() {
+                let (free_opt, _) = cuda.mem_info()?;
+                markov_extra_fp.saturating_add(embed_live_reserve) <= free_opt
+            } else {
+                plan_fits
+            }
+        };
+        let mtp_static = match (instance.tap_drafter.as_deref(), mtp_draft_tokens) {
+            (Some(mtp_w), Some(draft_tokens)) => {
+                if device_markov_w1 && markov_extra_exact > 0 {
+                    matrices_exact = matrices_exact.saturating_add(markov_extra_exact);
+                    matrices_fp = matrices_fp.saturating_add(markov_extra_fp);
+                    planned_weights = planned_weights.saturating_add(markov_extra_exact);
+                    fixed = fixed.saturating_add(markov_extra_exact);
+                }
+                Some(mtp::MtpStatic::build(
+                    &cuda,
+                    mtp_w,
+                    draft_tokens,
+                    device_markov_w1,
+                    &mut cache,
+                )?)
+            }
+            _ => None,
+        };
+
+        let (vision_extra_exact, vision_extra_fp) = match &instance.vision {
+            Some(tower) if validate_vision(tower).is_ok() => {
+                let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+                    &instance,
+                    device_embedding,
+                    device_markov_w1,
+                    true,
+                    &moe_on_device,
+                    &shared_on_device,
+                    Some(&dense_ffn_on_device),
+                )?;
+                (
+                    exact.saturating_sub(matrices_exact),
+                    fp.saturating_sub(matrices_fp),
+                )
+            }
+            _ => (usize::MAX, usize::MAX),
+        };
+        let device_vision = if vision_extra_exact == usize::MAX {
+            false
+        } else {
+            let plan_fits = if options.vram_budget.is_some() {
+                fixed
+                    .saturating_add(vision_extra_exact)
+                    .saturating_add(embed_plan_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= budget
+            } else {
+                matrices_fp
+                    .saturating_add(base_non_matrix)
+                    .saturating_add(vision_extra_fp)
+                    .saturating_add(embed_plan_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= budget
+            };
+            if plan_fits && options.vram_budget.is_none() {
+                let (free_opt, _) = cuda.mem_info()?;
+                vision_extra_fp
+                    .saturating_add(embed_live_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= free_opt
+            } else {
+                plan_fits
+            }
+        };
+        let vision = if device_vision {
+            planned_weights = planned_weights.saturating_add(vision_extra_exact);
+            fixed = fixed.saturating_add(vision_extra_exact);
+            instance
+                .vision
+                .as_ref()
+                .map(|tower| {
+                    vision::DeviceVisionTower::upload(&cuda, tower, &mut cache)
+                        .map(|t| vision::DeviceVision::Gpu(Box::new(t)))
+                })
+                .transpose()?
+        } else {
+            instance
+                .vision
+                .take()
+                .map(|tower| vision::DeviceVision::Host(Box::new(tower)))
         };
 
         let actual_aux_bytes = actual_aux_bytes(
@@ -746,8 +852,11 @@ impl DeviceModel {
             0
         };
         let context = if let Some(floor) = options.fit_context {
-            let min_screen_ctx = floor.max(4096).min(requested);
-            let screen_reserve = if screen_plan_bytes > 0 {
+            // An explicit `vram_budget` gives all KV room to the fitted context
+            // first; `build_lm_head_screen_if_fits` still builds the screen
+            // whenever spare budget remains after KV allocation.
+            let screen_reserve = if options.vram_budget.is_none() && screen_plan_bytes > 0 {
+                let min_screen_ctx = floor.max(4096).min(requested);
                 let by_budget = largest_context_within(
                     requested,
                     planned_room
@@ -791,9 +900,21 @@ impl DeviceModel {
                 .map(|(budgeted, measured)| budgeted.min(measured))
                 .filter(|&context| context >= floor.min(requested));
             let Some(context) = fitted else {
+                let reported_free =
+                    reported_budget.min(actual_resident_bytes.saturating_add(free_now));
+                let reported_weights =
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes));
+                let floor_kv_reported = if floor_kv.saturating_add(FIT_HEADROOM) > planned_room
+                    || floor_kv.saturating_add(FIT_HEADROOM) > free_now
+                {
+                    floor_kv
+                } else {
+                    floor_kv_footprint
+                };
                 return Err(refuse(
-                    budget.min(actual_resident_bytes.saturating_add(free_now)),
-                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
+                    reported_free,
+                    reported_weights,
+                    Some(floor_kv_reported),
                 ));
             };
             if context < requested {
@@ -802,10 +923,16 @@ impl DeviceModel {
             context
         } else {
             if requested_kv > planned_room || requested_footprint > free_now {
-                return Err(refuse(
-                    budget.min(actual_resident_bytes.saturating_add(free_now)),
-                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
-                ));
+                let reported_free =
+                    reported_budget.min(actual_resident_bytes.saturating_add(free_now));
+                let reported_weights =
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes));
+                let kv_reported = if requested_kv > planned_room || requested_kv > free_now {
+                    requested_kv
+                } else {
+                    requested_footprint
+                };
+                return Err(refuse(reported_free, reported_weights, Some(kv_reported)));
             }
             requested
         };
@@ -1526,7 +1653,11 @@ pub(super) fn resolve_auto_qsa_specache_with(
     // buffers) already fits alongside it.
     let all_moe: Vec<bool> = instance.layers.iter().map(|l| l.moe.is_some()).collect();
     let no_shared = vec![false; instance.layers.len()];
-    let full_weights = planned_weight_bytes_with(instance, false, &all_moe, &no_shared)?;
+    let full_weights = if options.vram_budget.is_some() {
+        planned_weight_bytes_with(instance, false, &all_moe, &no_shared)?
+    } else {
+        planned_weight_footprint_with(instance, false, &all_moe, &no_shared)?
+    };
     let (full_aux, _) = planned_aux_bytes(instance, &all_moe, &no_shared, loop_passes)?;
     let all_moe_fixed = full_weights.saturating_add(full_aux);
     if all_moe_fixed.saturating_add(dense_kv) <= budget {

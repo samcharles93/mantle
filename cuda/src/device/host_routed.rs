@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::moe::{
-    HostExpertSplit, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool, TableGateUpLayout,
-    TableRoutedScratch, route_single_token, route_table_batch_into_pinned,
+    HostExpertSplit, PinnedStackedExperts, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool,
+    TableGateUpLayout, TableRoutedScratch, route_single_token, route_table_batch_into_pinned,
     routed_table_ffn_batch_masked, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
-    table_mat_regions,
+    should_use_host_expert_split, table_mat_regions,
 };
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
 
@@ -243,6 +243,7 @@ impl HotSetTracker {
 /// GPU.
 pub(super) struct HostExpertPool {
     pub(super) table: TableExpertPool,
+    pub(super) pinned_experts: Option<PinnedStackedExperts>,
     pub(super) router: DeviceBuffer,
     pub(super) bias: Option<DeviceBuffer>,
     pub(super) bias_len: usize,
@@ -279,7 +280,7 @@ impl HostExpertPool {
         if cap == 0 || !supports_expert_pool(moe, hidden, shared_on_device) {
             return Ok(None);
         }
-        let (table, experts, width) = match pool_table_mats(moe, hidden)? {
+        let (table, pinned_experts, experts, width) = match pool_table_mats(moe, hidden)? {
             PoolTableMats::Stacked {
                 gate_up,
                 down,
@@ -290,6 +291,7 @@ impl HostExpertPool {
                 TableExpertPool::new_stacked(
                     cuda, gate_up, down, experts, width, hidden, layout, cap,
                 )?,
+                PinnedStackedExperts::try_new(gate_up, down, experts, width, hidden),
                 experts,
                 width,
             ),
@@ -302,6 +304,7 @@ impl HostExpertPool {
                 let experts = gates.len();
                 (
                     TableExpertPool::new_separate(cuda, &gates, &ups, &downs, width, hidden, cap)?,
+                    None,
                     experts,
                     width,
                 )
@@ -311,6 +314,7 @@ impl HostExpertPool {
         let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, width, hidden)?;
         Ok(Some(Self {
             table,
+            pinned_experts,
             router,
             bias,
             bias_len,
@@ -1225,6 +1229,7 @@ impl HostRoutedFfn {
             let mats = pool_table_mats(block, hidden)?;
             let HostExpertPool {
                 table,
+                pinned_experts,
                 router,
                 bias,
                 bias_len,
@@ -1232,14 +1237,24 @@ impl HostRoutedFfn {
                 split_rates,
                 ..
             } = pool;
+            let pinned_ref = pinned_experts.as_ref();
             let mut upload = |table: &mut TableExpertPool, ids: &[usize]| match &mats {
                 PoolTableMats::Stacked { gate_up, down, .. } => {
-                    table.upload_chunk(cuda, gate_up, down, ids)
+                    if let Some(pinned) = pinned_ref {
+                        table.upload_chunk_pinned(cuda, gate_up, down, pinned, ids)
+                    } else {
+                        table.upload_chunk(cuda, gate_up, down, ids)
+                    }
                 }
                 PoolTableMats::Separate {
                     gates, ups, downs, ..
                 } => table.upload_chunk_separate(cuda, gates, ups, downs, ids),
             };
+            let host_split =
+                should_use_host_expert_split(pinned_ref.is_some(), n).then_some(HostExpertSplit {
+                    block: &*block,
+                    rates: *split_rates,
+                });
             let counted = routed_table_ffn_batch_pooled(
                 cuda,
                 gemm.blas,
@@ -1258,10 +1273,7 @@ impl HostRoutedFfn {
                 proj,
                 n,
                 accumulate,
-                Some(HostExpertSplit {
-                    block: &*block,
-                    rates: *split_rates,
-                }),
+                host_split,
             )?;
             for (total, &served) in counts.iter_mut().zip(&counted) {
                 *total += served;

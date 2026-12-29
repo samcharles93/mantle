@@ -1,7 +1,5 @@
 //! Hyper-connection residual streams and n-gram PLE blocks on CUDA.
 
-use std::collections::HashMap;
-
 use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
 use super::engram_cache::EngramTier;
@@ -416,7 +414,7 @@ pub(super) fn stream_dims(instance: &Instance) -> (usize, usize, usize) {
 
 pub(super) fn account_mixer_weights(
     mixer: &StreamMixer,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut super::WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     super::account_weight(&mixer.down, seen, total)?;
@@ -429,7 +427,7 @@ pub(super) fn account_mixer_weights(
 
 pub(super) fn account_ngram_weights(
     block: &NgramEmbedding,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut super::WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     // Shards remain mapped on storage/host and are never uploaded.

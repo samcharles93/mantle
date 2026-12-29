@@ -263,7 +263,7 @@ impl TableRoutedBatchScratch {
     /// Allocates or reuses scratch for pooled streaming, decoupling
     /// `gate_up`/`act` rows (only needed for one expert chunk at a time) from
     /// `cap_tokens` so larger prompt batches stream host experts in one pass.
-    pub(super) fn ensure_pooled(
+    pub(crate) fn ensure_pooled(
         &mut self,
         cuda: &Cuda,
         n: usize,

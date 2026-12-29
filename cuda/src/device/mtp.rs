@@ -308,7 +308,7 @@ pub(super) fn validate_mtp_weights(weights: &TapDrafterWeights) -> Result<(), De
 pub(super) fn account_mtp_matrices(
     weights: &TapDrafterWeights,
     resident_markov_w1: bool,
-    seen: &mut HashMap<(usize, usize, u8), usize>,
+    seen: &mut super::WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     for layer in &weights.layers {
