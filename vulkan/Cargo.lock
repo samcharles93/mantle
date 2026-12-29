@@ -317,11 +317,11 @@ dependencies = [
 
 [[package]]
 name = "mantle-audio"
-version = "1.6.0"
+version = "1.7.0"
 
 [[package]]
 name = "mantle-decoding"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "mantle-ops",
  "serde",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-engine"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "mantle-audio",
  "mantle-decoding",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-kernels"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "mcf",
  "rayon",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-model"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-ops"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "jpeg-decoder",
  "png",
@@ -371,11 +371,11 @@ dependencies = [
 
 [[package]]
 name = "mantle-testkit"
-version = "1.6.0"
+version = "1.7.0"
 
 [[package]]
 name = "mantle-vulkan"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "ash",
  "human-repr",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "mcf"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
