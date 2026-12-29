@@ -32,6 +32,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) mistral5: Option<mistral5::Mistral5Checkpoint>,
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
     pub(super) nextn_mtp: Option<nextn_mtp::NextnMtpCheckpoint>,
+    pub(super) sidecar: Option<sidecar::SidecarCheckpoint>,
     pub(super) sidecar_gdn_boundaries: Vec<(usize, [bool; 3], Vec<u8>)>,
 }
 
@@ -949,6 +950,10 @@ impl DeviceModel {
                 .looped
                 .as_deref()
                 .is_some_and(looped::DeviceLooped::has_ring_kv)
+            || self
+                .sidecar
+                .as_deref()
+                .is_some_and(sidecar::DeviceSidecarDrafter::has_ring_kv)
     }
 
     /// Snapshots mutable device recurrent, QSA-tail, looped, MTP, and ring-KV
@@ -1356,6 +1361,12 @@ impl DeviceModel {
             .as_deref()
             .map(|m| m.checkpoint_async(&self.cuda))
             .transpose()?;
+        let sidecar = self
+            .sidecar
+            .as_deref()
+            .map(|sc| sc.checkpoint_async(&self.cuda))
+            .transpose()?
+            .flatten();
         let mut sidecar_gdn_boundaries = Vec::new();
         if let Some(cap) = self.sidecar_capture.as_ref() {
             for ring in &cap.gdn_boundaries {
@@ -1383,6 +1394,7 @@ impl DeviceModel {
             mistral5,
             mtp,
             nextn_mtp,
+            sidecar,
             sidecar_gdn_boundaries,
         })
     }
@@ -1482,6 +1494,14 @@ impl DeviceModel {
                 }
             }
         }
+        let restored_sidecar = if !preserve_sidecar
+            && let (Some(sc_drafter), Some(saved)) = (self.sidecar.as_deref_mut(), &ckpt.sidecar)
+        {
+            sc_drafter.restore_checkpoint_async(&self.cuda, saved)?;
+            true
+        } else {
+            false
+        };
         if let Some(sc) = self.specache.as_deref_mut() {
             rewind_specache_layers(&self.cuda, &mut self.kv, sc, ckpt.pos)?;
         }
@@ -1491,7 +1511,7 @@ impl DeviceModel {
         self.rope_delta = ckpt.rope_delta;
         self.multimodal_prefill_end = ckpt.multimodal_prefill_end;
         if !preserve_sidecar {
-            if let Some(sc_drafter) = self.sidecar.as_deref_mut() {
+            if !restored_sidecar && let Some(sc_drafter) = self.sidecar.as_deref_mut() {
                 if ckpt.pos == 0 {
                     sc_drafter.reset(&self.cuda)?;
                 } else {
@@ -1608,6 +1628,20 @@ impl DeviceModel {
             if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
                 return None;
             }
+            if self
+                .sidecar
+                .as_deref()
+                .is_some_and(sidecar::DeviceSidecarDrafter::has_wrapped_kv)
+                && let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos)
+            {
+                return match self.restore_checkpoint(idx) {
+                    Ok(restored) => Some(restored),
+                    Err(err) => {
+                        self.reset_error = Some(err);
+                        None
+                    }
+                };
+            }
             self.rewind_kv_only(pos);
             return self.reset_error.is_none().then_some(pos);
         }
@@ -1635,6 +1669,26 @@ impl DeviceModel {
             return false;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            if self
+                .sidecar
+                .as_deref()
+                .is_some_and(sidecar::DeviceSidecarDrafter::has_wrapped_kv)
+                && let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos)
+            {
+                return match self.restore_checkpoint(idx) {
+                    Ok(_) => {
+                        if pos == 0 {
+                            self.rope_delta = 0;
+                            self.multimodal_prefill_end = 0;
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        self.reset_error = Some(err);
+                        false
+                    }
+                };
+            }
             self.rewind_kv_only(pos);
             return self.reset_error.is_none();
         }

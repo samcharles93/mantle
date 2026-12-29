@@ -95,6 +95,17 @@ pub(super) struct SidecarCapturedTaps<'a> {
 
 pub(super) type SampleCandidateFn<'a> = dyn FnMut(&[(usize, f32)]) -> i32 + 'a;
 
+/// Snapshot of mutable sidecar drafter state stored inside [`DeviceCheckpoint`].
+pub(super) enum SidecarCheckpoint {
+    /// DFlash 2 ring KV caches and committed/valid window bounds.
+    DFlash2 {
+        pos: usize,
+        max_written_pos: usize,
+        valid_start: usize,
+        kv: Vec<DeviceKvSnapshot>,
+    },
+}
+
 /// Contract implemented by DFlash 2 and DSpine2 sidecar drafters on CUDA.
 #[allow(dead_code)]
 pub(super) trait DeviceSidecarDrafter {
@@ -163,4 +174,31 @@ pub(super) trait DeviceSidecarDrafter {
 
     /// Clears all mutable drafter state back to position `0`.
     fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError>;
+
+    /// True when this sidecar owns a ring KV cache that benefits from
+    /// turn-boundary checkpoints for exact post-wrap restoration.
+    fn has_ring_kv(&self) -> bool {
+        false
+    }
+
+    /// True when this sidecar's ring KV cache has wrapped past its capacity.
+    fn has_wrapped_kv(&self) -> bool {
+        false
+    }
+
+    /// Captures an asynchronous snapshot of mutable drafter KV/position state.
+    /// Stateless drafters return `Ok(None)`.
+    fn checkpoint_async(&self, _cuda: &Cuda) -> Result<Option<SidecarCheckpoint>, DeviceError> {
+        Ok(None)
+    }
+
+    /// Restores a previously captured [`SidecarCheckpoint`] asynchronously.
+    /// The caller synchronizes the stream after issuing all checkpoint uploads.
+    fn restore_checkpoint_async(
+        &mut self,
+        _cuda: &Cuda,
+        _ckpt: &SidecarCheckpoint,
+    ) -> Result<(), DeviceError> {
+        Ok(())
+    }
 }

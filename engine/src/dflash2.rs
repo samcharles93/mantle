@@ -601,6 +601,7 @@ pub struct CpuDFlash2 {
     kv_k: Vec<Vec<f32>>,
     kv_v: Vec<Vec<f32>>,
     pos: usize,
+    valid_start: usize,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
 }
@@ -741,6 +742,7 @@ impl CpuDFlash2 {
             kv_k,
             kv_v,
             pos: 0,
+            valid_start: 0,
             quant_q16: vec![0i16; max_cols],
             quant_scales: vec![0.0f32; max_cols.div_ceil(32) + 1],
         })
@@ -759,12 +761,20 @@ impl CpuDFlash2 {
     /// Resets the drafter position back to `0`.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.valid_start = 0;
     }
 
     /// Rewinds the drafter position to `pos` when `pos < self.pos`.
+    ///
+    /// For ring caches that have wrapped past `cache_len`, `valid_start`
+    /// clamps subsequent prefix attention to intact slots `[valid_start..pos)`
+    /// (or empty when `pos <= valid_start`).
     pub fn truncate(&mut self, pos: usize) {
         if pos < self.pos {
             self.pos = pos;
+            if self.valid_start > pos {
+                self.valid_start = pos;
+            }
         }
     }
 
@@ -902,6 +912,11 @@ impl CpuDFlash2 {
         }
 
         self.pos = start_pos + seq_len;
+        if self.is_ring {
+            self.valid_start = self
+                .valid_start
+                .max(self.pos.saturating_sub(self.cache_len));
+        }
         Ok(projected)
     }
 
@@ -940,11 +955,14 @@ impl CpuDFlash2 {
         } else {
             self.dims.sliding_window
         };
-        let ctx_start = if eff_window > 0 && prefix_len > eff_window {
+        let mut ctx_start = if eff_window > 0 && prefix_len > eff_window {
             prefix_len - eff_window
         } else {
             0
         };
+        if self.is_ring {
+            ctx_start = ctx_start.max(self.valid_start).min(prefix_len);
+        }
 
         let q_dim = self.dims.q_dim;
         let kv_dim = self.dims.kv_dim;
@@ -2019,6 +2037,116 @@ mod tests {
             assert!(max_abs_diff(&r_after.scores[slot], &expected_scores) < 1e-6);
             assert!(max_abs_diff(&r_after.scores[slot], &r_before.scores[slot]) > 1e-2);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cpu_dflash2_ring_wrap_truncate_clamps_valid_start() {
+        let dir = oracle_dir();
+        let cfg_bytes =
+            std::fs::read(dir.join("tiny-model").join("config.json")).expect("read tiny config");
+        let Some(SidecarConfig::DFlash2(mut cfg)) =
+            parse_sidecar_config(&cfg_bytes).expect("parse sidecar config")
+        else {
+            panic!("expected DFlash2Config");
+        };
+        cfg.sliding_window = 5;
+        cfg.use_sliding_window = true;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mantle-dflash2-cpu-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let mcf_path = tmp_dir.join("tiny-dflash2.mcf");
+        pack_safetensors_to_mcf(&dir.join("tiny-model").join("model.safetensors"), &mcf_path);
+        let model_file = ModelFile::map(&mcf_path).expect("map tiny mcf");
+        let weights = load_dflash2_weights(&model_file, &cfg, &LoadOptions::default())
+            .expect("load_dflash2_weights");
+        let expected: ExpectedJson = serde_json::from_slice(
+            &std::fs::read(dir.join("expected.json")).expect("read expected.json"),
+        )
+        .expect("parse expected.json");
+        let target_st =
+            mcf::SafetensorsModel::open(dir.join("target_inputs.safetensors")).expect("target st");
+        let target_embed = load_bf16_weight_from_st(&target_st, "target_embed");
+        let target_lm_head = load_bf16_weight_from_st(&target_st, "target_lm_head");
+        let taps_shape = &expected.target_inputs.target_taps.shape;
+        let num_taps = taps_shape[0];
+        let src_ctx = taps_shape[1];
+        let hidden = taps_shape[2];
+        let taps_flat = flatten_f32(&expected.target_inputs.target_taps.values);
+
+        let build_taps = |poison_tail: bool| -> Vec<Vec<f32>> {
+            (0..num_taps)
+                .map(|t| {
+                    let mut out = Vec::with_capacity(9 * hidden);
+                    for p in 0..9 {
+                        if poison_tail && p >= 7 {
+                            out.extend(std::iter::repeat_n(12.0f32, hidden));
+                        } else {
+                            let src = (t * src_ctx + (p % src_ctx)) * hidden;
+                            out.extend_from_slice(&taps_flat[src..src + hidden]);
+                        }
+                    }
+                    out
+                })
+                .collect()
+        };
+
+        let clean = build_taps(false);
+        let poisoned = build_taps(true);
+        let clean_slices: Vec<&[f32]> = clean.iter().map(Vec::as_slice).collect();
+        let poisoned_slices: Vec<&[f32]> = poisoned.iter().map(Vec::as_slice).collect();
+
+        // Commit 0..9 (wraps 5-slot ring so valid_start = 4), then truncate to 7.
+        // Overwritten ring slots 2 and 3 hold positions 7 and 8; clamping to [4..7)
+        // must make the draft output independent of the poisoned positions 7..9.
+        let mut d_clean = CpuDFlash2::new(cfg.clone(), weights.clone()).expect("clean");
+        let mut d_poison = CpuDFlash2::new(cfg, weights).expect("poison");
+        d_clean.ingest_taps(&clean_slices, 0, 9).expect("ingest c");
+        d_poison
+            .ingest_taps(&poisoned_slices, 0, 9)
+            .expect("ingest p");
+        d_clean.truncate(7);
+        d_poison.truncate(7);
+        assert_eq!(d_clean.position(), 7);
+        assert_eq!(d_clean.valid_start, 4);
+
+        let r_clean = d_clean
+            .draft_greedy(&target_embed, &target_lm_head, expected.proposals.anchor, 4)
+            .expect("draft clean");
+        let r_poison = d_poison
+            .draft_greedy(&target_embed, &target_lm_head, expected.proposals.anchor, 4)
+            .expect("draft poison");
+        assert_eq!(r_clean.proposed, r_poison.proposed);
+        assert_eq!(r_clean.scores, r_poison.scores);
+
+        // Deep truncate below valid_start (pos = 2 < 4) clamps prefix empty and
+        // subsequent commits advance cleanly from pos 2.
+        d_clean.truncate(2);
+        assert_eq!(d_clean.position(), 2);
+        assert_eq!(d_clean.valid_start, 2);
+        let r_empty = d_clean
+            .draft_greedy(&target_embed, &target_lm_head, expected.proposals.anchor, 4)
+            .expect("draft empty");
+        assert!(
+            r_empty
+                .scores
+                .iter()
+                .flatten()
+                .all(|score| score.is_finite())
+        );
+
+        let tail_slices: Vec<&[f32]> = clean.iter().map(|t| &t[2 * hidden..5 * hidden]).collect();
+        d_clean
+            .ingest_taps(&tail_slices, 2, 3)
+            .expect("reingest 2..5");
+        assert_eq!(d_clean.position(), 5);
+        assert_eq!(d_clean.valid_start, 2);
+        d_clean.reset();
+        assert_eq!(d_clean.position(), 0);
+        assert_eq!(d_clean.valid_start, 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

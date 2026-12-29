@@ -144,6 +144,8 @@ __global__ void sigma_block_attn_kernel(
     int block_len,
     int prefix_len,
     const int* __restrict__ prefix_len_dev,
+    int min_prefix_pos,
+    const int* __restrict__ min_prefix_pos_dev,
     const float* __restrict__ sink_logits,
     const int* __restrict__ sparse_indices,
     int sparse_len,
@@ -202,6 +204,8 @@ __global__ void sigma_block_attn_kernel(
     float l = 0.0f;
 
     const int eff_prefix_len = prefix_len_dev ? *prefix_len_dev : prefix_len;
+    const int eff_min_prefix_pos =
+        min_prefix_pos_dev ? *min_prefix_pos_dev : min_prefix_pos;
 
     // 1. Committed prefix KV (conditional branch only).
     if (branch == 0 && eff_prefix_len > 0 && prefix_reader.valid()) {
@@ -209,9 +213,12 @@ __global__ void sigma_block_attn_kernel(
         const int eff_window = ring
             ? ((window > 0 && window < prefix_reader.cache_len) ? window : prefix_reader.cache_len)
             : window;
-        const int ctx_start =
+        int ctx_start =
             (eff_window > 0 && eff_prefix_len > eff_window) ? (eff_prefix_len - eff_window) : 0;
-        const int prefix_count = use_sparse ? sparse_len : (eff_prefix_len - ctx_start);
+        if (!use_sparse && eff_min_prefix_pos > ctx_start) {
+            ctx_start = eff_min_prefix_pos;
+        }
+        const int prefix_count = use_sparse ? sparse_len : max(0, eff_prefix_len - ctx_start);
 
         for (int t0 = 0; t0 < prefix_count; t0 += SIGMA_ATTN_TILE_K) {
             const int tile_len = min(SIGMA_ATTN_TILE_K, prefix_count - t0);
@@ -354,6 +361,8 @@ __host__ int launch_sigma_block_attn(
     int block_len,
     int prefix_len,
     const int* prefix_len_dev,
+    int min_prefix_pos,
+    const int* min_prefix_pos_dev,
     const float* sink_logits,
     const int* sparse_indices,
     int sparse_len,
@@ -371,7 +380,8 @@ __host__ int launch_sigma_block_attn(
     cudaStream_t stream)
 {
     if (!q || !k_blk || !v_blk || !out || block_len <= 0 ||
-        (!prefix_len_dev && prefix_len < 0) || sparse_len < 0 ||
+        (!prefix_len_dev && prefix_len < 0) ||
+        (!min_prefix_pos_dev && min_prefix_pos < 0) || sparse_len < 0 ||
         kv_stride < kv_heads * head_dim || kv_stride <= 0 || head_dim <= 0 ||
         head_dim > SIGMA_ATTN_MAX_DPL * 32 || n_head <= 0 || kv_heads <= 0 ||
         n_head % kv_heads != 0 || window < 0) {
@@ -403,6 +413,8 @@ __host__ int launch_sigma_block_attn(
         block_len,
         prefix_len,
         prefix_len_dev,
+        min_prefix_pos,
+        min_prefix_pos_dev,
         sink_logits,
         sparse_indices,
         sparse_len,
@@ -652,15 +664,15 @@ __host__ int mantleCudaSigmaBlockAttentionF32(
             cache_k_q8, cache_v_q8, cache_k_scales, cache_v_scales,
             kv_stride, blocks_per_row, cache_len, 0};
         return launch_sigma_block_attn(
-            q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, nullptr, nullptr,
-            nullptr, 0, guided, 0, 1, kv_stride, head_dim, n_head, kv_heads, cache_len, scale,
-            softcap, window, stream);
+            q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, nullptr, 0, nullptr,
+            nullptr, nullptr, 0, guided, 0, 1, kv_stride, head_dim, n_head, kv_heads, cache_len,
+            scale, softcap, window, stream);
     }
     const bool has_prefix = cache_k_f16 && cache_v_f16;
     F16PrefixReader reader{cache_k_f16, cache_v_f16, kv_stride, cache_len, 0};
     return launch_sigma_block_attn(
-        q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, nullptr, nullptr,
-        nullptr, 0, guided, 0, 1, kv_stride, head_dim, n_head, kv_heads, cache_len, scale,
+        q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, nullptr, 0, nullptr,
+        nullptr, nullptr, 0, guided, 0, 1, kv_stride, head_dim, n_head, kv_heads, cache_len, scale,
         softcap, window, stream);
 }
 
@@ -674,6 +686,8 @@ __host__ int mantleCudaSigmaBlockAttnExtF16(
     int block_len,
     int prefix_len,
     const int* prefix_len_dev,
+    int min_prefix_pos,
+    const int* min_prefix_pos_dev,
     const float* sink_logits,
     const int* sparse_indices,
     int sparse_len,
@@ -694,8 +708,9 @@ __host__ int mantleCudaSigmaBlockAttnExtF16(
     F16PrefixReader reader{cache_k, cache_v, kv_stride, cache_len, 0};
     return launch_sigma_block_attn(
         q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, prefix_len_dev,
-        sink_logits, sparse_indices, sparse_len, guided, causal_in_block, ring, kv_stride,
-        head_dim, n_head, kv_heads, cache_len, scale, softcap, window, stream);
+        min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len, guided,
+        causal_in_block, ring, kv_stride, head_dim, n_head, kv_heads, cache_len, scale, softcap,
+        window, stream);
 }
 
 __host__ int mantleCudaSigmaBlockAttnExtQ8(
@@ -710,6 +725,8 @@ __host__ int mantleCudaSigmaBlockAttnExtQ8(
     int block_len,
     int prefix_len,
     const int* prefix_len_dev,
+    int min_prefix_pos,
+    const int* min_prefix_pos_dev,
     const float* sink_logits,
     const int* sparse_indices,
     int sparse_len,
@@ -734,8 +751,9 @@ __host__ int mantleCudaSigmaBlockAttnExtQ8(
         kv_stride, blocks_per_row, cache_len, 0};
     return launch_sigma_block_attn(
         q, k_blk, v_blk, reader, has_prefix, out, block_len, prefix_len, prefix_len_dev,
-        sink_logits, sparse_indices, sparse_len, guided, causal_in_block, ring, kv_stride,
-        head_dim, n_head, kv_heads, cache_len, scale, softcap, window, stream);
+        min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len, guided,
+        causal_in_block, ring, kv_stride, head_dim, n_head, kv_heads, cache_len, scale, softcap,
+        window, stream);
 }
 
 __host__ int mantleCudaScaleRowsLlama4F32(

@@ -14,12 +14,12 @@ use mantle_engine::model::Mat;
 use mantle_engine::runtime::Weight;
 use mcf::DType as ModelDType;
 
-use super::kv_cache::{DeviceKvStorage, allocate_kv_storage};
+use super::kv_cache::{DeviceKvSnapshot, DeviceKvStorage, allocate_kv_storage};
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};
 use super::sidecar::{
-    DeviceSidecarDrafter, DraftCodebookPlacement, SidecarCapturedTaps, SidecarTapSpec,
-    SidecarTargetCtx,
+    DeviceSidecarDrafter, DraftCodebookPlacement, SidecarCapturedTaps, SidecarCheckpoint,
+    SidecarTapSpec, SidecarTargetCtx,
 };
 use super::{
     BoundedGraphs, DeviceError, DeviceKvType, MmaTerms, Resident, ResidentLayout, TableFormat,
@@ -28,7 +28,8 @@ use super::{
     upload_weight,
 };
 use crate::graph::capture_graph;
-use crate::profile::Op;
+use crate::profile::{Cost, Op, span};
+use crate::sigma::sigma_block_attention_ext_clamped;
 use crate::{
     Blas, Cuda, CudaError, DFLASH_TOPK_MAX_K, DFLASH_TOPK_MAX_ROWS, DType, DeviceBuffer,
     DflashSuccessor, GatherWeight, LM_HEAD_SCREEN_BATCH_MAX_ROWS, LM_HEAD_SCREEN_BATCH_MAX_TOPK,
@@ -36,8 +37,7 @@ use crate::{
     apply_rope_rows, apply_rope_rows_dev, argmax_into_n, batch_topk_logits, copy_strided_rows,
     dflash_candidate_score, gather_codebook_rows_bf16, grouped_dynamic_conv2, lm_head_gather_dot,
     lm_head_screen_supported_cols, logit_softcap_n, quant_decode_quantize_x_batch, rmsnorm_rows,
-    scale_f32_in_place_n, sigma_block_attention_ext, silu_mul_n, store_kv_f16_rows,
-    store_kv_q8_rows,
+    scale_f32_in_place_n, silu_mul_n, store_kv_f16_rows, store_kv_q8_rows,
 };
 
 /// Maximum target tap rows projected per chunk during `on_target_commit` so
@@ -50,6 +50,11 @@ const DFLASH2_AUTO_CODEBOOK_HEADROOM: usize = 512usize << 20;
 
 /// Maximum captured Stage-1 CUDA graphs cached per drafter instance.
 const DFLASH2_GRAPH_CAP: usize = 16;
+
+/// Profiler operation attributed to every DFlash 2 GEMM, attention, conv,
+/// screened-head, and selector span so sidecar drafting stays separate from
+/// target-model buckets once `Op::SidecarDraft` lands in `profile/table.rs`.
+const DFLASH2_PROFILE_OP: Op = Op::QkvProj;
 
 /// Device-resident weights for one DFlash 2 transformer + conv layer.
 struct DeviceDFlash2Layer {
@@ -161,29 +166,18 @@ enum CodebookStorage {
     Host {
         pred: Weight,
         succ: Weight,
-        pred_pinned: PinnedBuffer,
-        succ_pinned: PinnedBuffer,
-        row_tmp_f32: Vec<f32>,
-        succ_bf16_dev: DeviceBuffer,
-        succ_f32_dev: DeviceBuffer,
+        stage1_pinned: PinnedBuffer,
+        pred_row: Vec<f32>,
+        succ_row: Vec<f32>,
+        q_vec: Vec<f32>,
     },
 }
 
 impl CodebookStorage {
     fn collect_vram(&self, addrs: &mut HashSet<usize>, total: &mut usize) {
-        match self {
-            Self::Device { pred, succ } => {
-                account_buf(pred, addrs, total);
-                account_buf(succ, addrs, total);
-            }
-            Self::Host {
-                succ_bf16_dev,
-                succ_f32_dev,
-                ..
-            } => {
-                account_buf(succ_bf16_dev, addrs, total);
-                account_buf(succ_f32_dev, addrs, total);
-            }
+        if let Self::Device { pred, succ } = self {
+            account_buf(pred, addrs, total);
+            account_buf(succ, addrs, total);
         }
     }
 }
@@ -557,34 +551,24 @@ fn gather_host_bf16_row_into_f32(
     Ok(())
 }
 
-fn gather_host_bf16_rows_into_bytes(
-    mat: &Mat,
-    ids: &[i32],
-    rank: usize,
-    out_bytes: &mut [u8],
-    name: &str,
-) -> Result<(), DeviceError> {
-    let (chunks, _) = mat.raw().as_chunks::<2>();
-    for (slot, &id) in ids.iter().enumerate() {
-        let row =
-            usize::try_from(id).map_err(|_| shape(name, format!("negative candidate id {id}")))?;
-        if row >= mat.rows {
-            return Err(DeviceError::TokenOutOfRange {
-                token: row as u32,
-                vocab: mat.rows,
-            });
-        }
-        let start = row * mat.stride;
-        let slice = chunks
-            .get(start..start + rank)
-            .ok_or_else(|| shape(name, "BF16 codebook row out of bounds"))?;
-        let dst = &mut out_bytes[slot * rank * 2..(slot + 1) * rank * 2];
-        for (d, pair) in slice.iter().enumerate() {
-            dst[d * 2] = pair[0];
-            dst[d * 2 + 1] = pair[1];
-        }
+fn dot_host_bf16_row(mat: &Mat, row: usize, q_vec: &[f32], name: &str) -> Result<f32, DeviceError> {
+    let rank = q_vec.len();
+    if row >= mat.rows {
+        return Err(DeviceError::TokenOutOfRange {
+            token: row as u32,
+            vocab: mat.rows,
+        });
     }
-    Ok(())
+    let (chunks, _) = mat.raw().as_chunks::<2>();
+    let start = row * mat.stride;
+    let slice = chunks
+        .get(start..start + rank)
+        .ok_or_else(|| shape(name, "BF16 codebook row out of bounds"))?;
+    let mut acc = 0.0f32;
+    for (&q, pair) in q_vec.iter().zip(slice) {
+        acc = q.mul_add(mcf::bf16_to_f32(u16::from_le_bytes(*pair)), acc);
+    }
+    Ok(acc)
 }
 
 fn collect_kv_vram(kv: &[DeviceKvStorage], addrs: &mut HashSet<usize>, total: &mut usize) {
@@ -680,6 +664,7 @@ pub(super) struct DeviceDFlash2 {
     codebooks: CodebookStorage,
     inv_freq: DeviceBuffer,
     prefix_len_dev: DeviceBuffer,
+    min_prefix_pos_dev: DeviceBuffer,
     kv: Vec<DeviceKvStorage>,
     verify_taps: Vec<DeviceBuffer>,
     verify_start_pos: usize,
@@ -694,6 +679,7 @@ pub(super) struct DeviceDFlash2 {
     host_scores: Vec<f32>,
     pos: usize,
     max_written_pos: usize,
+    valid_start: usize,
     vram_bytes: usize,
 }
 
@@ -790,6 +776,8 @@ impl DeviceDFlash2 {
         let inv_freq = cuda.alloc_from_f64(&inv_freq_host)?;
         let prefix_len_dev = cuda.alloc_i32(1)?;
         prefix_len_dev.upload_i32(cuda, &[0i32])?;
+        let min_prefix_pos_dev = cuda.alloc_i32(1)?;
+        min_prefix_pos_dev.upload_i32(cuda, &[0i32])?;
 
         let cache_len = if dims.sliding_window > 0 {
             dims.sliding_window
@@ -860,15 +848,16 @@ impl DeviceDFlash2 {
                 )?,
             }
         } else {
-            let batched_succ_elems = max_draft * dims.selector_top_k * dims.selector_rank;
+            let init_words = max_draft
+                .checked_mul(dims.selector_rank + 2 * dims.selector_top_k)
+                .ok_or_else(|| shape("dflash2.codebooks", "host stage1 buffer size overflows"))?;
             CodebookStorage::Host {
                 pred: weights.predecessor_codebook.clone(),
                 succ: weights.successor_codebook.clone(),
-                pred_pinned: PinnedBuffer::new(cuda, max_draft * dims.selector_rank)?,
-                succ_pinned: PinnedBuffer::new(cuda, batched_succ_elems)?,
-                row_tmp_f32: vec![0.0f32; dims.selector_rank],
-                succ_bf16_dev: cuda.alloc_bf16(batched_succ_elems)?,
-                succ_f32_dev: cuda.alloc_f32(batched_succ_elems)?,
+                stage1_pinned: PinnedBuffer::new(cuda, init_words.max(1))?,
+                pred_row: vec![0.0f32; dims.selector_rank],
+                succ_row: vec![0.0f32; dims.selector_rank],
+                q_vec: vec![0.0f32; dims.selector_rank],
             }
         };
 
@@ -883,6 +872,7 @@ impl DeviceDFlash2 {
         }
         account_buf(&inv_freq, &mut addrs, &mut vram_bytes);
         account_buf(&prefix_len_dev, &mut addrs, &mut vram_bytes);
+        account_buf(&min_prefix_pos_dev, &mut addrs, &mut vram_bytes);
         collect_kv_vram(&kv, &mut addrs, &mut vram_bytes);
         for buf in &verify_taps {
             account_buf(buf, &mut addrs, &mut vram_bytes);
@@ -925,6 +915,7 @@ impl DeviceDFlash2 {
             codebooks,
             inv_freq,
             prefix_len_dev,
+            min_prefix_pos_dev,
             kv,
             verify_taps,
             verify_start_pos: 0,
@@ -939,8 +930,37 @@ impl DeviceDFlash2 {
             host_scores: vec![0.0f32; dims.selector_top_k],
             pos: 0,
             max_written_pos: 0,
+            valid_start: 0,
             vram_bytes,
         })
+    }
+
+    fn sync_prefix_bounds(&self, cuda: &Cuda) -> Result<(), DeviceError> {
+        let pos_i32 = i32::try_from(self.pos)
+            .map_err(|_| shape("dflash2.prefix", "position overflows i32"))?;
+        let valid_i32 = i32::try_from(self.valid_start)
+            .map_err(|_| shape("dflash2.prefix", "valid_start overflows i32"))?;
+        self.prefix_len_dev
+            .upload_bytes_at(cuda, 0, &pos_i32.to_le_bytes())?;
+        self.min_prefix_pos_dev
+            .upload_bytes_at(cuda, 0, &valid_i32.to_le_bytes())?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn last_slot_scores(&self, cuda: &Cuda) -> Vec<f32> {
+        let top_k = self.selector_top_k;
+        match self.codebooks {
+            CodebookStorage::Host { .. } => self.host_scores[..top_k].to_vec(),
+            CodebookStorage::Device { .. } => {
+                let mut scores = vec![0.0f32; top_k];
+                self.scratch
+                    .scores
+                    .download(cuda, &mut scores)
+                    .expect("download scores");
+                scores
+            }
+        }
     }
 
     fn collect_hidden_tap_refs<'a>(
@@ -1041,7 +1061,7 @@ impl DeviceDFlash2 {
             }
 
             gemm.project(
-                Op::QkvProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &self.fc,
                 &self.scratch.tap_cat,
@@ -1064,7 +1084,7 @@ impl DeviceDFlash2 {
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 gemm.project(
-                    Op::QkvProj,
+                    DFLASH2_PROFILE_OP,
                     &mut self.scratch.gemm,
                     &layer.k_proj,
                     &self.scratch.ctx_normed,
@@ -1072,74 +1092,82 @@ impl DeviceDFlash2 {
                     chunk_len,
                 )?;
                 gemm.project_again(
-                    Op::QkvProj,
+                    DFLASH2_PROFILE_OP,
                     &mut self.scratch.gemm,
                     &layer.v_proj,
                     &self.scratch.ctx_normed,
                     &mut self.scratch.v_ctx,
                     chunk_len,
                 )?;
-                rmsnorm_rows(
-                    ctx.cuda,
-                    &mut self.scratch.k_ctx_norm,
-                    &self.scratch.k_ctx,
-                    &layer.k_norm,
-                    self.rms_eps,
-                    self.head_dim,
-                    chunk_len * self.num_kv_heads,
-                )?;
-                apply_rope_rows(
-                    ctx.cuda,
-                    &mut self.scratch.k_ctx_norm,
-                    &self.inv_freq,
-                    pos_i32,
-                    1.0,
-                    self.head_dim,
-                    self.rotary_half,
-                    self.num_kv_heads,
-                    chunk_len,
-                )?;
+                {
+                    let _s = span!(
+                        ctx.cuda,
+                        DFLASH2_PROFILE_OP,
+                        Cost::traffic(0),
+                        "dflash2 L{layer_idx} ctx_kv_store [{chunk_len}]"
+                    );
+                    rmsnorm_rows(
+                        ctx.cuda,
+                        &mut self.scratch.k_ctx_norm,
+                        &self.scratch.k_ctx,
+                        &layer.k_norm,
+                        self.rms_eps,
+                        self.head_dim,
+                        chunk_len * self.num_kv_heads,
+                    )?;
+                    apply_rope_rows(
+                        ctx.cuda,
+                        &mut self.scratch.k_ctx_norm,
+                        &self.inv_freq,
+                        pos_i32,
+                        1.0,
+                        self.head_dim,
+                        self.rotary_half,
+                        self.num_kv_heads,
+                        chunk_len,
+                    )?;
 
-                match &mut self.kv[layer_idx] {
-                    DeviceKvStorage::F16 { k, v } => {
-                        store_kv_f16_rows(
-                            ctx.cuda,
-                            k,
-                            v,
-                            &self.scratch.k_ctx_norm,
-                            &self.scratch.v_ctx,
-                            chunk_pos,
-                            0,
-                            chunk_len,
-                            self.kv_dim,
-                            self.cache_len,
-                        )?;
-                    }
-                    DeviceKvStorage::Q8 {
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        blocks_per_row,
-                    } => {
-                        store_kv_q8_rows(
-                            ctx.cuda,
+                    match &mut self.kv[layer_idx] {
+                        DeviceKvStorage::F16 { k, v } => {
+                            store_kv_f16_rows(
+                                ctx.cuda,
+                                k,
+                                v,
+                                &self.scratch.k_ctx_norm,
+                                &self.scratch.v_ctx,
+                                chunk_pos,
+                                0,
+                                chunk_len,
+                                self.kv_dim,
+                                self.cache_len,
+                            )?;
+                        }
+                        DeviceKvStorage::Q8 {
                             k,
                             k_scales,
                             v,
                             v_scales,
-                            &self.scratch.k_ctx_norm,
-                            &self.scratch.v_ctx,
-                            chunk_pos,
-                            0,
-                            chunk_len,
-                            self.kv_dim,
-                            *blocks_per_row,
-                            self.cache_len,
-                        )?;
-                    }
-                    DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
-                        return Err(unsupported("DFlash2 draft KV supports F16 and Q8"));
+                            blocks_per_row,
+                        } => {
+                            store_kv_q8_rows(
+                                ctx.cuda,
+                                k,
+                                k_scales,
+                                v,
+                                v_scales,
+                                &self.scratch.k_ctx_norm,
+                                &self.scratch.v_ctx,
+                                chunk_pos,
+                                0,
+                                chunk_len,
+                                self.kv_dim,
+                                *blocks_per_row,
+                                self.cache_len,
+                            )?;
+                        }
+                        DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
+                            return Err(unsupported("DFlash2 draft KV supports F16 and Q8"));
+                        }
                     }
                 }
             }
@@ -1149,10 +1177,10 @@ impl DeviceDFlash2 {
 
         self.pos = start_pos + seq_len;
         self.max_written_pos = self.max_written_pos.max(self.pos);
-        let pos_i32 = i32::try_from(self.pos)
-            .map_err(|_| shape("dflash2.commit", "position overflows i32"))?;
-        self.prefix_len_dev
-            .upload_bytes_at(ctx.cuda, 0, &pos_i32.to_le_bytes())?;
+        self.valid_start = self
+            .valid_start
+            .max(self.pos.saturating_sub(self.cache_len));
+        self.sync_prefix_bounds(ctx.cuda)?;
         Ok(())
     }
 
@@ -1247,27 +1275,35 @@ impl DeviceDFlash2 {
                 b,
             )?;
             gemm.project(
-                Op::QkvProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.attn_conv_proj,
                 &self.scratch.normed,
                 &mut self.scratch.conv_dyn,
                 b,
             )?;
-            grouped_dynamic_conv2(
-                cuda,
-                &*self.scratch.normed.view(0, h_elems)?,
-                &layer.attn_conv_base,
-                &*self.scratch.conv_dyn.view(0, dyn_elems)?,
-                &mut *self.scratch.conv_out.view(0, h_elems)?,
-                b,
-                h_dim,
-                self.conv_group_size,
-                0,
-            )?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} attn_conv_pre [{b}]"
+                );
+                grouped_dynamic_conv2(
+                    cuda,
+                    &*self.scratch.normed.view(0, h_elems)?,
+                    &layer.attn_conv_base,
+                    &*self.scratch.conv_dyn.view(0, dyn_elems)?,
+                    &mut *self.scratch.conv_out.view(0, h_elems)?,
+                    b,
+                    h_dim,
+                    self.conv_group_size,
+                    0,
+                )?;
+            }
 
             gemm.project(
-                Op::QkvProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.q_proj,
                 &self.scratch.conv_out,
@@ -1275,7 +1311,7 @@ impl DeviceDFlash2 {
                 b,
             )?;
             gemm.project_again(
-                Op::QkvProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.k_proj,
                 &self.scratch.conv_out,
@@ -1283,7 +1319,7 @@ impl DeviceDFlash2 {
                 b,
             )?;
             gemm.project_again(
-                Op::QkvProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.v_proj,
                 &self.scratch.conv_out,
@@ -1291,49 +1327,57 @@ impl DeviceDFlash2 {
                 b,
             )?;
 
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.q_normed,
-                &self.scratch.q,
-                &layer.q_norm,
-                self.rms_eps,
-                self.head_dim,
-                b * self.num_heads,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.k_normed,
-                &self.scratch.k_blk,
-                &layer.k_norm,
-                self.rms_eps,
-                self.head_dim,
-                b * self.num_kv_heads,
-            )?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} qk_norm_rope [{b}]"
+                );
+                rmsnorm_rows(
+                    cuda,
+                    &mut self.scratch.q_normed,
+                    &self.scratch.q,
+                    &layer.q_norm,
+                    self.rms_eps,
+                    self.head_dim,
+                    b * self.num_heads,
+                )?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut self.scratch.k_normed,
+                    &self.scratch.k_blk,
+                    &layer.k_norm,
+                    self.rms_eps,
+                    self.head_dim,
+                    b * self.num_kv_heads,
+                )?;
 
-            apply_rope_rows_dev(
-                cuda,
-                &mut self.scratch.q_normed,
-                &self.inv_freq,
-                &self.prefix_len_dev,
-                0,
-                1.0,
-                self.head_dim,
-                self.rotary_half,
-                self.num_heads,
-                b,
-            )?;
-            apply_rope_rows_dev(
-                cuda,
-                &mut self.scratch.k_normed,
-                &self.inv_freq,
-                &self.prefix_len_dev,
-                0,
-                1.0,
-                self.head_dim,
-                self.rotary_half,
-                self.num_kv_heads,
-                b,
-            )?;
+                apply_rope_rows_dev(
+                    cuda,
+                    &mut self.scratch.q_normed,
+                    &self.inv_freq,
+                    &self.prefix_len_dev,
+                    0,
+                    1.0,
+                    self.head_dim,
+                    self.rotary_half,
+                    self.num_heads,
+                    b,
+                )?;
+                apply_rope_rows_dev(
+                    cuda,
+                    &mut self.scratch.k_normed,
+                    &self.inv_freq,
+                    &self.prefix_len_dev,
+                    0,
+                    1.0,
+                    self.head_dim,
+                    self.rotary_half,
+                    self.num_kv_heads,
+                    b,
+                )?;
+            }
 
             let prefix = match &self.kv[layer_idx] {
                 DeviceKvStorage::F16 { k, v } => SigmaPrefixKv::F16 {
@@ -1359,84 +1403,110 @@ impl DeviceDFlash2 {
                     return Err(unsupported("DFlash2 draft KV supports F16 and Q8"));
                 }
             };
-            sigma_block_attention_ext(
-                cuda,
-                SigmaBlockAttnExtArgs {
-                    q: &*self.scratch.q_normed.view(0, q_elems)?,
-                    k_blk: &*self.scratch.k_normed.view(0, kv_elems)?,
-                    v_blk: &*self.scratch.v_blk.view(0, kv_elems)?,
-                    prefix,
-                    out: &mut *self.scratch.attn_out.view(0, q_elems)?,
-                    block_len: b,
-                    prefix_len: 0,
-                    prefix_len_dev: Some(&self.prefix_len_dev),
-                    sink_logits: None,
-                    sparse_indices: None,
-                    sparse_len: 0,
-                    guided: false,
-                    causal_in_block: self.is_causal,
-                    ring: true,
-                    kv_stride: self.kv_dim,
-                    head_dim: self.head_dim,
-                    n_head: self.num_heads,
-                    kv_heads: self.num_kv_heads,
-                    scale: attn_scale,
-                    softcap: 0.0,
-                    window: self.sliding_window,
-                },
-            )?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} attn [{b}]"
+                );
+                sigma_block_attention_ext_clamped(
+                    cuda,
+                    SigmaBlockAttnExtArgs {
+                        q: &*self.scratch.q_normed.view(0, q_elems)?,
+                        k_blk: &*self.scratch.k_normed.view(0, kv_elems)?,
+                        v_blk: &*self.scratch.v_blk.view(0, kv_elems)?,
+                        prefix,
+                        out: &mut *self.scratch.attn_out.view(0, q_elems)?,
+                        block_len: b,
+                        prefix_len: 0,
+                        prefix_len_dev: Some(&self.prefix_len_dev),
+                        sink_logits: None,
+                        sparse_indices: None,
+                        sparse_len: 0,
+                        guided: false,
+                        causal_in_block: self.is_causal,
+                        ring: true,
+                        kv_stride: self.kv_dim,
+                        head_dim: self.head_dim,
+                        n_head: self.num_heads,
+                        kv_heads: self.num_kv_heads,
+                        scale: attn_scale,
+                        softcap: 0.0,
+                        window: self.sliding_window,
+                    },
+                    0,
+                    Some(&self.min_prefix_pos_dev),
+                )?;
+            }
 
             gemm.project(
-                Op::OProj,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.o_proj,
                 &self.scratch.attn_out,
                 &mut self.scratch.proj,
                 b,
             )?;
-            grouped_dynamic_conv2(
-                cuda,
-                &*self.scratch.proj.view(0, h_elems)?,
-                &layer.attn_conv_base,
-                &*self.scratch.conv_dyn.view(0, dyn_elems)?,
-                &mut *self.scratch.conv_out.view(0, h_elems)?,
-                b,
-                h_dim,
-                self.conv_group_size,
-                1,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.conv_out, h_elems)?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} attn_conv_post [{b}]"
+                );
+                grouped_dynamic_conv2(
+                    cuda,
+                    &*self.scratch.proj.view(0, h_elems)?,
+                    &layer.attn_conv_base,
+                    &*self.scratch.conv_dyn.view(0, dyn_elems)?,
+                    &mut *self.scratch.conv_out.view(0, h_elems)?,
+                    b,
+                    h_dim,
+                    self.conv_group_size,
+                    1,
+                )?;
+                add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.conv_out, h_elems)?;
 
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.normed,
-                &self.scratch.h,
-                &layer.post_attention_layernorm,
-                self.rms_eps,
-                h_dim,
-                b,
-            )?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut self.scratch.normed,
+                    &self.scratch.h,
+                    &layer.post_attention_layernorm,
+                    self.rms_eps,
+                    h_dim,
+                    b,
+                )?;
+            }
             gemm.project(
-                Op::GateUp,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.mlp_conv_proj,
                 &self.scratch.normed,
                 &mut self.scratch.conv_dyn,
                 b,
             )?;
-            grouped_dynamic_conv2(
-                cuda,
-                &*self.scratch.normed.view(0, h_elems)?,
-                &layer.mlp_conv_base,
-                &*self.scratch.conv_dyn.view(0, dyn_elems)?,
-                &mut *self.scratch.conv_out.view(0, h_elems)?,
-                b,
-                h_dim,
-                self.conv_group_size,
-                0,
-            )?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} mlp_conv_pre [{b}]"
+                );
+                grouped_dynamic_conv2(
+                    cuda,
+                    &*self.scratch.normed.view(0, h_elems)?,
+                    &layer.mlp_conv_base,
+                    &*self.scratch.conv_dyn.view(0, dyn_elems)?,
+                    &mut *self.scratch.conv_out.view(0, h_elems)?,
+                    b,
+                    h_dim,
+                    self.conv_group_size,
+                    0,
+                )?;
+            }
             gemm.project(
-                Op::GateUp,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.gate_proj,
                 &self.scratch.conv_out,
@@ -1444,40 +1514,56 @@ impl DeviceDFlash2 {
                 b,
             )?;
             gemm.project_again(
-                Op::GateUp,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.up_proj,
                 &self.scratch.conv_out,
                 &mut self.scratch.up,
                 b,
             )?;
-            silu_mul_n(
-                cuda,
-                &mut self.scratch.act,
-                &self.scratch.gate,
-                &self.scratch.up,
-                b * self.intermediate,
-            )?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} silu_mul [{b}]"
+                );
+                silu_mul_n(
+                    cuda,
+                    &mut self.scratch.act,
+                    &self.scratch.gate,
+                    &self.scratch.up,
+                    b * self.intermediate,
+                )?;
+            }
             gemm.project(
-                Op::Down,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &layer.down_proj,
                 &self.scratch.act,
                 &mut self.scratch.proj,
                 b,
             )?;
-            grouped_dynamic_conv2(
-                cuda,
-                &*self.scratch.proj.view(0, h_elems)?,
-                &layer.mlp_conv_base,
-                &*self.scratch.conv_dyn.view(0, dyn_elems)?,
-                &mut *self.scratch.conv_out.view(0, h_elems)?,
-                b,
-                h_dim,
-                self.conv_group_size,
-                1,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.conv_out, h_elems)?;
+            {
+                let _s = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 L{layer_idx} mlp_conv_post [{b}]"
+                );
+                grouped_dynamic_conv2(
+                    cuda,
+                    &*self.scratch.proj.view(0, h_elems)?,
+                    &layer.mlp_conv_base,
+                    &*self.scratch.conv_dyn.view(0, dyn_elems)?,
+                    &mut *self.scratch.conv_out.view(0, h_elems)?,
+                    b,
+                    h_dim,
+                    self.conv_group_size,
+                    1,
+                )?;
+                add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.conv_out, h_elems)?;
+            }
         }
 
         rmsnorm_rows(
@@ -1492,146 +1578,230 @@ impl DeviceDFlash2 {
         Ok(())
     }
 
-    fn stage_host_successors(&mut self, cuda: &Cuda, n: usize) -> Result<bool, DeviceError> {
-        let top_k = self.selector_top_k;
-        let rank = self.selector_rank;
-        let total_rows = n * top_k;
-        let CodebookStorage::Host {
-            succ,
-            succ_pinned,
-            row_tmp_f32,
-            succ_bf16_dev,
-            succ_f32_dev,
-            ..
-        } = &mut self.codebooks
-        else {
-            return Ok(false);
-        };
-        if let Some(mat) = dense_bf16_mat(succ) {
-            let bytes = total_rows * rank * 2;
-            gather_host_bf16_rows_into_bytes(
-                mat,
-                &self.host_cand_ids[..total_rows],
-                rank,
-                &mut succ_pinned.as_u8_mut_slice()[..bytes],
-                succ.name(),
-            )?;
-            succ_bf16_dev.upload_bytes_from_pinned_at(cuda, 0, succ_pinned, 0, bytes)?;
-            return Ok(true);
-        }
-        let elems = total_rows * rank;
-        let dst = &mut succ_pinned.as_mut_slice()[..elems];
-        for (idx, &id) in self.host_cand_ids[..total_rows].iter().enumerate() {
-            let tok = u32::try_from(id)
-                .map_err(|_| shape("dflash2.selector", "negative candidate id"))?;
-            host_embedding_row(succ, tok, row_tmp_f32)?;
-            dst[idx * rank..(idx + 1) * rank].copy_from_slice(&row_tmp_f32[..rank]);
-        }
-        succ_f32_dev.upload_f32_from_pinned_at(cuda, 0, succ_pinned, 0, elems)?;
-        Ok(false)
-    }
-
     fn score_slot_on_device(
         &mut self,
         cuda: &Cuda,
         slot: usize,
         pred_tok: u32,
-        succ_is_bf16: bool,
     ) -> Result<(), DeviceError> {
         let top_k = self.selector_top_k;
         let rank = self.selector_rank;
         let vocab = self.vocab_size;
 
-        match &mut self.codebooks {
-            CodebookStorage::Device { pred, succ } => {
-                let pred_i32 = i32::try_from(pred_tok)
-                    .map_err(|_| shape("dflash2.selector", "pred_tok overflows i32"))?;
-                self.scratch
-                    .pred_id_dev
-                    .upload_bytes_at(cuda, 0, &pred_i32.to_le_bytes())?;
-                gather_codebook_rows_bf16(
-                    cuda,
-                    pred,
-                    &self.scratch.pred_id_dev,
-                    &mut self.scratch.pred_vec,
-                    vocab,
-                    rank,
-                    1,
-                )?;
-                dflash_candidate_score(
-                    cuda,
-                    &*self.scratch.cand_vals.view(slot * top_k, top_k)?,
-                    &self.scratch.pred_vec,
-                    &*self.scratch.h_sel.view(slot * rank, rank)?,
-                    DflashSuccessor::IndexedBf16 {
-                        codebook: succ,
-                        cand_ids: &*self.scratch.cand_ids.view(slot * top_k, top_k)?,
-                        vocab,
-                    },
-                    &mut self.scratch.scores,
-                    top_k,
-                    rank,
-                )?;
-            }
-            CodebookStorage::Host {
-                pred,
-                pred_pinned,
-                row_tmp_f32,
-                succ_bf16_dev,
-                succ_f32_dev,
-                ..
-            } => {
-                let pred_slot = &mut pred_pinned.as_mut_slice()[slot * rank..(slot + 1) * rank];
-                if let Some(mat) = dense_bf16_mat(pred) {
-                    gather_host_bf16_row_into_f32(
-                        mat,
-                        pred_tok as usize,
-                        rank,
-                        pred_slot,
-                        pred.name(),
-                    )?;
-                } else {
-                    host_embedding_row(pred, pred_tok, row_tmp_f32)?;
-                    pred_slot.copy_from_slice(&row_tmp_f32[..rank]);
-                }
-                self.scratch.pred_vec.upload_f32_from_pinned_at(
-                    cuda,
-                    0,
-                    pred_pinned,
-                    slot * rank,
-                    rank,
-                )?;
-
-                let slot_off = slot * top_k * rank;
-                let slot_len = top_k * rank;
-                if succ_is_bf16 {
-                    let succ_view = succ_bf16_dev.view(slot_off, slot_len)?;
-                    dflash_candidate_score(
-                        cuda,
-                        &*self.scratch.cand_vals.view(slot * top_k, top_k)?,
-                        &self.scratch.pred_vec,
-                        &*self.scratch.h_sel.view(slot * rank, rank)?,
-                        DflashSuccessor::DenseBf16 { succ: &succ_view },
-                        &mut self.scratch.scores,
-                        top_k,
-                        rank,
-                    )?;
-                } else {
-                    let succ_view = succ_f32_dev.view(slot_off, slot_len)?;
-                    dflash_candidate_score(
-                        cuda,
-                        &*self.scratch.cand_vals.view(slot * top_k, top_k)?,
-                        &self.scratch.pred_vec,
-                        &*self.scratch.h_sel.view(slot * rank, rank)?,
-                        DflashSuccessor::DenseF32 { succ: &succ_view },
-                        &mut self.scratch.scores,
-                        top_k,
-                        rank,
-                    )?;
-                }
-            }
-        }
+        let CodebookStorage::Device { pred, succ } = &self.codebooks else {
+            return Err(shape(
+                "dflash2.selector",
+                "device slot scoring requires device codebooks",
+            ));
+        };
+        let pred_i32 = i32::try_from(pred_tok)
+            .map_err(|_| shape("dflash2.selector", "pred_tok overflows i32"))?;
+        self.scratch
+            .pred_id_dev
+            .upload_bytes_at(cuda, 0, &pred_i32.to_le_bytes())?;
+        let _s = span!(
+            cuda,
+            DFLASH2_PROFILE_OP,
+            Cost::traffic(0),
+            "dflash2 selector_score [{top_k}x{rank}]"
+        );
+        gather_codebook_rows_bf16(
+            cuda,
+            pred,
+            &self.scratch.pred_id_dev,
+            &mut self.scratch.pred_vec,
+            vocab,
+            rank,
+            1,
+        )?;
+        dflash_candidate_score(
+            cuda,
+            &*self.scratch.cand_vals.view(slot * top_k, top_k)?,
+            &self.scratch.pred_vec,
+            &*self.scratch.h_sel.view(slot * rank, rank)?,
+            DflashSuccessor::IndexedBf16 {
+                codebook: succ,
+                cand_ids: &*self.scratch.cand_ids.view(slot * top_k, top_k)?,
+                vocab,
+            },
+            &mut self.scratch.scores,
+            top_k,
+            rank,
+        )?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_slots_on_host(
+        &mut self,
+        cuda: &Cuda,
+        anchor: u32,
+        n: usize,
+        eff_vocab: usize,
+        softcap: f32,
+        screen_k: Option<usize>,
+        mut sample_candidates: Option<&mut super::sidecar::SampleCandidateFn<'_>>,
+    ) -> Result<Vec<i32>, DeviceError> {
+        let top_k = self.selector_top_k;
+        let rank = self.selector_rank;
+        let vocab = self.vocab_size;
+        let h_sel_len = n * rank;
+        let cand_vals_len = n * top_k;
+        let ids_words = match screen_k {
+            Some(sk) => n * sk + n * top_k,
+            None => n * top_k,
+        };
+        let total_words = h_sel_len + cand_vals_len + ids_words;
+
+        let CodebookStorage::Host {
+            pred,
+            succ,
+            stage1_pinned,
+            pred_row,
+            succ_row,
+            q_vec,
+        } = &mut self.codebooks
+        else {
+            return Err(shape(
+                "dflash2.selector",
+                "host slot scoring requires host codebooks",
+            ));
+        };
+        if stage1_pinned.len() < total_words {
+            *stage1_pinned = PinnedBuffer::new(cuda, total_words)?;
+        }
+
+        let off_h = 0usize;
+        let off_v = h_sel_len;
+        let off_ids = off_v + cand_vals_len;
+        self.scratch
+            .h_sel
+            .download_words_into_pinned_at(cuda, stage1_pinned, off_h, h_sel_len)?;
+        self.scratch.cand_vals.download_words_into_pinned_at(
+            cuda,
+            stage1_pinned,
+            off_v,
+            cand_vals_len,
+        )?;
+        if let Some(sk) = screen_k {
+            let screen_ids = self
+                .scratch
+                .screen_ids
+                .as_ref()
+                .expect("preallocated screen_ids");
+            let local_idx = self
+                .scratch
+                .screen_local_idx
+                .as_ref()
+                .expect("preallocated screen_local_idx");
+            screen_ids.download_words_into_pinned_at(cuda, stage1_pinned, off_ids, n * sk)?;
+            local_idx.download_words_into_pinned_at(
+                cuda,
+                stage1_pinned,
+                off_ids + n * sk,
+                n * top_k,
+            )?;
+        } else {
+            self.scratch.cand_ids.download_words_into_pinned_at(
+                cuda,
+                stage1_pinned,
+                off_ids,
+                n * top_k,
+            )?;
+        }
+        cuda.synchronize()?;
+
+        let pinned_i32 = stage1_pinned.as_i32_slice();
+        if let Some(sk) = screen_k {
+            let screen_ids_host = &pinned_i32[off_ids..off_ids + n * sk];
+            let local_host = &pinned_i32[off_ids + n * sk..off_ids + n * sk + n * top_k];
+            for r in 0..n {
+                for j in 0..top_k {
+                    let loc = local_host[r * top_k + j] as usize;
+                    self.host_cand_ids[r * top_k + j] = screen_ids_host[r * sk + loc];
+                }
+            }
+        } else {
+            self.host_cand_ids[..n * top_k]
+                .copy_from_slice(&pinned_i32[off_ids..off_ids + n * top_k]);
+        }
+
+        let pinned_f32 = stage1_pinned.as_slice();
+        let h_sel_host = &pinned_f32[off_h..off_h + h_sel_len];
+        let cand_vals_host = &pinned_f32[off_v..off_v + cand_vals_len];
+        let apply_after_softcap =
+            self.selector_softcap_mode == SelectorSoftcapMode::AfterCorrection && softcap > 0.0;
+        let pred_bf16 = dense_bf16_mat(pred);
+        let succ_bf16 = dense_bf16_mat(succ);
+
+        let mut proposed = Vec::with_capacity(n);
+        let mut pred_tok = anchor;
+        for slot in 0..n {
+            if let Some(mat) = pred_bf16 {
+                gather_host_bf16_row_into_f32(mat, pred_tok as usize, rank, pred_row, pred.name())?;
+            } else {
+                host_embedding_row(pred, pred_tok, pred_row)?;
+            }
+            let h_slot = &h_sel_host[slot * rank..(slot + 1) * rank];
+            for ((q, &p), &h) in q_vec[..rank].iter_mut().zip(&pred_row[..rank]).zip(h_slot) {
+                *q = p * h;
+            }
+
+            let unary_slot = &cand_vals_host[slot * top_k..(slot + 1) * top_k];
+            let cids_slot = &self.host_cand_ids[slot * top_k..(slot + 1) * top_k];
+            for (j, (&cid, &unary)) in cids_slot.iter().zip(unary_slot).enumerate() {
+                let mut sc = if cid < 0 || (cid as usize) >= vocab {
+                    f32::NEG_INFINITY
+                } else {
+                    let dot = if let Some(mat) = succ_bf16 {
+                        dot_host_bf16_row(mat, cid as usize, &q_vec[..rank], succ.name())?
+                    } else {
+                        host_embedding_row(succ, cid as u32, succ_row)?;
+                        let mut acc = 0.0f32;
+                        for (&q, &s) in q_vec[..rank].iter().zip(&succ_row[..rank]) {
+                            acc = q.mul_add(s, acc);
+                        }
+                        acc
+                    };
+                    unary + dot
+                };
+                if apply_after_softcap {
+                    sc = softcap * (sc / softcap).tanh();
+                }
+                self.host_scores[j] = sc;
+            }
+
+            let chosen = if let Some(sampler) = sample_candidates.as_deref_mut() {
+                let pairs: Vec<(usize, f32)> = cids_slot
+                    .iter()
+                    .zip(&self.host_scores[..top_k])
+                    .map(|(&id, &sc)| (id as usize, sc))
+                    .collect();
+                sampler(&pairs)
+            } else {
+                let mut best_j = 0usize;
+                let mut best_score = f32::NEG_INFINITY;
+                let mut found = false;
+                for (j, &sc) in self.host_scores[..top_k].iter().enumerate() {
+                    if !sc.is_nan() && (!found || sc > best_score) {
+                        best_score = sc;
+                        best_j = j;
+                        found = true;
+                    }
+                }
+                cids_slot[best_j]
+            };
+
+            if chosen < 0 || (chosen as usize) >= eff_vocab {
+                return Err(DeviceError::TokenOutOfRange {
+                    token: chosen.max(0) as u32,
+                    vocab: eff_vocab,
+                });
+            }
+            proposed.push(chosen);
+            pred_tok = chosen as u32;
+        }
+        Ok(proposed)
     }
 
     fn graphs_active(&self, ctx: &SidecarTargetCtx<'_>) -> bool {
@@ -1671,59 +1841,75 @@ impl DeviceDFlash2 {
         if let Some((screen, gw, screen_k)) = params.screen {
             let blocks = self.hidden / 32;
             let s = &mut self.scratch;
-            let xq_buf = s.screen_xq.as_mut().expect("preallocated screen_xq");
-            let xs_buf = s.screen_xs.as_mut().expect("preallocated screen_xs");
-            quant_decode_quantize_x_batch(cuda, xq_buf, xs_buf, &h_prop, n, self.hidden, blocks)?;
+            {
+                let _sp = span!(
+                    cuda,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 screened_head [{n}x{screen_k}]"
+                );
+                let xq_buf = s.screen_xq.as_mut().expect("preallocated screen_xq");
+                let xs_buf = s.screen_xs.as_mut().expect("preallocated screen_xs");
+                quant_decode_quantize_x_batch(
+                    cuda,
+                    xq_buf,
+                    xs_buf,
+                    &h_prop,
+                    n,
+                    self.hidden,
+                    blocks,
+                )?;
 
-            let scores_scratch = s
-                .screen_scores_scratch
-                .as_mut()
-                .expect("preallocated screen_scores_scratch");
-            let screen_ids = s.screen_ids.as_mut().expect("preallocated screen_ids");
-            screen.screen_batch_topk(
-                cuda,
-                xq_buf,
-                xs_buf,
-                n,
-                screen_k,
-                params.scale,
-                scores_scratch,
-                screen_ids,
-            )?;
+                let scores_scratch = s
+                    .screen_scores_scratch
+                    .as_mut()
+                    .expect("preallocated screen_scores_scratch");
+                let screen_ids = s.screen_ids.as_mut().expect("preallocated screen_ids");
+                screen.screen_batch_topk(
+                    cuda,
+                    xq_buf,
+                    xs_buf,
+                    n,
+                    screen_k,
+                    params.scale,
+                    scores_scratch,
+                    screen_ids,
+                )?;
 
-            let cand_scores = s
-                .screen_cand_scores
-                .as_mut()
-                .expect("preallocated screen_cand_scores");
-            lm_head_gather_dot(
-                cuda,
-                gw,
-                &h_prop,
-                screen_ids,
-                cand_scores,
-                n,
-                screen_k,
-                self.hidden,
-                params.scale,
-                params.unary_softcap,
-            )?;
+                let cand_scores = s
+                    .screen_cand_scores
+                    .as_mut()
+                    .expect("preallocated screen_cand_scores");
+                lm_head_gather_dot(
+                    cuda,
+                    gw,
+                    &h_prop,
+                    screen_ids,
+                    cand_scores,
+                    n,
+                    screen_k,
+                    self.hidden,
+                    params.scale,
+                    params.unary_softcap,
+                )?;
 
-            let local_idx = s
-                .screen_local_idx
-                .as_mut()
-                .expect("preallocated screen_local_idx");
-            batch_topk_logits(
-                cuda,
-                cand_scores,
-                local_idx,
-                &mut *s.cand_vals.view(0, n * top_k)?,
-                n,
-                screen_k,
-                top_k,
-            )?;
+                let local_idx = s
+                    .screen_local_idx
+                    .as_mut()
+                    .expect("preallocated screen_local_idx");
+                batch_topk_logits(
+                    cuda,
+                    cand_scores,
+                    local_idx,
+                    &mut *s.cand_vals.view(0, n * top_k)?,
+                    n,
+                    screen_k,
+                    top_k,
+                )?;
+            }
 
             gemm.project(
-                Op::LmHead,
+                DFLASH2_PROFILE_OP,
                 &mut s.gemm,
                 &self.hidden_projection,
                 &h_prop,
@@ -1733,7 +1919,7 @@ impl DeviceDFlash2 {
         } else {
             if out_rows == eff_vocab {
                 gemm.project(
-                    Op::LmHead,
+                    DFLASH2_PROFILE_OP,
                     &mut self.scratch.gemm,
                     ctx.output,
                     &h_prop,
@@ -1747,7 +1933,7 @@ impl DeviceDFlash2 {
                     .as_mut()
                     .expect("preallocated logits_padded");
                 gemm.project(
-                    Op::LmHead,
+                    DFLASH2_PROFILE_OP,
                     &mut self.scratch.gemm,
                     ctx.output,
                     &h_prop,
@@ -1765,29 +1951,42 @@ impl DeviceDFlash2 {
                 )?;
             }
 
-            if params.scale != 1.0 {
-                scale_f32_in_place_n(cuda, &mut self.scratch.logits, params.scale, n * eff_vocab)?;
-            }
-            if params.unary_softcap > 0.0 {
-                logit_softcap_n(
+            {
+                let _sp = span!(
                     cuda,
-                    &mut self.scratch.logits,
-                    params.unary_softcap,
-                    n * eff_vocab,
+                    DFLASH2_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dflash2 topk [{n}x{eff_vocab}]"
+                );
+                if params.scale != 1.0 {
+                    scale_f32_in_place_n(
+                        cuda,
+                        &mut self.scratch.logits,
+                        params.scale,
+                        n * eff_vocab,
+                    )?;
+                }
+                if params.unary_softcap > 0.0 {
+                    logit_softcap_n(
+                        cuda,
+                        &mut self.scratch.logits,
+                        params.unary_softcap,
+                        n * eff_vocab,
+                    )?;
+                }
+
+                batch_topk_logits(
+                    cuda,
+                    &*self.scratch.logits.view(0, n * eff_vocab)?,
+                    &mut *self.scratch.cand_ids.view(0, n * top_k)?,
+                    &mut *self.scratch.cand_vals.view(0, n * top_k)?,
+                    n,
+                    eff_vocab,
+                    top_k,
                 )?;
             }
-
-            batch_topk_logits(
-                cuda,
-                &*self.scratch.logits.view(0, n * eff_vocab)?,
-                &mut *self.scratch.cand_ids.view(0, n * top_k)?,
-                &mut *self.scratch.cand_vals.view(0, n * top_k)?,
-                n,
-                eff_vocab,
-                top_k,
-            )?;
             gemm.project(
-                Op::LmHead,
+                DFLASH2_PROFILE_OP,
                 &mut self.scratch.gemm,
                 &self.hidden_projection,
                 &h_prop,
@@ -2068,6 +2267,18 @@ impl DeviceDFlash2 {
         };
         self.launch_or_run_stage1(ctx, key, &stage1)?;
 
+        if matches!(self.codebooks, CodebookStorage::Host { .. }) {
+            return self.score_slots_on_host(
+                ctx.cuda,
+                anchor,
+                n,
+                eff_vocab,
+                softcap,
+                stage1.screen.map(|(_, _, sk)| sk),
+                sample_candidates,
+            );
+        }
+
         if let Some((_screen, _gw, screen_k)) = stage1.screen {
             let s = &mut self.scratch;
             let screen_ids = s.screen_ids.as_ref().expect("preallocated screen_ids");
@@ -2085,22 +2296,18 @@ impl DeviceDFlash2 {
                     self.host_cand_ids[r * top_k + j] = s.screen_ids_host[r * screen_k + loc];
                 }
             }
-            if matches!(self.codebooks, CodebookStorage::Device { .. }) {
-                s.cand_ids
-                    .upload_i32_prefix(ctx.cuda, &self.host_cand_ids[..n * top_k])?;
-            }
+            s.cand_ids
+                .upload_i32_prefix(ctx.cuda, &self.host_cand_ids[..n * top_k])?;
         } else {
             self.scratch
                 .cand_ids
                 .download_i32_prefix(ctx.cuda, &mut self.host_cand_ids[..n * top_k])?;
         }
 
-        let succ_is_bf16 = self.stage_host_successors(ctx.cuda, n)?;
-
         let mut proposed = Vec::with_capacity(n);
         let mut pred_tok = anchor;
         for slot in 0..n {
-            self.score_slot_on_device(ctx.cuda, slot, pred_tok, succ_is_bf16)?;
+            self.score_slot_on_device(ctx.cuda, slot, pred_tok)?;
             if self.selector_softcap_mode == SelectorSoftcapMode::AfterCorrection && softcap > 0.0 {
                 logit_softcap_n(ctx.cuda, &mut self.scratch.scores, softcap, top_k)?;
             }
@@ -2274,19 +2481,11 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
         if pos == 0 {
             return self.reset(cuda);
         }
-        if self.max_written_pos > self.cache_len {
-            let overwritten_before = self.max_written_pos - self.cache_len;
-            if pos.saturating_sub(self.cache_len) < overwritten_before {
-                return Err(unsupported(
-                    "DFlash2 ring KV slots were overwritten past sliding_window",
-                ));
-            }
-        }
         self.pos = pos;
-        let pos_i32 =
-            i32::try_from(pos).map_err(|_| shape("dflash2.truncate", "position overflows i32"))?;
-        self.prefix_len_dev
-            .upload_bytes_at(cuda, 0, &pos_i32.to_le_bytes())?;
+        if self.valid_start > pos {
+            self.valid_start = pos;
+        }
+        self.sync_prefix_bounds(cuda)?;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
         Ok(())
@@ -2295,11 +2494,65 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
     fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
         self.pos = 0;
         self.max_written_pos = 0;
+        self.valid_start = 0;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
         self.draft_graphs = BoundedGraphs::new(DFLASH2_GRAPH_CAP);
-        self.prefix_len_dev
-            .upload_bytes_at(cuda, 0, &0i32.to_le_bytes())?;
+        self.sync_prefix_bounds(cuda)?;
+        Ok(())
+    }
+
+    fn has_ring_kv(&self) -> bool {
+        true
+    }
+
+    fn has_wrapped_kv(&self) -> bool {
+        self.max_written_pos > self.cache_len
+    }
+
+    fn checkpoint_async(&self, cuda: &Cuda) -> Result<Option<SidecarCheckpoint>, DeviceError> {
+        let mut kv = Vec::with_capacity(self.kv.len());
+        for storage in &self.kv {
+            kv.push(DeviceKvSnapshot::capture_async(storage, cuda)?);
+        }
+        Ok(Some(SidecarCheckpoint::DFlash2 {
+            pos: self.pos,
+            max_written_pos: self.max_written_pos,
+            valid_start: self.valid_start,
+            kv,
+        }))
+    }
+
+    fn restore_checkpoint_async(
+        &mut self,
+        cuda: &Cuda,
+        ckpt: &SidecarCheckpoint,
+    ) -> Result<(), DeviceError> {
+        let SidecarCheckpoint::DFlash2 {
+            pos,
+            max_written_pos,
+            valid_start,
+            kv,
+        } = ckpt;
+        if kv.len() != self.kv.len() {
+            return Err(shape(
+                "dflash2.restore_checkpoint",
+                format!(
+                    "checkpoint has {} KV layers, drafter expects {}",
+                    kv.len(),
+                    self.kv.len()
+                ),
+            ));
+        }
+        for (dst, snap) in self.kv.iter_mut().zip(kv) {
+            snap.restore_async(dst, cuda)?;
+        }
+        self.pos = *pos;
+        self.max_written_pos = *max_written_pos;
+        self.valid_start = *valid_start;
+        self.verify_start_pos = 0;
+        self.verify_seq_len = 0;
+        self.sync_prefix_bounds(cuda)?;
         Ok(())
     }
 }
@@ -2602,12 +2855,7 @@ mod tests {
             );
 
             let top_k = cfg.selector_top_k as usize;
-            let mut got_scores = vec![0.0f32; top_k];
-            drafter
-                .scratch
-                .scores
-                .download(&cuda, &mut got_scores)
-                .expect("download scores");
+            let got_scores = drafter.last_slot_scores(&cuda);
             let slot6_cands = &drafter.host_cand_ids[6 * top_k..7 * top_k];
             let want_cands = &expected.proposals.candidate_ids[6];
             let want_scores = &expected.proposals.scores[6];
@@ -2853,7 +3101,23 @@ mod tests {
             .expect("commit_block after no-op truncate");
         assert_eq!(drafter.position(), 6);
 
-        // 2. Commit past cache_len (pos = 9 > 5), verify ring-wrap truncate guard.
+        // 2. Capture a checkpoint at pos = 6 (already wrapped past cache_len = 5),
+        // then commit to pos = 9 overwriting ring slots 1, 2, 3.
+        let ckpt_pos6 = drafter
+            .checkpoint_async(&cuda)
+            .expect("checkpoint_async")
+            .expect("dflash2 checkpoint");
+        cuda.synchronize().expect("sync checkpoint");
+        let proposed_at_6 = drafter
+            .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
+            .expect("draft at 6");
+        let mut h_out_at_6 = vec![0.0f32; 7 * hidden];
+        drafter
+            .scratch
+            .h_out
+            .download_f32_prefix(&cuda, &mut h_out_at_6)
+            .expect("dl h_out 6");
+
         let tail_taps: Vec<(usize, DeviceBuffer)> = cfg
             .target_layer_ids
             .iter()
@@ -2881,18 +3145,16 @@ mod tests {
             )
             .expect("commit to 9");
         assert_eq!(drafter.position(), 9);
-        assert!(
-            drafter.truncate(&cuda, 7).is_err(),
-            "truncate into overwritten ring slots must fail"
-        );
-        assert_eq!(drafter.position(), 9);
+        assert_eq!(drafter.valid_start, 4);
+        assert!(drafter.has_ring_kv());
+        assert!(drafter.has_wrapped_kv());
 
         // 3. Exact SWA window parity between GPU and CPU past cache_len.
         let gpu_proposed = drafter
             .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
             .expect("gpu draft_greedy");
-        let mut cpu =
-            mantle_engine::dflash2::CpuDFlash2::new(cfg.clone(), weights).expect("CpuDFlash2");
+        let mut cpu = mantle_engine::dflash2::CpuDFlash2::new(cfg.clone(), weights.clone())
+            .expect("CpuDFlash2");
         let tap_slices: Vec<&[f32]> = tap_host.iter().map(Vec::as_slice).collect();
         cpu.ingest_taps(&tap_slices, 0, prefix_len)
             .expect("cpu ingest");
@@ -2901,9 +3163,208 @@ mod tests {
             .expect("cpu draft_greedy");
         assert_eq!(gpu_proposed, cpu_res.proposed);
 
-        // 4. Truncate(0) resets cleanly and re-commits.
+        // 4. Post-wrap truncate(7) must succeed, clamp valid prefix to [4..7),
+        // match CpuDFlash2 across all slots, replay cached Stage-1 CUDA graphs
+        // without recapture, and never read overwritten future slots 7..9.
+        let graphs_before_trunc = drafter.draft_graphs.execs.len();
+        drafter.truncate(&cuda, 7).expect("post-wrap truncate(7)");
+        assert_eq!(drafter.position(), 7);
+        assert_eq!(drafter.valid_start, 4);
+        cpu.truncate(7);
+        let cpu_trunc7 = cpu
+            .draft_greedy(&target_embed, &target_lm_head, expected.proposals.anchor, 6)
+            .expect("cpu draft after truncate(7)");
+        // Drive GPU along CPU's greedy path so every slot scores with the same
+        // predecessor even if Q8 KV rounding flips a near-tied argmax.
+        let mut gpu_trunc7_scores: Vec<Vec<(usize, f32)>> = Vec::new();
+        let mut slot_idx = 0usize;
+        let _ = drafter
+            .draft_stochastic(
+                &ctx,
+                &mut scratch,
+                expected.proposals.anchor,
+                6,
+                &mut |pairs| {
+                    gpu_trunc7_scores.push(pairs.to_vec());
+                    let tok = cpu_trunc7.proposed[slot_idx];
+                    slot_idx += 1;
+                    tok
+                },
+            )
+            .expect("gpu draft after truncate(7)");
+        assert_eq!(
+            drafter.draft_graphs.execs.len(),
+            graphs_before_trunc,
+            "post-wrap truncate must replay existing Stage-1 graph without recapture"
+        );
+        for slot in 0..6 {
+            let mut matched = 0usize;
+            let mut max_score_diff = 0.0f32;
+            for &(cid, gsc) in &gpu_trunc7_scores[slot] {
+                if let Some(pos) = cpu_trunc7.candidate_ids[slot]
+                    .iter()
+                    .position(|&w| w == cid as i32)
+                {
+                    max_score_diff = max_score_diff.max((gsc - cpu_trunc7.scores[slot][pos]).abs());
+                    matched += 1;
+                }
+            }
+            assert!(
+                matched >= cfg.selector_top_k as usize - 2,
+                "truncate(7) slot {slot}: only {matched} candidates matched cpu"
+            );
+            assert!(
+                max_score_diff < 0.25,
+                "truncate(7) slot {slot}: score diff {max_score_diff} >= 0.25"
+            );
+        }
+        let gpu_trunc7 = drafter
+            .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
+            .expect("gpu greedy after truncate(7)");
+        let mut gpu_trunc7_hout = vec![0.0f32; 7 * hidden];
+        drafter
+            .scratch
+            .h_out
+            .download_f32_prefix(&cuda, &mut gpu_trunc7_hout)
+            .expect("dl trunc7 h_out");
+
+        // Verify poisoned future slots 7..9 cannot leak into truncate(7).
+        let mut poisoned_drafter = DeviceDFlash2::load(
+            &cuda,
+            &blas,
+            &cfg,
+            &weights,
+            DeviceKvType::Fp4,
+            DraftCodebookPlacement::Host,
+        )
+        .expect("load poisoned");
+        let poisoned_taps: Vec<(usize, DeviceBuffer)> = cfg
+            .target_layer_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let mut buf = tap_host[i].clone();
+                for v in &mut buf[7 * hidden..9 * hidden] {
+                    *v = 12.0;
+                }
+                (id as usize, cuda.alloc_from(&buf).unwrap())
+            })
+            .collect();
+        poisoned_drafter
+            .on_target_commit(
+                &ctx,
+                &SidecarCapturedTaps {
+                    start_pos: 0,
+                    seq_len: 9,
+                    hidden_taps: &poisoned_taps,
+                    aux_prev_taps: &[],
+                    final_hidden: None,
+                    gdn_views: &[],
+                    qsa_indices: &[],
+                },
+            )
+            .expect("commit poisoned 9");
+        poisoned_drafter
+            .truncate(&cuda, 7)
+            .expect("truncate poisoned 7");
+        let poisoned_trunc7 = poisoned_drafter
+            .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
+            .expect("draft poisoned 7");
+        let mut poisoned_trunc7_hout = vec![0.0f32; 7 * hidden];
+        poisoned_drafter
+            .scratch
+            .h_out
+            .download_f32_prefix(&cuda, &mut poisoned_trunc7_hout)
+            .expect("dl poisoned trunc7 h_out");
+        assert_eq!(
+            poisoned_trunc7, gpu_trunc7,
+            "overwritten ring slots leaked across post-wrap truncate"
+        );
+        assert!(
+            mantle_testkit::max_abs_diff(&poisoned_trunc7_hout, &gpu_trunc7_hout) < 1e-4,
+            "overwritten ring slots perturbed h_out across post-wrap truncate (diff={})",
+            mantle_testkit::max_abs_diff(&poisoned_trunc7_hout, &gpu_trunc7_hout)
+        );
+
+        // 5. Deep post-wrap truncate below valid_start (pos = 2 < 4) clamps prefix
+        // empty, stays finite, matches CpuDFlash2, and recovers after new commits.
+        drafter.truncate(&cuda, 2).expect("deep truncate(2)");
+        assert_eq!(drafter.position(), 2);
+        assert_eq!(drafter.valid_start, 2);
+        let gpu_empty = drafter
+            .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
+            .expect("draft empty prefix");
+        assert!(
+            drafter
+                .last_slot_scores(&cuda)
+                .iter()
+                .all(|s| s.is_finite())
+        );
+        cpu.truncate(2);
+        let cpu_empty = cpu
+            .draft_greedy(&target_embed, &target_lm_head, expected.proposals.anchor, 6)
+            .expect("cpu empty prefix");
+        assert_eq!(gpu_empty, cpu_empty.proposed);
+
+        let mid_taps: Vec<(usize, DeviceBuffer)> = cfg
+            .target_layer_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                (
+                    id as usize,
+                    cuda.alloc_from(&tap_host[i][2 * hidden..5 * hidden])
+                        .unwrap(),
+                )
+            })
+            .collect();
+        drafter
+            .on_target_commit(
+                &ctx,
+                &SidecarCapturedTaps {
+                    start_pos: 2,
+                    seq_len: 3,
+                    hidden_taps: &mid_taps,
+                    aux_prev_taps: &[],
+                    final_hidden: None,
+                    gdn_views: &[],
+                    qsa_indices: &[],
+                },
+            )
+            .expect("commit 2..5 after deep truncate");
+        assert_eq!(drafter.position(), 5);
+        assert_eq!(drafter.valid_start, 2);
+
+        // 6. Checkpoint restore recovers bit-exact ring KV + valid_start at pos = 6
+        // even after slots 1..4 were overwritten and truncated.
+        drafter
+            .restore_checkpoint_async(&cuda, &ckpt_pos6)
+            .expect("restore_checkpoint_async");
+        cuda.synchronize().expect("sync restore");
+        assert_eq!(drafter.position(), 6);
+        assert_eq!(drafter.max_written_pos, 6);
+        assert_eq!(drafter.valid_start, 1);
+        let restored_at_6 = drafter
+            .draft_greedy(&ctx, &mut scratch, expected.proposals.anchor, 6)
+            .expect("draft restored 6");
+        let mut h_out_restored = vec![0.0f32; 7 * hidden];
+        drafter
+            .scratch
+            .h_out
+            .download_f32_prefix(&cuda, &mut h_out_restored)
+            .expect("dl h_out restored");
+        assert_eq!(restored_at_6, proposed_at_6);
+        assert_eq!(h_out_restored, h_out_at_6);
+        assert_eq!(
+            drafter.draft_graphs.execs.len(),
+            graphs_before_trunc,
+            "checkpoint restore must replay existing Stage-1 graph without recapture"
+        );
+
+        // 7. Truncate(0) resets cleanly and re-commits.
         drafter.truncate(&cuda, 0).expect("truncate(0)");
         assert_eq!(drafter.position(), 0);
+        assert_eq!(drafter.valid_start, 0);
         drafter
             .on_target_commit(
                 &ctx,
@@ -3988,6 +4449,249 @@ mod tests {
                 "{label} picked padded vocab token: {gpu_toks:?}"
             );
             assert_eq!(gpu_toks, cpu_toks, "{label} unpadded_vocab_size mismatch");
+        }
+    }
+
+    #[test]
+    fn device_dflash2_host_codebook_cpu_scoring_matches_device_across_modes() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("blas");
+
+        let (mut cfg, base_weights, target_embed, target_lm_head) = build_synth_dflash2_fixture(
+            false,
+            Some(2.5),
+            SelectorSoftcapMode::AfterCorrection,
+            1.2,
+        );
+        // Use rank = 32 so nq4-32 codebook encoding exercises the quantized host path.
+        let hidden = 256usize;
+        let vocab = 128usize;
+        let rank = 32usize;
+        let top_k = 8usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 64usize;
+        let inter = 128usize;
+        let conv_groups = hidden / 16;
+        cfg.hidden_size = hidden as i64;
+        cfg.intermediate_size = inter as i64;
+        cfg.num_attention_heads = heads as i64;
+        cfg.num_key_value_heads = kv_heads as i64;
+        cfg.head_dim = head_dim as i64;
+        cfg.vocab_size = vocab as i64;
+        cfg.draft_vocab_size = vocab as i64;
+        cfg.mask_token_id = (vocab - 1) as i64;
+        cfg.selector_rank = rank as i64;
+        cfg.selector_top_k = top_k as i64;
+        let _ = (base_weights, target_embed, target_lm_head);
+
+        let make_nq4_cb = |name: &str, seed: u64| -> Weight {
+            let mut state = seed;
+            let vals: Vec<f32> = (0..vocab * rank)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((state >> 33) as f32) / 2_147_483_648.0 - 0.5) * 0.6
+                })
+                .collect();
+            let (dt, raw) = mcf::encode_nq_tensor(&vals, vocab, rank, 32).expect("encode nq4");
+            let mat = Mat::from_owned_raw(vocab, rank, dt, raw).expect("nq4 mat");
+            Weight::QuantRaw {
+                name: name.to_string(),
+                mat,
+            }
+        };
+
+        let layer = mantle_engine::dflash2::DFlash2LayerWeights {
+            index: 0,
+            input_layernorm: synth_loaded_vec("in_ln", hidden, 1.0, 11),
+            post_attention_layernorm: synth_loaded_vec("post_ln", hidden, 1.0, 13),
+            attention_conv_base_kernel: synth_loaded_vec("ac_base", 4 * hidden, 0.25, 17),
+            attention_conv_kernel_projection: synth_bf16_weight(
+                "ac_proj",
+                4 * conv_groups,
+                hidden,
+                19,
+                0.08,
+            ),
+            q_proj: synth_bf16_weight("q_proj", heads * head_dim, hidden, 23, 0.12),
+            k_proj: synth_bf16_weight("k_proj", kv_heads * head_dim, hidden, 29, 0.12),
+            v_proj: synth_bf16_weight("v_proj", kv_heads * head_dim, hidden, 31, 0.12),
+            o_proj: synth_bf16_weight("o_proj", hidden, heads * head_dim, 37, 0.12),
+            q_norm: synth_loaded_vec("q_norm", head_dim, 1.0, 41),
+            k_norm: synth_loaded_vec("k_norm", head_dim, 1.0, 43),
+            mlp_conv_base_kernel: synth_loaded_vec("mc_base", 4 * hidden, 0.25, 47),
+            mlp_conv_kernel_projection: synth_bf16_weight(
+                "mc_proj",
+                4 * conv_groups,
+                hidden,
+                53,
+                0.08,
+            ),
+            gate_proj: synth_bf16_weight("gate", inter, hidden, 59, 0.12),
+            up_proj: synth_bf16_weight("up", inter, hidden, 61, 0.12),
+            down_proj: synth_bf16_weight("down", hidden, inter, 67, 0.12),
+        };
+        let bf16_weights = DFlash2Weights {
+            fc: synth_bf16_weight("fc", hidden, 2 * hidden, 71, 0.1),
+            hidden_norm: synth_loaded_vec("h_norm", hidden, 1.0, 73),
+            norm: synth_loaded_vec("norm", hidden, 1.0, 79),
+            embed_tokens: None,
+            layers: vec![layer],
+            hidden_projection: synth_bf16_weight("hp", rank, hidden, 83, 0.15),
+            predecessor_codebook: synth_bf16_weight("pred", vocab, rank, 89, 0.35),
+            successor_codebook: synth_bf16_weight("succ", vocab, rank, 97, 0.35),
+        };
+        let mut nq4_weights = bf16_weights.clone();
+        nq4_weights.predecessor_codebook = make_nq4_cb("pred_nq4", 101);
+        nq4_weights.successor_codebook = make_nq4_cb("succ_nq4", 103);
+
+        let target_embed = synth_bf16_weight("embed", vocab, hidden, 107, 0.3);
+        let target_lm_head = synth_bf16_weight("lm_head", vocab, hidden, 109, 0.3);
+        let mut cache = HashMap::new();
+        let resident_embed = upload_weight(&cuda, &target_embed, &mut cache).expect("embed");
+        let resident_output = upload_weight(&cuda, &target_lm_head, &mut cache).expect("lm_head");
+        let screen = LmHeadScreen::pack_bf16(
+            &cuda,
+            &resident_output.buffers.primary,
+            vocab,
+            hidden,
+            hidden,
+        )
+        .expect("pack_bf16 screen");
+
+        let ctx_len = 4usize;
+        let n_draft = 5usize;
+        let tap_vals: Vec<f32> = (0..ctx_len * hidden)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let tap_devs = vec![
+            (1usize, cuda.alloc_from(&tap_vals).unwrap()),
+            (3usize, cuda.alloc_from(&tap_vals).unwrap()),
+        ];
+        let taps = SidecarCapturedTaps {
+            start_pos: 0,
+            seq_len: ctx_len,
+            hidden_taps: &tap_devs,
+            aux_prev_taps: &[],
+            final_hidden: None,
+            gdn_views: &[],
+            qsa_indices: &[],
+        };
+        let mut scratch = dummy_scratch(&cuda, hidden, vocab, heads);
+        let ctx_full = SidecarTargetCtx {
+            cuda: &cuda,
+            blas: &blas,
+            mma_terms: MmaTerms::One,
+            int8_decode: Int8Decode::Fast,
+            embedding: &target_embed,
+            resident_embedding: Some(&resident_embed),
+            embedding_norm: None,
+            output: &resident_output,
+            lm_head_screen: None,
+            target_hidden: hidden,
+            embedding_multiplier: 1.0,
+            mu_p_scale: 1.0,
+            lm_head_multiplier: 1.0,
+            final_logit_softcap: 0.0,
+            rms_epsilon: cfg.rms_norm_eps as f32,
+            unpadded_vocab_size: vocab,
+            kv_cache: &[],
+            gdn_states: &[],
+            gdn_boundaries: &[],
+            target_pos: ctx_len,
+        };
+        let ctx_screened = SidecarTargetCtx {
+            lm_head_screen: Some(&screen),
+            ..ctx_full
+        };
+
+        for (cb_label, weights, score_tol) in [
+            ("bf16", &bf16_weights, 1e-4f32),
+            ("nq4", &nq4_weights, 2e-2f32),
+        ] {
+            for mode in [
+                SelectorSoftcapMode::BeforeCorrection,
+                SelectorSoftcapMode::AfterCorrection,
+            ] {
+                let mut mode_cfg = cfg.clone();
+                mode_cfg.selector_softcap_mode = mode;
+                for (head_label, run_ctx) in [("full", &ctx_full), ("screened", &ctx_screened)] {
+                    let mut dev = DeviceDFlash2::load(
+                        &cuda,
+                        &blas,
+                        &mode_cfg,
+                        weights,
+                        DeviceKvType::F16,
+                        DraftCodebookPlacement::Device,
+                    )
+                    .expect("load dev");
+                    let mut host = DeviceDFlash2::load(
+                        &cuda,
+                        &blas,
+                        &mode_cfg,
+                        weights,
+                        DeviceKvType::F16,
+                        DraftCodebookPlacement::Host,
+                    )
+                    .expect("load host");
+                    assert!(dev.vram_bytes() > host.vram_bytes());
+
+                    dev.on_target_commit(run_ctx, &taps).expect("commit dev");
+                    host.on_target_commit(run_ctx, &taps).expect("commit host");
+
+                    let dev_greedy = dev
+                        .draft_greedy(run_ctx, &mut scratch, 7, n_draft)
+                        .expect("dev greedy");
+                    let host_greedy = host
+                        .draft_greedy(run_ctx, &mut scratch, 7, n_draft)
+                        .expect("host greedy");
+                    assert_eq!(
+                        host_greedy, dev_greedy,
+                        "{cb_label}/{mode:?}/{head_label}: greedy mismatch"
+                    );
+
+                    let mut dev_pairs: Vec<Vec<(usize, f32)>> = Vec::new();
+                    let mut host_pairs: Vec<Vec<(usize, f32)>> = Vec::new();
+                    let dev_stoch = dev
+                        .draft_stochastic(run_ctx, &mut scratch, 7, n_draft, &mut |pairs| {
+                            dev_pairs.push(pairs.to_vec());
+                            pairs[1 % pairs.len()].0 as i32
+                        })
+                        .expect("dev stoch");
+                    let host_stoch = host
+                        .draft_stochastic(run_ctx, &mut scratch, 7, n_draft, &mut |pairs| {
+                            host_pairs.push(pairs.to_vec());
+                            pairs[1 % pairs.len()].0 as i32
+                        })
+                        .expect("host stoch");
+                    assert_eq!(
+                        host_stoch, dev_stoch,
+                        "{cb_label}/{mode:?}/{head_label}: stochastic mismatch"
+                    );
+                    assert_eq!(host_pairs.len(), n_draft);
+                    for slot in 0..n_draft {
+                        assert_eq!(host_pairs[slot].len(), top_k);
+                        for (j, (&(hid, hsc), &(did, dsc))) in
+                            host_pairs[slot].iter().zip(&dev_pairs[slot]).enumerate()
+                        {
+                            assert_eq!(
+                                hid, did,
+                                "{cb_label}/{mode:?}/{head_label} slot {slot}[{j}] id"
+                            );
+                            assert!(
+                                (hsc - dsc).abs() < score_tol,
+                                "{cb_label}/{mode:?}/{head_label} slot {slot}[{j}] diff={} >= {score_tol} (host={hsc}, dev={dsc})",
+                                (hsc - dsc).abs()
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

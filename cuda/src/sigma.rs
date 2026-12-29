@@ -15,6 +15,8 @@ unsafe extern "C" {
         block_len: i32,
         prefix_len: i32,
         prefix_len_dev: *const i32,
+        min_prefix_pos: i32,
+        min_prefix_pos_dev: *const i32,
         sink_logits: *const f32,
         sparse_indices: *const i32,
         sparse_len: i32,
@@ -45,6 +47,8 @@ unsafe extern "C" {
         block_len: i32,
         prefix_len: i32,
         prefix_len_dev: *const i32,
+        min_prefix_pos: i32,
+        min_prefix_pos_dev: *const i32,
         sink_logits: *const f32,
         sparse_indices: *const i32,
         sparse_len: i32,
@@ -432,6 +436,19 @@ pub fn sigma_block_attention_ext(
     cuda: &Cuda,
     args: SigmaBlockAttnExtArgs<'_>,
 ) -> Result<(), CudaError> {
+    sigma_block_attention_ext_clamped(cuda, args, 0, None)
+}
+
+/// Variant of [`sigma_block_attention_ext`] that clamps dense prefix attention
+/// to positions `>= min_prefix_pos` (or `*min_prefix_pos_dev` when supplied),
+/// letting ring-KV drafters skip overwritten slots after a post-wrap rewind
+/// while preserving CUDA graph replay.
+pub fn sigma_block_attention_ext_clamped(
+    cuda: &Cuda,
+    args: SigmaBlockAttnExtArgs<'_>,
+    min_prefix_pos: usize,
+    min_prefix_pos_dev: Option<&DeviceBuffer>,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaSigmaBlockAttnExt";
     let io = validate_block_io(
         OP,
@@ -452,6 +469,13 @@ pub fn sigma_block_attention_ext(
     let prefix_len_dev_ptr = match args.prefix_len_dev {
         Some(buf) => {
             require_dtype(OP, buf, DType::I32, 1, "prefix_len_dev")?;
+            buf.i32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let min_prefix_pos_dev_ptr = match min_prefix_pos_dev {
+        Some(buf) => {
+            require_dtype(OP, buf, DType::I32, 1, "min_prefix_pos_dev")?;
             buf.i32_const(OP)?
         }
         None => std::ptr::null(),
@@ -485,6 +509,7 @@ pub fn sigma_block_attention_ext(
     }
 
     let prefix_len_c = count(OP, "prefix_len", args.prefix_len)?;
+    let min_prefix_pos_c = count(OP, "min_prefix_pos", min_prefix_pos)?;
     let sparse_len_c = count(OP, "sparse_len", args.sparse_len)?;
     let window_c = count(OP, "window", args.window)?;
 
@@ -505,6 +530,8 @@ pub fn sigma_block_attention_ext(
                     io.block_len_c,
                     prefix_len_c,
                     prefix_len_dev_ptr,
+                    min_prefix_pos_c,
+                    min_prefix_pos_dev_ptr,
                     sink_ptr,
                     sparse_ptr,
                     sparse_len_c,
@@ -540,6 +567,8 @@ pub fn sigma_block_attention_ext(
                     io.block_len_c,
                     prefix_len_c,
                     prefix_len_dev_ptr,
+                    min_prefix_pos_c,
+                    min_prefix_pos_dev_ptr,
                     sink_ptr,
                     sparse_ptr,
                     sparse_len_c,
@@ -841,6 +870,55 @@ mod tests {
         sink_logits: Option<&[f32]>,
         sparse_indices: Option<&[i32]>,
     ) -> Vec<f32> {
+        cpu_sigma_block_attn_ext_f64_clamped(
+            q,
+            k_blk,
+            v_blk,
+            k_cache,
+            v_cache,
+            block_len,
+            prefix_len,
+            0,
+            cache_len,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            guided,
+            causal_in_block,
+            ring,
+            window,
+            scale,
+            softcap,
+            sink_logits,
+            sparse_indices,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_sigma_block_attn_ext_f64_clamped(
+        q: &[f32],
+        k_blk: &[f32],
+        v_blk: &[f32],
+        k_cache: &[f64],
+        v_cache: &[f64],
+        block_len: usize,
+        prefix_len: usize,
+        min_prefix_pos: usize,
+        cache_len: usize,
+        kv_stride: usize,
+        head_dim: usize,
+        n_head: usize,
+        kv_heads: usize,
+        guided: bool,
+        causal_in_block: bool,
+        ring: bool,
+        window: usize,
+        scale: f32,
+        softcap: f32,
+        sink_logits: Option<&[f32]>,
+        sparse_indices: Option<&[i32]>,
+    ) -> Vec<f32> {
         let total_rows = if guided { block_len * 2 } else { block_len };
         let group = n_head / kv_heads;
         let mut out = vec![0.0f32; total_rows * n_head * head_dim];
@@ -870,7 +948,8 @@ mod tests {
                 prefix_len - eff_window
             } else {
                 0
-            };
+            }
+            .max(min_prefix_pos);
             (ctx_start..prefix_len)
                 .filter(|&p| ring || p < cache_len)
                 .collect()
@@ -1790,5 +1869,211 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sigma_block_attention_ext_min_prefix_pos_clamps_ring_prefix() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu = mantle_testkit::gpu_lock();
+
+        let head_dim = 64usize;
+        let n_head = 4usize;
+        let kv_heads = 2usize;
+        let kv_stride = kv_heads * head_dim;
+        let block_len = 5usize;
+        let cache_len = 6usize;
+        let total_rows = 10usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let caches = build_test_caches(&cuda, total_rows, cache_len, kv_stride);
+        let q = pseudo_vec_f32(block_len * n_head * head_dim, 41);
+        let kb = pseudo_vec_f32(block_len * kv_stride, 53);
+        let vb = pseudo_vec_f32(block_len * kv_stride, 67);
+        let q_dev = cuda.alloc_from(&q).expect("q");
+        let kb_dev = cuda.alloc_from(&kb).expect("kb");
+        let vb_dev = cuda.alloc_from(&vb).expect("vb");
+        let mut out_dev = cuda.alloc_f32(q.len()).expect("out");
+        let p_dev = cuda.alloc_i32(1).expect("p_dev");
+        let min_dev = cuda.alloc_i32(1).expect("min_dev");
+
+        // After committing 0..10 into a 6-slot ring, slots 0..4 hold positions
+        // 6..10 while intact positions after truncating to 8 are [4..8).
+        let trunc_pos = 8usize;
+        let valid_start = 4usize;
+        p_dev.upload_i32(&cuda, &[trunc_pos as i32]).expect("up p");
+        min_dev
+            .upload_i32(&cuda, &[valid_start as i32])
+            .expect("up min");
+
+        for use_q8 in [false, true] {
+            let (prefix, kc, vc) = caches.view(use_q8);
+            for causal in [false, true] {
+                let want = cpu_sigma_block_attn_ext_f64_clamped(
+                    &q,
+                    &kb,
+                    &vb,
+                    kc,
+                    vc,
+                    block_len,
+                    trunc_pos,
+                    valid_start,
+                    cache_len,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    false,
+                    causal,
+                    true,
+                    cache_len,
+                    scale,
+                    0.0,
+                    None,
+                    None,
+                );
+                let (p_view, _, _) = caches.view(use_q8);
+                sigma_block_attention_ext_clamped(
+                    &cuda,
+                    SigmaBlockAttnExtArgs {
+                        q: &q_dev,
+                        k_blk: &kb_dev,
+                        v_blk: &vb_dev,
+                        prefix: p_view,
+                        out: &mut out_dev,
+                        block_len,
+                        prefix_len: 0,
+                        prefix_len_dev: Some(&p_dev),
+                        sink_logits: None,
+                        sparse_indices: None,
+                        sparse_len: 0,
+                        guided: false,
+                        causal_in_block: causal,
+                        ring: true,
+                        kv_stride,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap: 0.0,
+                        window: cache_len,
+                    },
+                    0,
+                    Some(&min_dev),
+                )
+                .expect("clamped dev");
+                let mut got_dev = vec![0.0f32; q.len()];
+                out_dev.download(&cuda, &mut got_dev).expect("dl dev");
+                assert!(
+                    max_abs_diff(&got_dev, &want) < 1e-5,
+                    "q8={use_q8} causal={causal} dev clamped diff={}",
+                    max_abs_diff(&got_dev, &want)
+                );
+
+                // Host min_prefix_pos must match device min_prefix_pos_dev bit-for-bit.
+                let (p_view2, _, _) = caches.view(use_q8);
+                sigma_block_attention_ext_clamped(
+                    &cuda,
+                    SigmaBlockAttnExtArgs {
+                        q: &q_dev,
+                        k_blk: &kb_dev,
+                        v_blk: &vb_dev,
+                        prefix: p_view2,
+                        out: &mut out_dev,
+                        block_len,
+                        prefix_len: trunc_pos,
+                        prefix_len_dev: None,
+                        sink_logits: None,
+                        sparse_indices: None,
+                        sparse_len: 0,
+                        guided: false,
+                        causal_in_block: causal,
+                        ring: true,
+                        kv_stride,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap: 0.0,
+                        window: cache_len,
+                    },
+                    valid_start,
+                    None,
+                )
+                .expect("clamped host");
+                let mut got_host = vec![0.0f32; q.len()];
+                out_dev.download(&cuda, &mut got_host).expect("dl host");
+                assert_eq!(got_dev, got_host);
+
+                // Empty prefix when min_prefix_pos >= prefix_len must match prefix_len == 0.
+                let mut out_empty = cuda.alloc_f32(q.len()).expect("out_empty");
+                sigma_block_attention_ext(
+                    &cuda,
+                    SigmaBlockAttnExtArgs {
+                        q: &q_dev,
+                        k_blk: &kb_dev,
+                        v_blk: &vb_dev,
+                        prefix: SigmaPrefixKv::None,
+                        out: &mut out_empty,
+                        block_len,
+                        prefix_len: 0,
+                        prefix_len_dev: None,
+                        sink_logits: None,
+                        sparse_indices: None,
+                        sparse_len: 0,
+                        guided: false,
+                        causal_in_block: causal,
+                        ring: true,
+                        kv_stride,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap: 0.0,
+                        window: cache_len,
+                    },
+                )
+                .expect("no prefix");
+                let (p_view3, _, _) = caches.view(use_q8);
+                sigma_block_attention_ext_clamped(
+                    &cuda,
+                    SigmaBlockAttnExtArgs {
+                        q: &q_dev,
+                        k_blk: &kb_dev,
+                        v_blk: &vb_dev,
+                        prefix: p_view3,
+                        out: &mut out_dev,
+                        block_len,
+                        prefix_len: trunc_pos,
+                        prefix_len_dev: None,
+                        sink_logits: None,
+                        sparse_indices: None,
+                        sparse_len: 0,
+                        guided: false,
+                        causal_in_block: causal,
+                        ring: true,
+                        kv_stride,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap: 0.0,
+                        window: cache_len,
+                    },
+                    trunc_pos,
+                    None,
+                )
+                .expect("clamped empty");
+                let mut got_clamped_empty = vec![0.0f32; q.len()];
+                let mut got_none = vec![0.0f32; q.len()];
+                out_dev
+                    .download(&cuda, &mut got_clamped_empty)
+                    .expect("dl clamped empty");
+                out_empty.download(&cuda, &mut got_none).expect("dl none");
+                assert_eq!(got_clamped_empty, got_none);
+                let _ = prefix;
+            }
+        }
     }
 }
