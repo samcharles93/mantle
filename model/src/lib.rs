@@ -18,6 +18,7 @@ pub mod processor;
 pub mod qwen4;
 pub mod roles;
 pub mod rope;
+pub mod sidecar;
 
 pub use arch::{
     AudioEncoderHFConfig, AudioTowerHFConfig, Dory2HFConfig, Dory2PerTensorQuantConfig, FlexInt,

@@ -8,7 +8,25 @@
 
 use std::ffi::c_void;
 
-use crate::{Cuda, CudaError, DType, DeviceBuffer, check, ffi};
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim, ffi, require_typed};
+
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaLmHeadScreenBatchTopk(
+        wq: *const c_void,
+        sc: *const c_void,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        cols: i32,
+        batch_rows: i32,
+        top_k: i32,
+        logit_scale: f32,
+        scores_scratch: *mut f32,
+        out_ids: *mut i32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+}
 
 const TILE_ROWS: usize = 32;
 const K_PER_TILE: usize = 4;
@@ -16,6 +34,17 @@ const MAX_COLS: usize = 16_384;
 
 /// Maximum number of exact candidates returned by screened top-k mode.
 pub const LM_HEAD_SCREEN_MAX_CAND: usize = 128;
+
+/// Maximum batch rows supported by [`LmHeadScreen::screen_batch_topk`].
+pub const LM_HEAD_SCREEN_BATCH_MAX_ROWS: usize = 16;
+
+/// Maximum candidate count per row supported by [`LmHeadScreen::screen_batch_topk`].
+pub const LM_HEAD_SCREEN_BATCH_MAX_TOPK: usize = 2048;
+
+/// Number of `f32` scratch elements needed for [`LmHeadScreen::screen_batch_topk`].
+pub fn lm_head_screen_batch_scratch_elems(rows: usize, batch_rows: usize) -> usize {
+    rows * batch_rows
+}
 
 /// Number of `i32` words in the screened top-k output buffer (`count` plus
 /// `LM_HEAD_SCREEN_MAX_CAND` `(id, logit_bits)` pairs).
@@ -108,6 +137,89 @@ impl LmHeadScreen {
     /// Total device bytes held by this proxy (weights, scales, and scratch).
     pub fn total_bytes(&self) -> usize {
         self.weight_bytes() + self.cand.byte_len() + self.topk_out.byte_len()
+    }
+
+    /// Number of `f32` scratch elements required by [`Self::screen_batch_topk`].
+    pub fn batch_scratch_elems(&self, batch_rows: usize) -> usize {
+        lm_head_screen_batch_scratch_elems(self.rows, batch_rows)
+    }
+
+    /// Screens `batch_rows` (`<= 16`) quantized activation rows against the 2-bit
+    /// proxy and writes the top `top_k` (`<= 2048`, `<= rows`) candidate token IDs
+    /// into `out_ids` (`[batch_rows, top_k]`, `i32`), ordered by descending proxy
+    /// score with ties broken toward lower token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn screen_batch_topk(
+        &self,
+        cuda: &Cuda,
+        xq: &DeviceBuffer,
+        xs: &DeviceBuffer,
+        batch_rows: usize,
+        top_k: usize,
+        logit_scale: f32,
+        scores_scratch: &mut DeviceBuffer,
+        out_ids: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "lm_head_screen_batch_topk";
+        if batch_rows == 0 || batch_rows > LM_HEAD_SCREEN_BATCH_MAX_ROWS {
+            return Err(CudaError::invalid(
+                OP,
+                format!("batch_rows {batch_rows} out of range 1..={LM_HEAD_SCREEN_BATCH_MAX_ROWS}"),
+            ));
+        }
+        if top_k == 0 || top_k > LM_HEAD_SCREEN_BATCH_MAX_TOPK || top_k > self.rows {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "top_k {top_k} out of range 1..={}",
+                    self.rows.min(LM_HEAD_SCREEN_BATCH_MAX_TOPK)
+                ),
+            ));
+        }
+        if !logit_scale.is_finite() || logit_scale <= 0.0 {
+            return Err(CudaError::invalid(
+                OP,
+                format!("logit_scale must be finite and positive, got {logit_scale}"),
+            ));
+        }
+        let blocks_per_row = self.cols / 32;
+        require_typed(OP, xq, batch_rows * self.cols, DType::I8, "xq", "I8")?;
+        require_typed(OP, xs, batch_rows * blocks_per_row, DType::F32, "xs", "F32")?;
+        require_typed(
+            OP,
+            scores_scratch,
+            batch_rows * self.rows,
+            DType::F32,
+            "scores_scratch",
+            "F32",
+        )?;
+        require_typed(
+            OP,
+            out_ids,
+            batch_rows * top_k,
+            DType::I32,
+            "out_ids",
+            "I32",
+        )?;
+        // SAFETY: all device buffer shapes and dtypes are validated above, `self.wq`
+        // and `self.sc` remain valid for this call, and `cuda.stream` is live.
+        let code = unsafe {
+            mantleCudaLmHeadScreenBatchTopk(
+                self.wq.u8_const(OP)?.cast::<c_void>(),
+                self.sc.u8_const(OP)?.cast::<c_void>(),
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                dim(OP, "rows", self.rows)?,
+                dim(OP, "cols", self.cols)?,
+                dim(OP, "batch_rows", batch_rows)?,
+                dim(OP, "top_k", top_k)?,
+                logit_scale,
+                scores_scratch.f32_ptr(OP)?,
+                out_ids.i32_ptr(OP)?,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
     }
 
     /// Downloads the `(token_id, exact_logit)` candidates written by the most
@@ -1529,6 +1641,142 @@ mod tests {
             assert_ne!(
                 neg_id[0], ref_id[0],
                 "aq4 screen failed wrong-input discrimination for group={group} form={form:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_batch_topk_matches_single_row_scores_and_captures_true_topk() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // Exercise non-multiple-of-32 vocab (>2048), cols=768 (not divisible by 512),
+        // batch_rows=16, and top_k=1024 as well as top_k=2048.
+        let rows: usize = 3003;
+        let cols: usize = 768;
+        let blocks: usize = cols / 32;
+        let batch_rows: usize = 16;
+        let mut rng = 0xba7c_0016u64;
+
+        let mut q_host = vec![0i8; rows * cols];
+        let mut s_host = vec![0.0f32; rows * blocks];
+        for v in &mut q_host {
+            *v = ((lcg_next(&mut rng) >> 56) as i8).clamp(-127, 127);
+        }
+        for s in &mut s_host {
+            *s = 0.002 + 0.01 * lcg_f32(&mut rng).abs();
+        }
+        // Duplicate row 77 into row 2990 to verify deterministic tie breaking.
+        for c in 0..cols {
+            q_host[2990 * cols + c] = q_host[77 * cols + c];
+        }
+        for b in 0..blocks {
+            s_host[2990 * blocks + b] = s_host[77 * blocks + b];
+        }
+
+        let q_dev = alloc_i8_from(&cuda, &q_host).unwrap();
+        let s_dev = cuda.alloc_from(&s_host).unwrap();
+        let screen = LmHeadScreen::pack_q8(&cuda, &q_dev, &s_dev, rows, blocks, cols).unwrap();
+
+        let mut x_host = vec![0.0f32; batch_rows * cols];
+        for r in 0..batch_rows {
+            if r == 0 {
+                // Force row 77 / 2990 exact tie at top for batch slot 0.
+                for c in 0..cols {
+                    x_host[c] = (q_host[77 * cols + c] as f32) * s_host[77 * blocks + c / 32];
+                }
+            } else {
+                for c in 0..cols {
+                    x_host[r * cols + c] = lcg_f32(&mut rng);
+                }
+            }
+        }
+        let x_dev = cuda.alloc_from(&x_host).unwrap();
+        let mut xq = cuda.alloc_i8(batch_rows * cols).unwrap();
+        let mut xs = cuda.alloc_f32(batch_rows * blocks).unwrap();
+        crate::quant_decode_quantize_x_batch(
+            &cuda, &mut xq, &mut xs, &x_dev, batch_rows, cols, blocks,
+        )
+        .unwrap();
+
+        let mut scores_scratch = cuda
+            .alloc_f32(screen.batch_scratch_elems(batch_rows))
+            .unwrap();
+
+        for top_k in [1024usize, 2048usize] {
+            let mut out_ids = cuda.alloc_i32(batch_rows * top_k).unwrap();
+            screen
+                .screen_batch_topk(
+                    &cuda,
+                    &xq,
+                    &xs,
+                    batch_rows,
+                    top_k,
+                    1.25,
+                    &mut scores_scratch,
+                    &mut out_ids,
+                )
+                .unwrap();
+            let mut got_ids = vec![0i32; batch_rows * top_k];
+            out_ids.download_i32(&cuda, &mut got_ids).unwrap();
+            let mut got_scores = vec![0.0f32; batch_rows * rows];
+            scores_scratch.download(&cuda, &mut got_scores).unwrap();
+
+            for r in 0..batch_rows {
+                let row_scores = &got_scores[r * rows..(r + 1) * rows];
+                let mut ranked: Vec<(usize, f32)> =
+                    row_scores.iter().copied().enumerate().collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let expected: Vec<i32> = ranked[..top_k].iter().map(|&(id, _)| id as i32).collect();
+                let got_row = &got_ids[r * top_k..(r + 1) * top_k];
+                assert_eq!(
+                    got_row,
+                    expected.as_slice(),
+                    "batch screen mismatch at row {r}, top_k={top_k}"
+                );
+            }
+            // Row 0 tie-break: 77 must precede 2990 at the very front.
+            assert_eq!(got_ids[0], 77);
+            let pos_2990 = got_ids[..top_k].iter().position(|&id| id == 2990).unwrap();
+            assert!(pos_2990 > 0);
+        }
+
+        // Verify exact dp4a argmax is inside the top-1024 screened candidates for every row.
+        let mut out_ids = cuda.alloc_i32(batch_rows * 1024).unwrap();
+        screen
+            .screen_batch_topk(
+                &cuda,
+                &xq,
+                &xs,
+                batch_rows,
+                1024,
+                1.0,
+                &mut scores_scratch,
+                &mut out_ids,
+            )
+            .unwrap();
+        let mut got_ids = vec![0i32; batch_rows * 1024];
+        out_ids.download_i32(&cuda, &mut got_ids).unwrap();
+        let mut y_ref = cuda.alloc_f32(rows).unwrap();
+        let mut ref_idx = cuda.alloc_i32(1).unwrap();
+        for r in 0..batch_rows {
+            let xq_r = cuda.alloc_i8(cols).unwrap();
+            let xs_r = cuda.alloc_f32(blocks).unwrap();
+            xq_r.copy_device_range(&cuda, &xq_r, 0, &xq, r * cols, cols)
+                .unwrap();
+            xs_r.copy_device_range(&cuda, &xs_r, 0, &xs, r * blocks, blocks)
+                .unwrap();
+            quant_decode_dp4a(
+                &cuda, &q_dev, &s_dev, &xq_r, &xs_r, &mut y_ref, rows, blocks, cols,
+            )
+            .unwrap();
+            argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
+            let mut rid = [0i32; 1];
+            ref_idx.download_i32(&cuda, &mut rid).unwrap();
+            assert!(
+                got_ids[r * 1024..(r + 1) * 1024].contains(&rid[0]),
+                "exact argmax {} missing from screened top-1024 at batch row {r}",
+                rid[0]
             );
         }
     }

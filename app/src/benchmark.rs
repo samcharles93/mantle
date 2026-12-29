@@ -193,6 +193,39 @@ pub struct BenchmarkArgs {
     )]
     pub mtp_steps: Option<usize>,
 
+    /// DSpark or sidecar draft MCF; enables speculative decoding against it
+    #[arg(
+        long = "draft-model",
+        env = "MANTLE_DRAFT_MODEL",
+        help_heading = "Acceleration"
+    )]
+    pub draft_model: Option<std::path::PathBuf>,
+
+    /// Draft block length; 0 uses the draft config's default
+    #[arg(
+        long = "draft-tokens",
+        default_value_t = 0,
+        help_heading = "Acceleration"
+    )]
+    pub draft_tokens: usize,
+
+    /// Also accept rejected DSpark draft tokens with at least this confidence
+    #[arg(
+        long = "draft-confidence",
+        default_value_t = 0.0,
+        help_heading = "Acceleration"
+    )]
+    pub draft_confidence: f64,
+
+    /// Where DFlash 2 selector codebooks are placed on CUDA (`auto`, `host`, or `device`)
+    #[arg(
+        long = "draft-codebook-placement",
+        value_enum,
+        default_value_t = crate::DraftCodebookPlacementArg::Auto,
+        help_heading = "Acceleration"
+    )]
+    pub draft_codebook_placement: crate::DraftCodebookPlacementArg,
+
     /// Hybrid verify-block rollback mode: auto, snapshot, or replay
     #[arg(
         long = "draft-verify-rollback",
@@ -231,9 +264,14 @@ impl BenchmarkArgs {
                     .into(),
             ));
         }
-        if self.mtp || self.mtp_steps.is_some() || self.loops.is_some() || self.specache.specache {
+        if self.mtp
+            || self.mtp_steps.is_some()
+            || self.draft_model.is_some()
+            || self.loops.is_some()
+            || self.specache.specache
+        {
             return Err(Usage(
-                "benchmark: --batch > 1 does not support --mtp, --mtp-steps, --loops or --specache"
+                "benchmark: --batch > 1 does not support --mtp, --mtp-steps, --draft-model, --loops or --specache"
                     .into(),
             ));
         }
@@ -488,6 +526,13 @@ fn specache_line(stats: &SpecacheTelemetry) -> String {
 
 /// Runs `mantle benchmark`.
 pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
+    crate::turn::validate_speculative_flags(
+        args.mtp,
+        args.mtp_steps,
+        args.draft_model.as_deref(),
+        0,
+        None,
+    )?;
     let batch_steps = args.batch_steps()?;
     args.prompt = args
         .prompt_pos
@@ -553,6 +598,9 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
             draft_verify_rollback: args.draft_verify_rollback,
+            draft_model: args.draft_model.as_deref(),
+            draft_tokens: args.draft_tokens,
+            draft_codebook_placement: args.draft_codebook_placement,
             specache,
             fp4_kv: args.cache_type == "fp4",
         },
@@ -692,6 +740,23 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
+                let mut generator = Generator::new(model, sampler, decoder, stop);
+                let (results, meta) =
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
+                (results, meta, resident_mib(), None)
+            } else if let Some(draft) = &args.draft_model {
+                if specache.is_some() {
+                    crate::style::notice(
+                        "--specache is not available with --draft-model; benchmarking without it",
+                    );
+                }
+                let model = mantle_engine::dspark::load_dspark_for_target(
+                    *instance,
+                    draft,
+                    &load_opts,
+                    args.draft_tokens,
+                    args.draft_confidence,
+                )?;
                 let mut generator = Generator::new(model, sampler, decoder, stop);
                 let (results, meta) =
                     bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
@@ -1065,6 +1130,12 @@ fn run_sigma_benchmark(
     }
     if args.mtp || args.mtp_steps.is_some() {
         return Err(Usage("benchmark: --mtp is not supported for Sigma checkpoints".into()).into());
+    }
+    if args.draft_model.is_some() {
+        return Err(Usage(
+            "benchmark: --draft-model is not supported for Sigma checkpoints".into(),
+        )
+        .into());
     }
     if args.specache.specache {
         return Err(
@@ -2053,5 +2124,30 @@ mod tests {
                 "SpeCache: proxy_steps=1280, LRU hit 84.2% (842/1000), H2D 12.50 MiB, host KV 64.00 MiB"
             );
         }
+    }
+
+    #[test]
+    fn benchmark_rejects_mtp_steps_without_mtp_and_sigma_draft_model() {
+        let mut args = parse(&["--mtp-steps", "4"]);
+        args.mtp = false;
+        args.mtp_steps = Some(4);
+        let err = run(args).expect_err("--mtp-steps without --mtp must fail");
+        assert!(err.to_string().contains("--mtp"), "{err}");
+
+        let mut sigma_args = parse(&["--draft-model", "draft.mcf"]);
+        sigma_args.mtp = false;
+        sigma_args.mtp_steps = None;
+        sigma_args.specache.specache = false;
+        let err = run_sigma_benchmark(
+            Path::new("sigma.mcf"),
+            &sigma_args,
+            0,
+            4096,
+            None,
+            &[],
+            None,
+        )
+        .expect_err("Sigma benchmark must reject --draft-model");
+        assert!(err.to_string().contains("--draft-model"), "{err}");
     }
 }

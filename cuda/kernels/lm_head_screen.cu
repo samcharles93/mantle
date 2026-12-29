@@ -1,3 +1,4 @@
+#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -29,6 +30,9 @@ namespace {
 constexpr int SCREEN_TILE_ROWS = 32;
 constexpr int SCREEN_K_PER_TILE = 4;
 constexpr int SCREEN_MAX_CAND = 128;
+constexpr int SCREEN_BATCH_MAX_ROWS = 16;
+constexpr int SCREEN_BATCH_MAX_TOPK = 2048;
+constexpr int SCREEN_BATCH_TILE_K = 512;
 constexpr float SCREEN_DELTA = 8.0f;
 constexpr float SCREEN_TOPK_DELTA = 12.0f;
 
@@ -695,6 +699,241 @@ lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
     *out_buf = (bi < 0x7fffffff) ? bi : 0;
 }
 
+__device__ __forceinline__ uint64_t screen_batch_pack_key(float score,
+                                                          int idx) {
+  if (isnan(score)) {
+    score = -INFINITY;
+  } else if (score == 0.0f) {
+    score = 0.0f;
+  }
+  const uint32_t bits = __float_as_uint(score);
+  const uint32_t mask = (bits & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+  const uint32_t ordered = bits ^ mask;
+  return (static_cast<uint64_t>(ordered) << 32) |
+         static_cast<uint64_t>(0xffffffffu - static_cast<uint32_t>(idx));
+}
+
+// Batched Stage 1: evaluates up to 16 activation rows against each 32-row 2-bit
+// proxy tile using a 512-col K-chunked shared buffer (10.5 KiB static shmem).
+__global__ void __launch_bounds__(128)
+lm_head_screen_batch_score_kernel(const uint4 *__restrict__ wq,
+                                  const uint32_t *__restrict__ sc,
+                                  const int8_t *__restrict__ xq,
+                                  const float *__restrict__ xs, int n_rows,
+                                  int cols, int batch_rows, float logit_scale,
+                                  float *__restrict__ scores_out) {
+  __shared__ int xi[SCREEN_BATCH_MAX_ROWS][SCREEN_BATCH_TILE_K / 4];
+  __shared__ float xdd[SCREEN_BATCH_MAX_ROWS][SCREEN_BATCH_TILE_K / 32];
+  __shared__ float xs_sum[SCREEN_BATCH_MAX_ROWS][SCREEN_BATCH_TILE_K / 32];
+  __shared__ float red[4][32];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int tile = blockIdx.x;
+  const int row = tile * SCREEN_TILE_ROWS + lane;
+  const int nb = cols >> 5;
+  const int nw4 = cols >> 6;
+
+  MANTLE_PDL_WAIT();
+
+  float acc[SCREEN_BATCH_MAX_ROWS];
+#pragma unroll
+  for (int r = 0; r < SCREEN_BATCH_MAX_ROWS; ++r)
+    acc[r] = 0.0f;
+
+  for (int k0 = 0; k0 < cols; k0 += SCREEN_BATCH_TILE_K) {
+    const int chunk_cols = min(SCREEN_BATCH_TILE_K, cols - k0);
+    const int chunk_ints = chunk_cols >> 2;
+    const int chunk_nb = chunk_cols >> 5;
+    const int chunk_nw4 = chunk_cols >> 6;
+
+    for (int r = 0; r < batch_rows; ++r) {
+      const int *xq_r =
+          reinterpret_cast<const int *>(xq + static_cast<size_t>(r) * cols + k0);
+      for (int i = tid; i < chunk_ints; i += 128)
+        xi[r][i] = __ldg(xq_r + i);
+    }
+    __syncthreads();
+
+    const int total_g = batch_rows * chunk_nb;
+    for (int idx = tid; idx < total_g; idx += 128) {
+      const int r = idx / chunk_nb;
+      const int g = idx - r * chunk_nb;
+      const int *q = &xi[r][g * 8];
+      int sum = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        sum = __dp4a(0x01010101, q[i], sum);
+      const float d8 =
+          __ldg(xs + static_cast<size_t>(r) * nb + (k0 >> 5) + g);
+      xdd[r][g] = d8;
+      xs_sum[r][g] = d8 * static_cast<float>(sum);
+    }
+    __syncthreads();
+
+    for (int w4_local = warp; w4_local < chunk_nw4; w4_local += 4) {
+      const int w4 = (k0 >> 6) + w4_local;
+      const size_t w_off = (static_cast<size_t>(tile) * nw4 + w4) * 32 + lane;
+      const uint4 w = __ldcs(wq + w_off);
+      const uint32_t s = __ldcs(sc + w_off);
+      const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+      for (int r = 0; r < batch_rows; ++r) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int g = 2 * w4_local + h;
+          int dot = 0;
+#pragma unroll
+          for (int c = 0; c < 2; ++c) {
+            const uint32_t v = ww[2 * h + c];
+            const int4 x0 =
+                *reinterpret_cast<const int4 *>(&xi[r][g * 8 + c * 4]);
+            dot = __dp4a(static_cast<int>(v & 0x03030303u), x0.x, dot);
+            dot = __dp4a(static_cast<int>((v >> 2) & 0x03030303u), x0.y, dot);
+            dot = __dp4a(static_cast<int>((v >> 4) & 0x03030303u), x0.z, dot);
+            dot = __dp4a(static_cast<int>((v >> 6) & 0x03030303u), x0.w, dot);
+          }
+          const unsigned short raw_s =
+              static_cast<unsigned short>(h ? (s >> 16) : (s & 0xffffu));
+          const float sg = __half2float(__ushort_as_half(raw_s));
+          acc[r] = fmaf(
+              sg,
+              fmaf(xdd[r][g], static_cast<float>(dot), -1.5f * xs_sum[r][g]),
+              acc[r]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  for (int r = 0; r < batch_rows; ++r) {
+    red[warp][lane] = acc[r];
+    __syncthreads();
+    if (warp == 0 && row < n_rows) {
+      const float val =
+          (red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane]) *
+          logit_scale;
+      scores_out[static_cast<size_t>(r) * n_rows + row] = val;
+    }
+    __syncthreads();
+  }
+}
+
+// Batched Stage 2: deterministic 8-pass radix select + bitonic sort for
+// top_k <= 2048 per batch row (~18 KiB static shmem).
+__global__ void __launch_bounds__(256)
+lm_head_screen_batch_topk_select_kernel(const float *__restrict__ scores,
+                                        int n_rows, int top_k,
+                                        int32_t *__restrict__ out_ids) {
+  using Scan = cub::BlockScan<int, 256>;
+  __shared__ typename Scan::TempStorage temp;
+  __shared__ int bins[256];
+  __shared__ uint64_t cutoff;
+  __shared__ int rank;
+  __shared__ float s_vals[SCREEN_BATCH_MAX_TOPK];
+  __shared__ int32_t s_ids[SCREEN_BATCH_MAX_TOPK];
+
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float *row_scores = scores + static_cast<size_t>(row) * n_rows;
+  int32_t *row_out = out_ids + static_cast<size_t>(row) * top_k;
+
+  MANTLE_PDL_WAIT();
+
+  if (n_rows <= top_k) {
+    for (int i = tid; i < n_rows; i += 256) {
+      s_vals[i] = __ldg(row_scores + i);
+      s_ids[i] = i;
+    }
+    __syncthreads();
+  } else {
+    if (tid == 0) {
+      cutoff = 0ull;
+      rank = top_k;
+    }
+    __syncthreads();
+
+    uint64_t mask = 0ull;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      bins[tid] = 0;
+      __syncthreads();
+      const uint64_t prefix = cutoff;
+      const int target = rank;
+      for (int i = tid; i < n_rows; i += 256) {
+        const uint64_t key = screen_batch_pack_key(__ldg(row_scores + i), i);
+        if ((key & mask) == prefix) {
+          atomicAdd(&bins[255 - static_cast<int>((key >> shift) & 255ull)], 1);
+        }
+      }
+      __syncthreads();
+      const int count = bins[tid];
+      int before = 0;
+      Scan(temp).ExclusiveSum(count, before);
+      if (before < target && target <= before + count) {
+        cutoff = prefix | (static_cast<uint64_t>(255 - tid) << shift);
+        rank = target - before;
+      }
+      mask |= 255ull << shift;
+      __syncthreads();
+    }
+
+    const uint64_t final_cutoff = cutoff;
+    int written = 0;
+    for (int base = 0; base < n_rows; base += 256) {
+      const int i = base + tid;
+      const float v = (i < n_rows) ? __ldg(row_scores + i) : -INFINITY;
+      const int take =
+          (i < n_rows && screen_batch_pack_key(v, i) >= final_cutoff) ? 1 : 0;
+      int offset = 0;
+      int total = 0;
+      Scan(temp).ExclusiveSum(take, offset, total);
+      if (take && (written + offset) < top_k) {
+        const int slot = written + offset;
+        s_vals[slot] = v;
+        s_ids[slot] = i;
+      }
+      written += total;
+      __syncthreads();
+    }
+  }
+
+  int n_pow2 = 1;
+  while (n_pow2 < top_k)
+    n_pow2 <<= 1;
+  for (int i = top_k + tid; i < n_pow2; i += 256) {
+    s_vals[i] = -INFINITY;
+    s_ids[i] = 0x7fffffff;
+  }
+  __syncthreads();
+
+  const int half = n_pow2 >> 1;
+  for (int size = 2; size <= n_pow2; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      for (int p = tid; p < half; p += 256) {
+        const int lo = p & (stride - 1);
+        const int hi = (p - lo) << 1;
+        const int i = hi | lo;
+        const int j = i | stride;
+        const bool dir_desc = ((i & size) == 0);
+        const uint64_t ki = screen_batch_pack_key(s_vals[i], s_ids[i]);
+        const uint64_t kj = screen_batch_pack_key(s_vals[j], s_ids[j]);
+        if (dir_desc ? (kj > ki) : (ki > kj)) {
+          const float tv = s_vals[i];
+          const int32_t ti = s_ids[i];
+          s_vals[i] = s_vals[j];
+          s_ids[i] = s_ids[j];
+          s_vals[j] = tv;
+          s_ids[j] = ti;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int i = tid; i < top_k; i += 256)
+    row_out[i] = s_ids[i];
+}
+
 static inline size_t score_smem_bytes(int cols) {
   const int nb = cols >> 5;
   return static_cast<size_t>(cols) + static_cast<size_t>(nb) * 2 * sizeof(float) +
@@ -941,6 +1180,31 @@ __host__ int mantleCudaLmHeadScreenTop1Bf16(const void *wq, const void *sc,
                        emit_topk, cand_scratch,
                        ScreenBf16Rescorer{weights, x, stride, cols}, out_buf,
                        stream);
+}
+
+__host__ int mantleCudaLmHeadScreenBatchTopk(
+    const void *wq, const void *sc, const int8_t *xq, const float *xs,
+    int n_rows, int cols, int batch_rows, int top_k, float logit_scale,
+    float *scores_scratch, int32_t *out_ids, cudaStream_t stream) {
+  if (!screen_shape_valid(n_rows, cols) || !wq || !sc || !xq || !xs ||
+      !scores_scratch || !out_ids || batch_rows <= 0 ||
+      batch_rows > SCREEN_BATCH_MAX_ROWS || top_k <= 0 ||
+      top_k > SCREEN_BATCH_MAX_TOPK || top_k > n_rows ||
+      !(logit_scale > 0.0f) || !isfinite(logit_scale))
+    return static_cast<int>(cudaErrorInvalidValue);
+  const int tiles = screen_tiles(n_rows);
+  cudaError_t err = mantle_launch_pdl(
+      stream, dim3(static_cast<unsigned>(tiles)), dim3(128), 0,
+      lm_head_screen_batch_score_kernel, reinterpret_cast<const uint4 *>(wq),
+      reinterpret_cast<const uint32_t *>(sc), xq, xs, n_rows, cols, batch_rows,
+      logit_scale, scores_scratch);
+  if (err != cudaSuccess)
+    return static_cast<int>(err);
+  err = mantle_launch_pdl(
+      stream, dim3(static_cast<unsigned>(batch_rows)), dim3(256), 0,
+      lm_head_screen_batch_topk_select_kernel,
+      static_cast<const float *>(scores_scratch), n_rows, top_k, out_ids);
+  return static_cast<int>(err);
 }
 
 } // extern "C"

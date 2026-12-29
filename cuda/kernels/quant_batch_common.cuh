@@ -2777,7 +2777,7 @@ static inline int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, 
     mantle_qb_record_profile_split(stream);
 
     if (!lo) {
-        if (n <= 4) {
+        if (n <= (FewFormat<WType>::kOk ? 4 : 8)) {
             return launchBatchSmallDp4a(W, W, xq, xsc, y, rows, n, blocksPerRow, stream);
         }
         if constexpr (FewFormat<WType>::kOk) {
@@ -2793,6 +2793,9 @@ static inline int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, 
                 }
             }
             if (fe != cudaErrorNotSupported) return fe;
+            if (n <= 8) {
+                return launchBatchSmallDp4a(W, W, xq, xsc, y, rows, n, blocksPerRow, stream);
+            }
         }
         // Select the smallest 32-multiple tile BN >= n (up to 192) to avoid
         // excessive padding, register pressure, and 1-CTA/SM shared-memory
@@ -2843,9 +2846,10 @@ static inline int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, 
 
 // Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` for any raw-packed
 // weight format supported by `quant_matmul_mma_hilo_kernel` (TC2, TC3, TQ, AQ4).
-// Uses `quant_matvec_small_batch_dp4a_kernel` for `n <= 4` and the 64-row (32
-// output-row) tensor-core tile kernel for `n >= 5`, optionally quantizing the
-// activated epilogue directly into `(outXq, outXsc)`.
+// Uses `quant_matvec_small_batch_dp4a_kernel` for `n <= 8` (or `n <= 4` when
+// `FewFormat<WType>::kOk`) and the 64-row (32 output-row) tensor-core tile
+// kernel above that, optionally quantizing the activated epilogue directly into
+// `(outXq, outXsc)`.
 template <typename WType>
 static inline int launchBatchGateUpActMMAHilo(
     WType W_gate,
@@ -2881,7 +2885,7 @@ static inline int launchBatchGateUpActMMAHilo(
 
     auto dispatch = [&](auto act_tag) -> int {
         constexpr int kAct = decltype(act_tag)::value;
-        if (n <= 4) {
+        if (n <= (FewFormat<WType>::kOk ? 4 : 8)) {
             const int e = launchBatchSmallDp4a<WType, kAct>(
                 W_gate, W_up, xq, xsc, y, rows, n, blocksPerRow, stream);
             if (e != cudaSuccess || outXq == nullptr) return e;

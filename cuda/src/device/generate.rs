@@ -16,6 +16,28 @@ struct DraftSetup {
     saved_qsa_tail: bool,
 }
 
+fn count_greedy_matches(
+    target_argmax: &[i32],
+    drafted: &[i32],
+    kind: &str,
+) -> Result<usize, String> {
+    let want = drafted.len() + 1;
+    if target_argmax.len() != want {
+        return Err(format!(
+            "cuda {kind}: verify argmax returned {} ids, want {want}",
+            target_argmax.len(),
+        ));
+    }
+    let mut k = 0usize;
+    while k < drafted.len() {
+        if target_argmax[k] != drafted[k] {
+            break;
+        }
+        k += 1;
+    }
+    Ok(k)
+}
+
 impl DeviceModel {
     fn take_reset_error(&mut self) -> Result<(), String> {
         match self.reset_error.take() {
@@ -199,6 +221,157 @@ impl DeviceModel {
         self.nextn_mtp = Some(nextn);
         res.map_err(|e| e.to_string())
     }
+
+    fn run_sidecar_draft(
+        &mut self,
+        anchor: i32,
+        n: usize,
+        sample_candidates: Option<&mut super::sidecar::SampleCandidateFn<'_>>,
+    ) -> Result<(Vec<i32>, Vec<u32>, usize), String> {
+        self.take_reset_error()?;
+        let anchor_u32 = token_id(anchor)?;
+        let pos = self.pos;
+        let room = self.room();
+        let unpadded_vocab_size = self.output_vocab_len();
+        let (Some(mut sidecar), Some(capture)) = (self.sidecar.take(), self.sidecar_capture.take())
+        else {
+            return Err("sidecar draft model not initialized".into());
+        };
+        let max_draft = sidecar.max_draft_tokens();
+        let draft_limit = self
+            .sidecar_draft_tokens
+            .unwrap_or(max_draft)
+            .min(max_draft);
+        let req_n = n.min(room).min(draft_limit);
+        if req_n == 0 {
+            self.sidecar = Some(sidecar);
+            self.sidecar_capture = Some(capture);
+            return Err("insufficient context room for sidecar draft".into());
+        }
+        let drafted_res = {
+            let DeviceModel {
+                cuda,
+                blas,
+                mma_terms,
+                int8_decode,
+                embedding,
+                resident_embedding,
+                embedding_norm,
+                looped,
+                output,
+                lm_head_screen,
+                dims,
+                embedding_multiplier,
+                mu_p_scale,
+                lm_head_multiplier,
+                final_logit_softcap,
+                rms_epsilon,
+                kv,
+                layers,
+                scratch,
+                ..
+            } = self;
+            let (gdn_states, gdn_boundaries, _) = Self::collect_sidecar_gdn_refs(layers, &capture);
+            let ctx = super::sidecar::SidecarTargetCtx {
+                cuda,
+                blas,
+                mma_terms: *mma_terms,
+                int8_decode: *int8_decode,
+                embedding,
+                resident_embedding: resident_embedding.as_ref(),
+                embedding_norm: embedding_norm
+                    .as_ref()
+                    .or_else(|| looped.as_deref().and_then(|l| l.embedding_norm_buf())),
+                output,
+                lm_head_screen: lm_head_screen.as_ref(),
+                target_hidden: dims.hidden,
+                embedding_multiplier: *embedding_multiplier,
+                mu_p_scale: *mu_p_scale,
+                lm_head_multiplier: *lm_head_multiplier,
+                final_logit_softcap: *final_logit_softcap,
+                rms_epsilon: *rms_epsilon,
+                unpadded_vocab_size,
+                kv_cache: kv,
+                gdn_states: &gdn_states,
+                gdn_boundaries: &gdn_boundaries,
+                target_pos: pos,
+            };
+            if let Some(sampler) = sample_candidates {
+                sidecar.draft_stochastic(&ctx, scratch, anchor_u32, req_n, sampler)
+            } else {
+                sidecar.draft_greedy(&ctx, scratch, anchor_u32, req_n)
+            }
+        };
+        self.sidecar = Some(sidecar);
+        self.sidecar_capture = Some(capture);
+        let drafted = drafted_res.map_err(|e| e.to_string())?;
+        let actual_n = drafted.len();
+        let mut batch_i32 = Vec::with_capacity(actual_n + 1);
+        batch_i32.push(anchor);
+        batch_i32.extend_from_slice(&drafted);
+        let batch_u32 = batch_i32
+            .iter()
+            .copied()
+            .map(token_id)
+            .collect::<Result<Vec<u32>, String>>()?;
+        self.last_sidecar_drafted = Some(actual_n);
+        Ok((batch_i32, batch_u32, actual_n))
+    }
+
+    fn truncate_sidecar_hybrid(&mut self, pos: usize) -> Result<(), DeviceError> {
+        let commit = self.last_sidecar_commit.take();
+        if let Some(commit) = commit
+            && self.pos == commit.end
+            && pos >= commit.start
+            && pos < commit.end
+        {
+            let keep_len = pos - commit.start;
+            let replay_ok = if let Some(ckpt) = commit.host_ckpt.as_ref() {
+                self.restore_snapshot(ckpt)?;
+                true
+            } else if commit.has_vds
+                && self
+                    .verify_device_state
+                    .as_ref()
+                    .is_some_and(|s| s.pos == commit.start)
+            {
+                if let Some(state) = self.verify_device_state.as_mut() {
+                    state.valid = true;
+                }
+                self.restore_verify_device_state(None)?;
+                let hidden = self.dims.hidden;
+                if let Some(cap) = self.sidecar_capture.as_mut() {
+                    for ring in &mut cap.gdn_boundaries {
+                        ring.restore_prev(&self.cuda, hidden)?;
+                    }
+                }
+                if let Some(sc) = self.sidecar.as_deref_mut() {
+                    if commit.start == 0 {
+                        sc.reset(&self.cuda)?;
+                    } else {
+                        sc.truncate(&self.cuda, commit.start)?;
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            if replay_ok {
+                if keep_len == 1 {
+                    self.forward_token(commit.tokens[0])?;
+                } else if keep_len > 1 {
+                    self.prefill(&commit.tokens[..keep_len])?;
+                }
+                return Ok(());
+            }
+        }
+        if self.rewind_to(pos) != Some(pos) {
+            return Err(super::unsupported(format!(
+                "sidecar truncate to {pos} failed"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Model for DeviceModel {
@@ -331,7 +504,8 @@ impl Model for DeviceModel {
     }
 
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
-        if self.mtp.as_deref().is_some_and(|m| m.is_enabled())
+        if self.has_sidecar()
+            || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
             || self.nextn_mtp.as_deref().is_some_and(|m| m.is_enabled())
         {
             Some(self)
@@ -389,9 +563,18 @@ impl Model for DeviceModel {
 impl SpeculativeDraft for DeviceModel {
     fn speculator(&self) -> Speculator {
         let tokens = self
-            .mtp
+            .sidecar
             .as_deref()
-            .map(super::mtp::DeviceTapDrafter::draft_tokens)
+            .map(|sc| {
+                self.sidecar_draft_tokens
+                    .unwrap_or_else(|| sc.max_draft_tokens())
+                    .min(sc.max_draft_tokens())
+            })
+            .or_else(|| {
+                self.mtp
+                    .as_deref()
+                    .map(super::mtp::DeviceTapDrafter::draft_tokens)
+            })
             .or_else(|| {
                 self.nextn_mtp
                     .as_deref()
@@ -405,7 +588,11 @@ impl SpeculativeDraft for DeviceModel {
     }
 
     fn min_draft_tokens(&self) -> usize {
-        if self.nextn_mtp.is_some() { 1 } else { 2 }
+        if self.has_sidecar() || self.nextn_mtp.is_some() {
+            1
+        } else {
+            2
+        }
     }
 
     fn room(&self) -> usize {
@@ -427,6 +614,10 @@ impl SpeculativeDraft for DeviceModel {
                 }
             } else if !self.has_non_kv_state() && !self.has_wrapped_cache() {
                 self.rewind_kv_only(pos);
+            } else if self.has_sidecar()
+                && let Err(err) = self.truncate_sidecar_hybrid(pos)
+            {
+                self.reset_error = self.reset_error.take().or(Some(err));
             }
             self.checkpoints.retain(|c| c.pos <= pos);
         }
@@ -436,6 +627,17 @@ impl SpeculativeDraft for DeviceModel {
         if let Some(nextn) = self.nextn_mtp.as_deref_mut() {
             let _ = nextn.truncate(&self.cuda, pos.saturating_sub(1), false);
         }
+        if let Some(sc) = self.sidecar.as_deref_mut()
+            && self.reset_error.is_none()
+            && let Err(err) = sc.truncate(&self.cuda, pos)
+        {
+            self.reset_error = Some(err);
+        }
+        self.last_sidecar_drafted = None;
+    }
+
+    fn last_round_drafted(&self) -> Option<usize> {
+        self.last_sidecar_drafted
     }
 
     fn speculate(
@@ -444,6 +646,29 @@ impl SpeculativeDraft for DeviceModel {
         n: usize,
         oracle: &mut dyn SpeculateOracle,
     ) -> Result<(Vec<i32>, SpeculateNext), String> {
+        if self.has_sidecar() {
+            let (batch_i32, batch_u32, actual_n) = if oracle.needs_draft_logits() {
+                let mut sampler = |cands: &[(usize, f32)]| oracle.sample_draft_candidates(cands);
+                self.run_sidecar_draft(anchor, n, Some(&mut sampler))?
+            } else {
+                self.run_sidecar_draft(anchor, n, None)?
+            };
+            let rows = self
+                .run_verify_block(&batch_u32)
+                .map_err(|e| e.to_string())?;
+            if rows.len() != actual_n + 1 {
+                return Err(format!(
+                    "cuda sidecar: verify returned {} rows, want {}",
+                    rows.len(),
+                    actual_n + 1
+                ));
+            }
+            let (k, next) = accept_block(&rows, &batch_i32[1..=actual_n], &[], oracle);
+            let accepted_count = k + 1;
+            self.commit_block(accepted_count)
+                .map_err(|e| e.to_string())?;
+            return Ok((batch_i32[..accepted_count].to_vec(), next));
+        }
         if self.nextn_mtp.is_some() {
             let setup = if oracle.needs_draft_logits() {
                 let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
@@ -501,26 +726,31 @@ impl SpeculativeDraft for DeviceModel {
         anchor: i32,
         n: usize,
     ) -> Option<Result<(Vec<i32>, i32), String>> {
+        if self.has_sidecar() {
+            return Some((|| {
+                let (batch_i32, batch_u32, actual_n) = self.run_sidecar_draft(anchor, n, None)?;
+                let target_argmax = self
+                    .run_verify_block_argmax(&batch_u32)
+                    .map_err(|e| e.to_string())?;
+                let k = count_greedy_matches(&target_argmax, &batch_i32[1..=actual_n], "sidecar")?;
+                let accepted_count = k + 1;
+                let next_tok = target_argmax[k];
+                self.commit_block(accepted_count)
+                    .map_err(|e| e.to_string())?;
+                Ok((batch_i32[..accepted_count].to_vec(), next_tok))
+            })());
+        }
         if self.nextn_mtp.is_some() {
             return Some((|| {
                 let setup = self.run_nextn_draft(anchor, n, None)?;
                 let target_argmax = self
                     .run_verify_block_capturing_streams_argmax(&setup.batch_u32)
                     .map_err(|e| e.to_string())?;
-                if target_argmax.len() != setup.n + 1 {
-                    return Err(format!(
-                        "cuda nextn_mtp: verify argmax returned {} ids, want {}",
-                        target_argmax.len(),
-                        setup.n + 1
-                    ));
-                }
-                let mut k = 0usize;
-                while k < setup.n {
-                    if target_argmax[k] != setup.batch_i32[k + 1] {
-                        break;
-                    }
-                    k += 1;
-                }
+                let k = count_greedy_matches(
+                    &target_argmax,
+                    &setup.batch_i32[1..=setup.n],
+                    "nextn_mtp",
+                )?;
                 let accepted_count = k + 1;
                 let next_tok = target_argmax[k];
                 self.commit_block(accepted_count)
@@ -535,20 +765,7 @@ impl SpeculativeDraft for DeviceModel {
             let target_argmax = self
                 .verify_tokens_looped_argmax(&setup.batch_u32)
                 .map_err(|e| e.to_string())?;
-            if target_argmax.len() != setup.n + 1 {
-                return Err(format!(
-                    "cuda mtp: verify argmax returned {} ids, want {}",
-                    target_argmax.len(),
-                    setup.n + 1
-                ));
-            }
-            let mut k = 0usize;
-            while k < setup.n {
-                if target_argmax[k] != setup.batch_i32[k + 1] {
-                    break;
-                }
-                k += 1;
-            }
+            let k = count_greedy_matches(&target_argmax, &setup.batch_i32[1..=setup.n], "mtp")?;
             let accepted_count = k + 1;
             let next_tok = target_argmax[k];
             self.rollback_verify_looped(accepted_count)

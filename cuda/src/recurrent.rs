@@ -2795,6 +2795,160 @@ mod tests {
     }
 
     #[test]
+    fn deltanet_prefill_small_batch_snaps_match_step_by_step() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+
+        let (hkd, hvd, n_vh, n_kh, group_size) = (128usize, 128usize, 4usize, 2usize, 2usize);
+        let scale = 1.0f32 / (hkd as f32).sqrt();
+        let key_dim = n_kh * hkd;
+        let value_dim = n_vh * hvd;
+        let conv_dim = 2 * key_dim + value_dim;
+        let state_len = n_vh * hkd * hvd;
+
+        for n_steps in [6usize, 16usize] {
+            let init_state = synth_vec(state_len, 19 + n_steps, 0.015);
+            let a_log: Vec<f32> = (0..n_vh).map(|h| -1.4 + 0.35 * (h as f32)).collect();
+            let dt_bias: Vec<f32> = (0..n_vh).map(|h| -0.25 + 0.2 * (h as f32)).collect();
+            let delta_a = synth_vec(n_steps * n_vh, 3 + n_steps, 0.25);
+            let delta_b = synth_vec(n_steps * n_vh, 7 + n_steps, 0.2);
+            let conv_out = synth_vec(n_steps * conv_dim, 13 + n_steps, 0.03);
+
+            let d_conv = cuda.alloc_from(&conv_out).expect("conv_out");
+            let d_a_log = cuda.alloc_from(&a_log).expect("a_log");
+            let d_da = cuda.alloc_from(&delta_a).expect("delta_a");
+            let d_db = cuda.alloc_from(&delta_b).expect("delta_b");
+            let d_dt = cuda.alloc_from(&dt_bias).expect("dt_bias");
+
+            let mut d_state = cuda.alloc_from(&init_state).expect("state");
+            let mut d_out = cuda.alloc_f32(n_steps * value_dim).expect("out");
+            deltanet_prefill_batch(
+                &cuda,
+                &mut d_state,
+                &d_conv,
+                &d_a_log,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut d_out,
+                scale,
+                n_steps,
+                hkd,
+                hvd,
+                n_vh,
+                n_kh,
+                group_size,
+            )
+            .expect("deltanet_prefill_batch");
+
+            let mut d_snap_state = cuda.alloc_from(&init_state).expect("snap_state");
+            let mut d_snap_out = cuda.alloc_f32(n_steps * value_dim).expect("snap_out");
+            let mut d_snaps = cuda.alloc_f32(n_steps * state_len).expect("snaps");
+            deltanet_prefill_batch_snaps(
+                &cuda,
+                &mut d_snap_state,
+                &d_conv,
+                &d_a_log,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut d_snap_out,
+                &mut d_snaps,
+                scale,
+                n_steps,
+                hkd,
+                hvd,
+                n_vh,
+                n_kh,
+                group_size,
+            )
+            .expect("deltanet_prefill_batch_snaps");
+
+            let mut out = vec![0.0f32; n_steps * value_dim];
+            let mut snap_out = vec![0.0f32; n_steps * value_dim];
+            let mut state = vec![0.0f32; state_len];
+            let mut snap_state = vec![0.0f32; state_len];
+            let mut snaps = vec![0.0f32; n_steps * state_len];
+            d_out.download(&cuda, &mut out).expect("dl out");
+            d_snap_out
+                .download(&cuda, &mut snap_out)
+                .expect("dl snap_out");
+            d_state.download(&cuda, &mut state).expect("dl state");
+            d_snap_state
+                .download(&cuda, &mut snap_state)
+                .expect("dl snap_state");
+            d_snaps.download(&cuda, &mut snaps).expect("dl snaps");
+
+            assert_eq!(
+                out, snap_out,
+                "n={n_steps} snaps output must be bit-identical"
+            );
+            assert_eq!(
+                state, snap_state,
+                "n={n_steps} snaps final state must be bit-identical"
+            );
+            assert_eq!(
+                &snaps[(n_steps - 1) * state_len..],
+                &snap_state[..],
+                "n={n_steps} last snapshot must match final state bit-for-bit"
+            );
+
+            // Compare each step's output and snapshot against the n=1 step-by-step path.
+            let mut d_step_state = cuda.alloc_from(&init_state).expect("step_state");
+            let mut d_step_out = cuda.alloc_f32(value_dim).expect("step_out");
+            for t in 0..n_steps {
+                let d_row = cuda
+                    .alloc_from(&conv_out[t * conv_dim..(t + 1) * conv_dim])
+                    .expect("row");
+                let d_ra = cuda
+                    .alloc_from(&delta_a[t * n_vh..(t + 1) * n_vh])
+                    .expect("ra");
+                let d_rb = cuda
+                    .alloc_from(&delta_b[t * n_vh..(t + 1) * n_vh])
+                    .expect("rb");
+                deltanet_prefill_batch(
+                    &cuda,
+                    &mut d_step_state,
+                    &d_row,
+                    &d_a_log,
+                    &d_ra,
+                    &d_rb,
+                    &d_dt,
+                    &mut d_step_out,
+                    scale,
+                    1,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    n_kh,
+                    group_size,
+                )
+                .expect("n=1 step");
+                let mut step_out = vec![0.0f32; value_dim];
+                let mut step_state = vec![0.0f32; state_len];
+                d_step_out
+                    .download(&cuda, &mut step_out)
+                    .expect("dl step_out");
+                d_step_state
+                    .download(&cuda, &mut step_state)
+                    .expect("dl step_state");
+                assert!(
+                    max_abs_diff(&out[t * value_dim..(t + 1) * value_dim], &step_out) < 1e-5,
+                    "n={n_steps} step {t} output mismatch"
+                );
+                assert!(
+                    max_abs_diff(&snaps[t * state_len..(t + 1) * state_len], &step_state) < 1e-5,
+                    "n={n_steps} step {t} snapshot mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn deltanet_conv_silu_n1_klen4_matches_batched_loop() {
         let _gpu = gpu_lock();
         let cuda = match Cuda::new() {

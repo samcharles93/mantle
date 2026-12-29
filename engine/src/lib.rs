@@ -10,6 +10,9 @@ pub use mantle_ops::{MAX_TOP_K, RouterScore, select_routed_experts};
 /// Architecture config and derived tensor roles, re-exported so the app crate
 /// can classify tensors without depending on `mantle-model`.
 pub use mantle_model::mistral5::params_to_config;
+pub use mantle_model::sidecar::{
+    DFlash2Config, DSpine2Config, GdnReaderMode, SidecarArch, SidecarConfig, parse_sidecar_config,
+};
 pub use mantle_model::{
     ArchSpec, HFConfig, RoleAction, TensorClassification, TensorRole, classify_tensor_role_shape,
     detect_arch, load_hf_config_bytes, parse_role,
@@ -18,8 +21,10 @@ pub use mantle_model::{
 pub mod audio;
 pub mod batch_decode;
 pub mod d1;
+pub mod dflash2;
 pub mod diffusion;
 pub mod dspark;
+pub mod dspine2;
 pub mod forward;
 pub mod generate;
 pub mod inkling;

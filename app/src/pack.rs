@@ -30,6 +30,8 @@ const MODEL_INFO_VERSION: u32 = 1;
 const CHUNK: usize = 1 << 20;
 /// `MANTLE_PACK_OUT_DIR`: where a defaulted output path goes.
 const PACK_OUT_DIR_ENV: &str = "MANTLE_PACK_OUT_DIR";
+/// Optional sidecar/quantizer manifest preserved verbatim in `AuxData`.
+const PACKED_QUANT_CONFIG_ENTRY_NAME: &str = "packed_quant_config.json";
 
 /// Arguments for `mantle pack`.
 #[derive(Args, Debug)]
@@ -470,20 +472,10 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     };
     eprintln!("pack: wrote tensor index with {} records", records.len());
     let mut extra_aux = Vec::new();
-    let calibration_path = opts.input_dir.join(CALIBRATION_ENTRY_NAME);
-    if calibration_path.is_file() {
-        let payload = fs::read(&calibration_path)?;
-        serde_json::from_slice::<serde_json::Value>(&payload)
-            .map_err(|e| PackError(format!("mcf: invalid {CALIBRATION_ENTRY_NAME}: {e}")))?;
-        eprintln!(
-            "pack: embedded {CALIBRATION_ENTRY_NAME} ({} bytes) in AuxData",
-            payload.len()
-        );
-        extra_aux.push(AuxEntryRecord {
-            name: CALIBRATION_ENTRY_NAME.to_string(),
-            kind: AuxKind::Json,
-            payload,
-        });
+    for entry_name in [CALIBRATION_ENTRY_NAME, PACKED_QUANT_CONFIG_ENTRY_NAME] {
+        if let Some(entry) = maybe_read_json_aux(&opts.input_dir, entry_name)? {
+            extra_aux.push(entry);
+        }
     }
     let provenance = Provenance {
         source_repo: opts.source_repo.clone(),
@@ -1003,6 +995,22 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, PackError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn maybe_read_json_aux(dir: &Path, name: &str) -> Result<Option<AuxEntryRecord>, PackError> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let payload = fs::read(&path)?;
+    serde_json::from_slice::<serde_json::Value>(&payload)
+        .map_err(|e| PackError(format!("mcf: invalid {name}: {e}")))?;
+    eprintln!("pack: embedded {name} ({} bytes) in AuxData", payload.len());
+    Ok(Some(AuxEntryRecord {
+        name: name.to_string(),
+        kind: AuxKind::Json,
+        payload,
+    }))
 }
 
 fn resolve_in(
@@ -3338,6 +3346,212 @@ mod tests {
                 assert_eq!(vp_dec[c], want, "aq4m-32 r{r} c{c}");
             }
         }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dflash2_draft_model_fractional_q4_packs_to_aq4_256() {
+        let dir = std::env::temp_dir().join(format!("mantle-dflash2-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f16_bytes =
+            |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| bf16_from_f32(v).to_le_bytes())
+                .collect()
+        };
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let rows = 4usize;
+        let cols = 256usize;
+        let packed: Vec<u8> = (0..rows * (cols / 2))
+            .map(|i| (((i * 5 + 1) % 16) as u8) | ((((i * 3 + 7) % 16) as u8) << 4))
+            .collect();
+        let scales: Vec<u16> = (0..rows)
+            .map(|r| float32_to_fp16(0.25 + 0.125 * r as f32))
+            .collect();
+        let offsets: Vec<u16> = (0..rows)
+            .map(|r| float32_to_fp16(-7.5 + 0.25 * r as f32))
+            .collect();
+
+        let mut owned: Vec<(String, &'static str, Vec<u64>, Vec<u8>)> = Vec::new();
+        for prefix in [
+            "fc",
+            "layers.0.self_attn.q_proj",
+            "candidate_selector.hidden_projection",
+        ] {
+            owned.push((
+                format!("{prefix}.weight_packed"),
+                "U8",
+                vec![rows as u64, (cols / 2) as u64],
+                packed.clone(),
+            ));
+            owned.push((
+                format!("{prefix}.weight_scale"),
+                "F16",
+                vec![rows as u64, 1],
+                f16_bytes(&scales),
+            ));
+            owned.push((
+                format!("{prefix}.weight_offset"),
+                "F16",
+                vec![rows as u64, 1],
+                f16_bytes(&offsets),
+            ));
+        }
+        owned.push((
+            "hidden_norm.weight".to_string(),
+            "BF16",
+            vec![cols as u64],
+            bf16_bytes(&vec![1.0f32; cols]),
+        ));
+        owned.push((
+            "norm.weight".to_string(),
+            "BF16",
+            vec![cols as u64],
+            bf16_bytes(&vec![1.0f32; cols]),
+        ));
+        owned.push((
+            "layers.0.attention_conv.base_kernel".to_string(),
+            "F32",
+            vec![2, 2, cols as u64],
+            f32_bytes(&vec![0.5f32; 4 * cols]),
+        ));
+        owned.push((
+            "candidate_selector.predecessor_codebook".to_string(),
+            "BF16",
+            vec![16, 8],
+            bf16_bytes(&vec![0.25f32; 16 * 8]),
+        ));
+        owned.push((
+            "candidate_selector.successor_codebook".to_string(),
+            "BF16",
+            vec![16, 8],
+            bf16_bytes(&vec![-0.25f32; 16 * 8]),
+        ));
+        let tensors: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned
+            .iter()
+            .map(|(n, dt, sh, bytes)| (n.as_str(), *dt, sh.clone(), bytes.clone()))
+            .collect();
+
+        write_st(&dir.join("model.safetensors"), &tensors);
+        let cfg_json = br#"{
+  "architectures": ["DFlash2DraftModel"],
+  "model_type": "dflash2",
+  "hidden_size": 256,
+  "vocab_size": 16,
+  "draft_vocab_size": 16,
+  "max_position_embeddings": 1024,
+  "num_hidden_layers": 1,
+  "intermediate_size": 512,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-6,
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 128,
+  "block_size": 16,
+  "mask_token_id": 0,
+  "dflash_config": {
+    "block_size": 16,
+    "target_layer_ids": [1, 3, 5, 7],
+    "mask_token_id": 0,
+    "attention_mode": "zero_kv",
+    "conv_kernel_size": 2,
+    "conv_group_size": 128,
+    "selector_rank": 8,
+    "selector_top_k": 4
+  }
+}"#;
+        fs::write(dir.join("config.json"), cfg_json).unwrap();
+        let pqc_json = br#"{"quant_method":"fractional_q4","group_size":256}"#;
+        fs::write(dir.join("packed_quant_config.json"), pqc_json).unwrap();
+
+        let out = dir.join("dflash2.mcf");
+        pack(&PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.join("model.safetensors"),
+            output: out.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: None,
+            split_size: None,
+        })
+        .expect("pack dflash2 fractional_q4");
+
+        let mf = mantle_engine::model::ModelFile::map(&out).expect("map");
+        assert_eq!(mf.tensor_count(), 8);
+        for weight_name in [
+            "fc.weight",
+            "layers.0.self_attn.q_proj.weight",
+            "candidate_selector.hidden_projection.weight",
+        ] {
+            let t = mf.tensor(weight_name).expect(weight_name);
+            assert_eq!(t.dtype, aq_dtype(AqForm::Offset));
+            assert_eq!(t.shape, vec![rows, cols]);
+        }
+        assert!(mf.tensor("fc.weight_packed").is_none());
+        assert!(mf.tensor("fc.weight_scale").is_none());
+        assert!(mf.tensor("fc.weight_offset").is_none());
+        assert_eq!(
+            mf.tensor("layers.0.attention_conv.base_kernel")
+                .unwrap()
+                .dtype,
+            DType::F32
+        );
+        assert_eq!(
+            mf.tensor("candidate_selector.predecessor_codebook")
+                .unwrap()
+                .dtype,
+            DType::BF16
+        );
+
+        let fc_raw = mf.bytes("fc.weight").unwrap();
+        let fc_layout =
+            mcf::aq_payload_layout_for(&[rows as u64, cols as u64], aq_dtype(AqForm::Offset))
+                .unwrap();
+        let mut decoded = vec![0.0f32; cols];
+        for r in 0..rows {
+            mcf::decode_aq_row(fc_raw, &fc_layout, r, &mut decoded).unwrap();
+            let s = fp16_to_f32(scales[r]);
+            let o = fp16_to_f32(offsets[r]);
+            for c in 0..cols {
+                let byte = packed[r * (cols / 2) + c / 2];
+                let q = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let want = (f32::from(q) + o) * s;
+                assert_eq!(decoded[c], want, "dflash2 aq4-256 r{r} c{c}");
+            }
+        }
+
+        let hf_bytes = mf
+            .section_bytes(SectionType::HF_CONFIG_JSON)
+            .expect("hf config");
+        let parsed = mantle_engine::parse_sidecar_config(hf_bytes)
+            .expect("parse sidecar config")
+            .expect("dflash2 config");
+        let mantle_engine::SidecarConfig::DFlash2(df) = parsed else {
+            panic!("expected DFlash2 config");
+        };
+        assert_eq!(df.block_size, 16);
+
+        let mcf_file = mcf::File::open(&out).expect("open mcf");
+        let aux_pqc = mcf::read_aux_entry_bytes(&mcf_file, "packed_quant_config.json")
+            .expect("read aux")
+            .expect("packed_quant_config.json preserved");
+        assert_eq!(aux_pqc, pqc_json);
 
         fs::remove_dir_all(&dir).ok();
     }

@@ -16,6 +16,8 @@ mod aq;
 mod attn;
 mod blas;
 mod device;
+mod dflash_ops;
+mod dspine_ops;
 mod elementwise;
 mod ffi;
 mod fused;
@@ -33,6 +35,7 @@ mod recurrent;
 #[cfg(test)]
 mod residual_timing;
 mod screen;
+mod sidecar_conv;
 mod sigma;
 mod specache;
 mod streams;
@@ -42,6 +45,8 @@ pub use aq::*;
 pub use attn::*;
 pub use blas::*;
 pub use device::*;
+pub use dflash_ops::*;
+pub use dspine_ops::*;
 pub use elementwise::*;
 pub use fused::*;
 pub use latent_loop::*;
@@ -53,6 +58,7 @@ pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use qsa::*;
 pub use recurrent::*;
 pub use screen::*;
+pub use sidecar_conv::*;
 pub use sigma::*;
 pub use specache::*;
 pub use streams::*;
@@ -1079,7 +1085,9 @@ impl DeviceBuffer {
     /// Returns an error unless the buffer is `f32` and `out.len()` equals
     /// [`DeviceBuffer::len`].
     pub fn download(&self, cuda: &Cuda, out: &mut [f32]) -> Result<(), CudaError> {
-        let pointer = self.typed_ptr(DType::F32, "cudaMemcpyAsync (D2H)")?;
+        const OP: &str = "cudaMemcpyAsync (D2H)";
+        self.check_host_len(out.len(), OP)?;
+        let pointer = self.typed_ptr(DType::F32, OP)?;
         self.copy_from_device(cuda, pointer, out.as_mut_ptr().cast())
     }
 

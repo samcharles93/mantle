@@ -164,8 +164,15 @@ impl DeviceModel {
         let blas = Blas::new(&cuda)?;
         let (free_after_blas, _) = cuda.mem_info()?;
         let blas_bytes = free_before.saturating_sub(free_after_blas);
-        let budget = options.vram_budget.unwrap_or(free_after_blas);
-        let reported_budget = options.vram_budget.unwrap_or(free_before);
+        let sidecar_reserve = options.sidecar_vram_reserve;
+        let budget = options
+            .vram_budget
+            .unwrap_or(free_after_blas)
+            .saturating_sub(sidecar_reserve);
+        let reported_budget = options
+            .vram_budget
+            .unwrap_or(free_before)
+            .saturating_sub(sidecar_reserve);
         let resolved_specache = resolve_auto_qsa_specache(
             &instance,
             options,
@@ -558,10 +565,12 @@ impl DeviceModel {
             optional_kv_footprint
                 .saturating_add(FIT_HEADROOM.max(pool_prefill_reserve))
                 .saturating_add(32 << 20)
+                .saturating_add(sidecar_reserve)
         } else {
             optional_kv_footprint
                 .saturating_add(pool_prefill_reserve)
                 .saturating_add(32 << 20)
+                .saturating_add(sidecar_reserve)
         };
         let vision_screen_reserve = if options.vram_budget.is_none() {
             screen_plan_bytes_pre.saturating_add(if options.fit_context.is_none() {
@@ -814,6 +823,7 @@ impl DeviceModel {
         // cuBLAS handle and allocator granularity.
         let (free_now, _) = cuda.mem_info()?;
         let actual_resident_bytes = free_before.saturating_sub(free_now);
+        let free_now_eff = free_now.saturating_sub(sidecar_reserve);
         // The budget caps the plan. The device is held to what it reports now.
         let planned_room = budget.saturating_sub(fixed);
         let planned_cost = |context: usize| {
@@ -869,7 +879,7 @@ impl DeviceModel {
                 );
                 let by_device = largest_context_within(
                     requested,
-                    free_now
+                    free_now_eff
                         .saturating_sub(FIT_HEADROOM)
                         .saturating_sub(screen_plan_bytes),
                     measured_cost,
@@ -893,7 +903,7 @@ impl DeviceModel {
             );
             let by_device = largest_context_within(
                 requested,
-                free_now
+                free_now_eff
                     .saturating_sub(FIT_HEADROOM)
                     .saturating_sub(screen_reserve),
                 measured_cost,
@@ -904,11 +914,11 @@ impl DeviceModel {
                 .filter(|&context| context >= floor.min(requested));
             let Some(context) = fitted else {
                 let reported_free =
-                    reported_budget.min(actual_resident_bytes.saturating_add(free_now));
+                    reported_budget.min(actual_resident_bytes.saturating_add(free_now_eff));
                 let reported_weights =
                     planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes));
                 let floor_kv_reported = if floor_kv.saturating_add(FIT_HEADROOM) > planned_room
-                    || floor_kv.saturating_add(FIT_HEADROOM) > free_now
+                    || floor_kv.saturating_add(FIT_HEADROOM) > free_now_eff
                 {
                     floor_kv
                 } else {
@@ -925,12 +935,12 @@ impl DeviceModel {
             }
             context
         } else {
-            if requested_kv > planned_room || requested_footprint > free_now {
+            if requested_kv > planned_room || requested_footprint > free_now_eff {
                 let reported_free =
-                    reported_budget.min(actual_resident_bytes.saturating_add(free_now));
+                    reported_budget.min(actual_resident_bytes.saturating_add(free_now_eff));
                 let reported_weights =
                     planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes));
-                let kv_reported = if requested_kv > planned_room || requested_kv > free_now {
+                let kv_reported = if requested_kv > planned_room || requested_kv > free_now_eff {
                     requested_kv
                 } else {
                     requested_footprint
@@ -1080,7 +1090,11 @@ impl DeviceModel {
             }
         }
         let (free_before_engram, _) = cuda.mem_info()?;
-        attach_engram_vram_caches(&cuda, &mut layers, free_before_engram);
+        attach_engram_vram_caches(
+            &cuda,
+            &mut layers,
+            free_before_engram.saturating_sub(sidecar_reserve),
+        );
         let config = &instance.config;
         let lm_head_screen = if screen_plan_bytes > 0 {
             build_lm_head_screen_if_fits(
@@ -1089,7 +1103,11 @@ impl DeviceModel {
                 output_vocab_len,
                 options.int8_decode,
                 config.lm_head_multiplier,
-                options.vram_budget.map(|b| b.saturating_sub(total_needed)),
+                options.vram_budget.map(|b| {
+                    b.saturating_sub(sidecar_reserve)
+                        .saturating_sub(total_needed)
+                }),
+                sidecar_reserve,
             )?
         } else {
             None
@@ -1182,6 +1200,12 @@ impl DeviceModel {
             mistral5: mistral5_state,
             mtp: mtp_state,
             nextn_mtp: nextn_state,
+            sidecar: None,
+            sidecar_capture: None,
+            sidecar_draft_tokens: None,
+            last_sidecar_drafted: None,
+            preserve_sidecar_verify: false,
+            last_sidecar_commit: None,
             output,
             lm_head_screen,
             head_input,
@@ -1371,6 +1395,7 @@ fn build_lm_head_screen_if_fits(
     mode: Int8Decode,
     lm_head_multiplier: f32,
     budget_remaining: Option<usize>,
+    sidecar_reserve: usize,
 ) -> Result<Option<LmHeadScreen>, DeviceError> {
     let total_bytes =
         planned_lm_head_screen_bytes(output, output_vocab_len, mode, lm_head_multiplier);
@@ -1385,7 +1410,11 @@ fn build_lm_head_screen_if_fits(
         return Ok(None);
     }
     let (free_vram, _) = cuda.mem_info()?;
-    if free_vram < total_bytes.saturating_add(LM_HEAD_SCREEN_HEADROOM) {
+    if free_vram
+        < total_bytes
+            .saturating_add(LM_HEAD_SCREEN_HEADROOM)
+            .saturating_add(sidecar_reserve)
+    {
         return Ok(None);
     }
     let screen = match output.layout {
@@ -2208,4 +2237,111 @@ pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
         cache: None,
         packed4x8: None,
     })
+}
+
+impl DeviceModel {
+    /// Validate and attach a DFlash 2 or DSpine2 sidecar drafter to this loaded target model.
+    pub fn attach_sidecar(
+        &mut self,
+        draft_path: &Path,
+        target_hf_cfg: &HFConfig,
+        placement: DraftCodebookPlacement,
+    ) -> Result<SidecarArch, DeviceError> {
+        if self.sidecar.is_some() {
+            return Err(unsupported("a sidecar draft model is already attached"));
+        }
+        if self.mtp.is_some() || self.nextn_mtp.is_some() {
+            return Err(unsupported(
+                "sidecar draft models cannot be attached alongside built-in MTP heads",
+            ));
+        }
+        if self.pos != 0 {
+            return Err(unsupported(
+                "sidecar draft models must be attached at position 0",
+            ));
+        }
+
+        let draft_file = ModelFile::map(draft_path).map_err(LoadError::from)?;
+        let hf_bytes = draft_file
+            .section_bytes(mcf::SectionType::HF_CONFIG_JSON)
+            .ok_or_else(|| {
+                LoadError::Unsupported(format!(
+                    "{}: missing HF_CONFIG_JSON section for sidecar draft model",
+                    draft_path.display()
+                ))
+            })?;
+        let sidecar_cfg = parse_sidecar_config(hf_bytes)
+            .map_err(unsupported)?
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "{}: container is not a DFlash2 or DSpine2 sidecar draft model",
+                    draft_path.display()
+                ))
+            })?;
+        sidecar_cfg
+            .validate_against_target(target_hf_cfg)
+            .map_err(unsupported)?;
+
+        let arch = sidecar_cfg.arch();
+        let load_opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: match self.kv_type {
+                DeviceKvType::F16 => KvDtype::F16,
+                DeviceKvType::Q8 | DeviceKvType::Fp4 => KvDtype::Q8,
+            },
+            disable_swa: false,
+            load_mtp: false,
+        };
+        let drafter: Box<dyn sidecar::DeviceSidecarDrafter> = match &sidecar_cfg {
+            SidecarConfig::DFlash2(cfg) => {
+                let weights =
+                    mantle_engine::dflash2::load_dflash2_weights(&draft_file, cfg, &load_opts)?;
+                let dev = dflash2::DeviceDFlash2::load(
+                    &self.cuda,
+                    &self.blas,
+                    cfg,
+                    &weights,
+                    self.kv_type,
+                    placement,
+                )?;
+                Box::new(dev)
+            }
+            SidecarConfig::DSpine2(cfg) => {
+                let weights =
+                    mantle_engine::dspine2::load_dspine2_weights(&draft_file, cfg, &load_opts)?;
+                let dev = dspine2::DeviceDSpine2::load(&self.cuda, &self.blas, cfg, &weights)?;
+                Box::new(dev)
+            }
+        };
+
+        if self
+            .looped
+            .as_deref()
+            .is_some_and(looped::DeviceLooped::has_adaptive)
+        {
+            return Err(unsupported(
+                "sidecar draft models cannot be attached with adaptive looping",
+            ));
+        }
+        let tap_spec = drafter.tap_spec().clone();
+        let effective_target_layers = self
+            .looped
+            .as_deref()
+            .map_or(self.layers.len(), |l| l.total_visits(self.layers.len()));
+        let capture = SidecarCapture::new(
+            &self.cuda,
+            tap_spec,
+            &self.layers,
+            effective_target_layers,
+            self.dims.hidden,
+        )?;
+        let block_size = drafter.block_size();
+        if let Some(looped) = self.looped.as_deref_mut() {
+            looped.prepare_verify(&self.cuda, &self.layers, block_size, self.dims.vocab)?;
+        }
+        self.sidecar = Some(drafter);
+        self.sidecar_capture = Some(capture);
+        Ok(arch)
+    }
 }

@@ -49,6 +49,22 @@ pub struct SampleDist {
 }
 
 impl SampleDist {
+    /// Constructs a normalized distribution from aligned `(token_ids, probs)` slices.
+    pub fn from_parts(indices: Vec<usize>, probs: Vec<f64>) -> Self {
+        assert_eq!(indices.len(), probs.len(), "SampleDist length mismatch");
+        Self { indices, probs }
+    }
+
+    /// Candidate token indices in this distribution.
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    /// Probability masses matching [`Self::indices`].
+    pub fn probs(&self) -> &[f64] {
+        &self.probs
+    }
+
     /// Probability assigned to `token` under this filtered distribution (`0.0` if pruned).
     pub fn prob(&self, token: usize) -> f64 {
         self.indices
@@ -325,6 +341,15 @@ impl Sampler {
             .map_or(0, |(idx, _)| idx)
     }
 
+    fn finalize_scored_candidates(&self, mut scored: Vec<(usize, f32)>) -> SampleDist {
+        // Largest value first; lower token index breaks ties, matching `top_k`.
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let k = (self.cfg.top_k as usize).min(scored.len());
+        scored.truncate(k);
+        let (top_idx, top_val): (Vec<usize>, Vec<f32>) = scored.into_iter().unzip();
+        self.finalize_top_k_distribution(top_idx, top_val)
+    }
+
     /// Compute the normalized candidate distribution from a sparse list of
     /// `(token_id, exact_logit)` candidates (as produced by two-stage LM head
     /// screening), matching [`Self::distribution`] on the same top-k set.
@@ -334,7 +359,46 @@ impl Sampler {
         recent: &[i32],
         exclude_penalty: &[i32],
     ) -> SampleDist {
-        if self.is_greedy() || candidates.is_empty() {
+        if candidates.is_empty() {
+            return SampleDist {
+                indices: vec![0],
+                probs: vec![1.0],
+            };
+        }
+
+        if self.constraint.is_some() {
+            let max_idx = candidates.iter().map(|&(idx, _)| idx).max().unwrap_or(0);
+            let mut dense = vec![f32::NEG_INFINITY; max_idx + 1];
+            for (idx, val) in self.scored_candidates(candidates, recent, exclude_penalty) {
+                dense[idx] = val;
+            }
+            if let Some(constraint) = self.constraint.as_deref_mut() {
+                constraint.mask_logits(&mut dense);
+            }
+            if self.is_greedy() {
+                return SampleDist {
+                    indices: vec![argmax(&dense)],
+                    probs: vec![1.0],
+                };
+            }
+            let inv_temp = 1.0f32 / self.cfg.temperature;
+            let scored: Vec<(usize, f32)> = candidates
+                .iter()
+                .filter_map(|&(idx, _)| {
+                    let v = dense[idx];
+                    (v > f32::NEG_INFINITY).then_some((idx, v * inv_temp))
+                })
+                .collect();
+            if scored.is_empty() {
+                return SampleDist {
+                    indices: vec![argmax(&dense)],
+                    probs: vec![1.0],
+                };
+            }
+            return self.finalize_scored_candidates(scored);
+        }
+
+        if self.is_greedy() {
             return SampleDist {
                 indices: vec![self.greedy_candidate(candidates, recent, exclude_penalty)],
                 probs: vec![1.0],
@@ -342,16 +406,11 @@ impl Sampler {
         }
 
         let inv_temp = 1.0f32 / self.cfg.temperature;
-        let mut scored: Vec<_> = self
+        let scored: Vec<_> = self
             .scored_candidates(candidates, recent, exclude_penalty)
             .map(|(idx, val)| (idx, val * inv_temp))
             .collect();
-        // Largest value first; lower token index breaks ties, matching `top_k`.
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let k = (self.cfg.top_k as usize).min(scored.len());
-        scored.truncate(k);
-        let (top_idx, top_val): (Vec<usize>, Vec<f32>) = scored.into_iter().unzip();
-        self.finalize_top_k_distribution(top_idx, top_val)
+        self.finalize_scored_candidates(scored)
     }
 
     /// Draw one token index from a sparse `(token_id, exact_logit)` candidate
@@ -362,16 +421,24 @@ impl Sampler {
         recent: &[i32],
         exclude_penalty: &[i32],
     ) -> usize {
-        let tok = if self.is_greedy() {
-            self.greedy_candidate(candidates, recent, exclude_penalty)
-        } else {
-            let dist = self.distribution_candidates(candidates, recent, exclude_penalty);
-            self.draw_from_dist(&dist)
-        };
+        self.sample_candidates_with_dist(candidates, recent, exclude_penalty)
+            .0
+    }
+
+    /// Draw one token index from a sparse `(token_id, exact_logit)` candidate
+    /// list and return the filtered distribution used.
+    pub fn sample_candidates_with_dist(
+        &mut self,
+        candidates: &[(usize, f32)],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> (usize, SampleDist) {
+        let dist = self.distribution_candidates(candidates, recent, exclude_penalty);
+        let tok = self.draw_from_dist(&dist);
         if let Some(constraint) = self.constraint.as_deref_mut() {
             constraint.advance(tok);
         }
-        tok
+        (tok, dist)
     }
 
     fn prepare_logits(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) {
@@ -1038,6 +1105,61 @@ mod tests {
         assert_eq!(s.sample_candidates(&[(1, 2.0)], &[], &[]), 1);
         assert_eq!(s.sample(&mut [1.0, 2.0, 3.0], &[], &[]), 2);
         assert!(s.constraint.as_ref().unwrap().is_complete());
+    }
+
+    #[test]
+    fn constrained_candidates_mask_disallowed_tokens_greedy_and_stochastic() {
+        use crate::constraint::{JsonConstraint, VocabTable};
+
+        let vocab = VocabTable::from_slices(
+            &[
+                b"<eos>".as_slice(),
+                b"bad".as_slice(),
+                b"{".as_slice(),
+                b"}".as_slice(),
+            ],
+            &[0],
+        );
+
+        // Greedy candidate path masks out higher-scoring disallowed tokens.
+        let mut greedy = Sampler::with_rng(
+            SamplerConfig::default(),
+            Box::new(Seq(Vec::new().into_iter())),
+        )
+        .with_constraint(Box::new(JsonConstraint::json_object(vocab.clone())));
+        let dist = greedy.distribution_candidates(&[(0, 15.0), (1, 20.0), (2, 1.0)], &[], &[]);
+        assert_eq!(dist.indices(), &[2]);
+        assert_eq!(dist.probs(), &[1.0]);
+        assert_eq!(
+            greedy.sample_candidates(&[(0, 15.0), (1, 20.0), (2, 1.0)], &[], &[]),
+            2
+        );
+        // After `{`, `}` (3) is legal while `bad` (1) and `<eos>` (0) remain disallowed.
+        assert_eq!(
+            greedy.sample_candidates(&[(0, 15.0), (1, 20.0), (3, 1.0)], &[], &[]),
+            3
+        );
+        assert!(greedy.constraint.as_ref().unwrap().is_complete());
+        // Once complete, `<eos>` (0) is chosen even when `0` is absent from candidates.
+        let eos_dist = greedy.distribution_candidates(&[(1, 10.0), (2, 5.0)], &[], &[]);
+        assert_eq!(eos_dist.indices(), &[0]);
+
+        // Stochastic candidate path masks disallowed tokens before softmax/top-k.
+        let mut stoch = Sampler::with_rng(
+            SamplerConfig {
+                temperature: 0.8,
+                top_k: 4,
+                top_p: 1.0,
+                ..Default::default()
+            },
+            Box::new(Seq(vec![0.5].into_iter())),
+        )
+        .with_constraint(Box::new(JsonConstraint::json_object(vocab)));
+        let (tok, sdist) =
+            stoch.sample_candidates_with_dist(&[(0, 15.0), (1, 20.0), (2, 1.0)], &[], &[]);
+        assert_eq!(tok, 2);
+        assert_eq!(sdist.indices(), &[2]);
+        assert_eq!(sdist.probs(), &[1.0]);
     }
 
     #[test]

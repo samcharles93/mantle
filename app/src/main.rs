@@ -21,9 +21,7 @@ use mantle_engine::multimodal::MediaInput;
 use mantle_engine::session::Encoder as GenEncoder;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
-#[cfg(test)]
-use mcf::File;
-use mcf::{ContainerSet, SectionType};
+use mcf::{ContainerSet, File, SectionType};
 
 mod agent;
 mod allocate;
@@ -555,6 +553,15 @@ struct RunArgs {
     #[arg(long = "draft-confidence", default_value_t = 0.0, help_heading = ADVANCED)]
     draft_confidence: f64,
 
+    /// Where DFlash 2 selector codebooks are placed on CUDA (`auto`, `host`, or `device`)
+    #[arg(
+        long = "draft-codebook-placement",
+        value_enum,
+        default_value_t = DraftCodebookPlacementArg::Auto,
+        help_heading = ADVANCED
+    )]
+    draft_codebook_placement: DraftCodebookPlacementArg,
+
     /// Enable integrated Multi-Token Prediction (MTP) speculative decoding
     #[arg(long = "mtp", env = "MANTLE_MTP", help_heading = ADVANCED)]
     mtp: bool,
@@ -617,6 +624,162 @@ impl DraftVerifyRollbackArg {
             Self::Replay => mantle_cuda::VerifyRollbackPolicy::Replay,
         }
     }
+}
+
+/// Where DFlash 2 selector codebooks are placed on CUDA (`auto`, `host`, or `device`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DraftCodebookPlacementArg {
+    #[default]
+    Auto,
+    Host,
+    Device,
+}
+
+#[cfg(feature = "cuda")]
+impl DraftCodebookPlacementArg {
+    pub(crate) fn to_device_placement(self) -> mantle_cuda::DraftCodebookPlacement {
+        match self {
+            Self::Auto => mantle_cuda::DraftCodebookPlacement::Auto,
+            Self::Host => mantle_cuda::DraftCodebookPlacement::Host,
+            Self::Device => mantle_cuda::DraftCodebookPlacement::Device,
+        }
+    }
+}
+
+/// Draft-model family resolved from the draft container's `HF_CONFIG_JSON`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftModelKind {
+    DSpark,
+    Sidecar(mantle_engine::SidecarArch),
+}
+
+/// Reads the draft MCF metadata to distinguish CPU-only DSpark models from CUDA sidecars.
+pub(crate) fn inspect_draft_model_kind(path: &Path) -> Result<DraftModelKind, String> {
+    let file =
+        File::open(path).map_err(|err| format!("open draft model {}: {err}", path.display()))?;
+    let Some(bytes) = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)
+        .map_err(|err| format!("read draft config {}: {err}", path.display()))?
+    else {
+        return Ok(DraftModelKind::DSpark);
+    };
+    match mantle_engine::parse_sidecar_config(&bytes)? {
+        Some(cfg) => Ok(DraftModelKind::Sidecar(cfg.arch())),
+        None => Ok(DraftModelKind::DSpark),
+    }
+}
+
+/// Working scratch, target tap capture, and allocator granule headroom reserved
+/// alongside sidecar weights.
+#[cfg(any(feature = "cuda", test))]
+const DFLASH2_VRAM_HEADROOM: usize = 96 << 20;
+#[cfg(any(feature = "cuda", test))]
+const DSPINE2_VRAM_HEADROOM: usize = 112 << 20;
+
+/// Estimates device VRAM needed for a sidecar drafter (`DFlash2` / `DSpine2`)
+/// from its tensor index, SWA KV / bridge tables, and runtime headroom.
+/// Returns `Ok(None)` when `draft_path` is not a sidecar container.
+#[cfg(any(feature = "cuda", test))]
+fn estimate_sidecar_vram_reserve(
+    draft_path: &Path,
+    include_dflash_codebooks: bool,
+) -> Result<Option<usize>, String> {
+    let file = File::open(draft_path)
+        .map_err(|err| format!("open draft model {}: {err}", draft_path.display()))?;
+    let Some(hf_bytes) = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)
+        .map_err(|err| format!("read draft config {}: {err}", draft_path.display()))?
+    else {
+        return Ok(None);
+    };
+    let Some(sidecar_cfg) = mantle_engine::parse_sidecar_config(&hf_bytes)? else {
+        return Ok(None);
+    };
+    let weight_bytes =
+        sidecar_tensor_vram_bytes(&file, sidecar_cfg.arch(), include_dflash_codebooks)?;
+    let extra_bytes = match &sidecar_cfg {
+        mantle_engine::SidecarConfig::DFlash2(cfg) => {
+            let layers = usize::try_from(cfg.num_hidden_layers.max(0)).unwrap_or(0);
+            let win = usize::try_from(cfg.sliding_window.max(0))
+                .unwrap_or(0)
+                .min(2048);
+            let kv_heads = usize::try_from(cfg.num_key_value_heads.max(0)).unwrap_or(0);
+            let hd = usize::try_from(cfg.head_dim.max(0)).unwrap_or(0);
+            let kv_bytes = layers
+                .saturating_mul(win)
+                .saturating_mul(2)
+                .saturating_mul(kv_heads)
+                .saturating_mul(hd)
+                .saturating_mul(2);
+            kv_bytes.saturating_add(DFLASH2_VRAM_HEADROOM)
+        }
+        mantle_engine::SidecarConfig::DSpine2(cfg) => {
+            let emb_core = if cfg.enable_qsp_bridge {
+                let k = usize::try_from(cfg.qsp_core_k.max(0)).unwrap_or(0);
+                let h = usize::try_from(cfg.hidden_size.max(0)).unwrap_or(0);
+                k.saturating_mul(h).saturating_mul(2)
+            } else {
+                0
+            };
+            emb_core.saturating_add(DSPINE2_VRAM_HEADROOM)
+        }
+    };
+    Ok(Some(weight_bytes.saturating_add(extra_bytes)))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn sidecar_tensor_vram_bytes(
+    file: &File,
+    arch: mantle_engine::SidecarArch,
+    include_dflash_codebooks: bool,
+) -> Result<usize, String> {
+    if let Some(idx_bytes) = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)
+        .map_err(|err| format!("read draft tensor index: {err}"))?
+    {
+        let index = mcf::TensorIndex::parse(&idx_bytes)
+            .map_err(|err| format!("parse draft tensor index: {err}"))?;
+        let mut total = 0usize;
+        for i in 0..index.count() {
+            let name = index
+                .name(i)
+                .map_err(|err| format!("read draft tensor name: {err}"))?;
+            let entry = index
+                .entry(i)
+                .map_err(|err| format!("read draft tensor entry: {err}"))?;
+            if arch == mantle_engine::SidecarArch::DFlash2 {
+                if matches!(name, "embed_tokens.weight" | "model.embed_tokens.weight") {
+                    continue;
+                }
+                if name.starts_with("candidate_selector.predecessor_codebook")
+                    || name.starts_with("candidate_selector.successor_codebook")
+                {
+                    if include_dflash_codebooks {
+                        let shape = index
+                            .shape(i)
+                            .map_err(|err| format!("read draft codebook shape: {err}"))?;
+                        let bf16_bytes = (!shape.is_empty())
+                            .then(|| {
+                                shape.iter().try_fold(2usize, |acc, &d| {
+                                    usize::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+                                })
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                usize::try_from(entry.data_size).unwrap_or(usize::MAX)
+                            });
+                        total = total.saturating_add(bf16_bytes);
+                    }
+                    continue;
+                }
+            }
+            total = total.saturating_add(usize::try_from(entry.data_size).unwrap_or(usize::MAX));
+        }
+        return Ok(total);
+    }
+    Ok(file
+        .section(SectionType::TENSOR_DATA)
+        .map_or(0, |s| usize::try_from(s.size).unwrap_or(usize::MAX)))
 }
 
 /// CLI flags for SpeCache 1-2 bit key-proxy KV with host-RAM exact tiering.
@@ -972,6 +1135,15 @@ pub(crate) struct BackendRequest<'a> {
     /// Hybrid verify-block rollback policy.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) draft_verify_rollback: DraftVerifyRollbackArg,
+    /// Optional draft MCF path (DSpark on CPU, DFlash2/DSpine2 sidecar on CUDA).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) draft_model: Option<&'a Path>,
+    /// Draft tokens per speculative round (0 uses the drafter default).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) draft_tokens: usize,
+    /// Where DFlash 2 selector codebooks live on CUDA.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) draft_codebook_placement: DraftCodebookPlacementArg,
     /// Optional SpeCache 1-2 bit key-proxy KV configuration.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) specache: Option<SpecacheCliOpts>,
@@ -1482,7 +1654,9 @@ pub(crate) fn render_conversation_with_tools(
 }
 
 fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
-    if cli.draft_model.is_some() {
+    if let Some(path) = cli.draft_model.as_deref()
+        && matches!(inspect_draft_model_kind(path), Ok(DraftModelKind::DSpark))
+    {
         return Some("--draft-model runs on the CPU backend only");
     }
     None
@@ -1675,28 +1849,61 @@ fn load_engine(
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let backend = req.backend.trim().to_ascii_lowercase();
+    let draft_kind = req
+        .draft_model
+        .map(inspect_draft_model_kind)
+        .transpose()
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if matches!(backend.as_str(), "cuda" | "vulkan")
         && let Some(why) = req.cpu_only
     {
         return Err(why.into());
     }
+    match draft_kind {
+        Some(DraftModelKind::DSpark) if matches!(backend.as_str(), "cuda" | "vulkan") => {
+            return Err("--draft-model runs on the CPU backend only".into());
+        }
+        Some(DraftModelKind::Sidecar(arch)) if matches!(backend.as_str(), "cpu" | "vulkan") => {
+            return Err(format!(
+                "sidecar draft model ({arch:?}) requires the CUDA backend, not {backend}"
+            )
+            .into());
+        }
+        _ => {}
+    }
     if req.fp4_kv && matches!(backend.as_str(), "cpu" | "vulkan") {
         return Err(format!("--cache-type fp4 is only supported on CUDA, not {backend}").into());
     }
-    let try_cuda = match backend.as_str() {
-        "cpu" | "vulkan" => false,
-        "cuda" => true,
-        _ => req.cpu_only.is_none(),
+    let force_cpu_for_dspark = matches!(draft_kind, Some(DraftModelKind::DSpark));
+    let force_cuda_for_sidecar = matches!(draft_kind, Some(DraftModelKind::Sidecar(_)));
+    let try_cuda = if force_cpu_for_dspark {
+        false
+    } else {
+        match backend.as_str() {
+            "cpu" | "vulkan" => false,
+            "cuda" => true,
+            _ => force_cuda_for_sidecar || req.cpu_only.is_none(),
+        }
     };
-    let try_vulkan = match backend.as_str() {
-        "cpu" | "cuda" => false,
-        "vulkan" => true,
-        _ => req.cpu_only.is_none() && cfg!(feature = "vulkan"),
+    let try_vulkan = if force_cpu_for_dspark || force_cuda_for_sidecar {
+        false
+    } else {
+        match backend.as_str() {
+            "cpu" | "cuda" => false,
+            "vulkan" => true,
+            _ => req.cpu_only.is_none() && cfg!(feature = "vulkan"),
+        }
     };
     if try_cuda {
         match load_cuda(req, container, load_opts) {
             Ok(engine) => return Ok(engine),
             Err(error) => {
+                if force_cuda_for_sidecar {
+                    return match error {
+                        CudaLoadError::Unsupported(reason) => Err(reason.into()),
+                        CudaLoadError::Load(err) | CudaLoadError::Failed(err) => Err(err),
+                    };
+                }
                 if backend == "cuda" || !try_vulkan {
                     if let Some(notice) =
                         resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
@@ -1838,6 +2045,19 @@ fn load_cuda(
 ) -> Result<Engine, CudaLoadError> {
     use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms, MoePlacement};
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+    let sidecar_vram_reserve = if let Some(draft_path) = req.draft_model {
+        let include_codebooks = matches!(
+            req.draft_codebook_placement,
+            DraftCodebookPlacementArg::Device
+        );
+        match estimate_sidecar_vram_reserve(draft_path, include_codebooks) {
+            Ok(Some(reserve)) => reserve,
+            Ok(None) => 0,
+            Err(err) => return Err(CudaLoadError::Load(err.into())),
+        }
+    } else {
+        0
+    };
     let host_only = std::env::var("MANTLE_HOST_EXPERTS").ok().is_some_and(|v| {
         let trimmed = v.trim();
         trimmed == "1"
@@ -1850,6 +2070,7 @@ fn load_cuda(
             None | Some(0) => usize::MAX,
             Some(context) => context,
         },
+        sidecar_vram_reserve,
         kv_type: device_kv_type(load_opts.cache_type, req.fp4_kv),
         disable_swa: load_opts.disable_swa,
         fit_context: req
@@ -1878,6 +2099,41 @@ fn load_cuda(
                 device
                     .set_adaptive_loop(Some(cfg))
                     .map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+            }
+            if let Some(draft_path) = req.draft_model {
+                if req.mtp {
+                    return Err(CudaLoadError::Failed(
+                        "--mtp and --draft-model cannot be combined".into(),
+                    ));
+                }
+                let hf_bytes = container
+                    .primary()
+                    .read_metadata_section(SectionType::HF_CONFIG_JSON)
+                    .map_err(|err| CudaLoadError::Load(Box::new(err)))?
+                    .ok_or_else(|| {
+                        CudaLoadError::Load(
+                            "target container is missing HF_CONFIG_JSON for sidecar validation"
+                                .into(),
+                        )
+                    })?;
+                let target_hf_cfg = mantle_engine::load_hf_config_bytes(&hf_bytes)
+                    .map_err(|err| CudaLoadError::Load(Box::new(err)))?;
+                device
+                    .attach_sidecar(
+                        draft_path,
+                        &target_hf_cfg,
+                        req.draft_codebook_placement.to_device_placement(),
+                    )
+                    .map_err(|err| match err {
+                        DeviceError::Unsupported(reason) => CudaLoadError::Unsupported(reason),
+                        DeviceError::Load(e) => CudaLoadError::Load(Box::new(e)),
+                        other => CudaLoadError::Failed(Box::new(other)),
+                    })?;
+                if req.draft_tokens > 0 {
+                    device
+                        .set_sidecar_draft_tokens(Some(req.draft_tokens))
+                        .map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+                }
             }
             Ok(Engine::Cuda(Box::new(device)))
         }
@@ -2604,16 +2860,147 @@ mod tests {
         ContainerSet::from_file(file).expect("set")
     }
 
+    fn write_stub_mcf(name: &str, hf_json: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mantle-draft-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp draft dir");
+        let path = dir.join(name);
+        let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        w.write_section(SectionType::HF_CONFIG_JSON, 1, hf_json)
+            .expect("cfg");
+        w.finalise().expect("finalise");
+        std::fs::write(&path, w.into_inner().into_inner()).expect("write temp mcf");
+        path
+    }
+
     #[test]
-    fn draft_model_refuses_an_explicit_cuda_backend() {
-        let args = run_args(&["--backend", "cuda", "--draft-model", "d.mcf"]);
+    fn draft_model_refuses_an_explicit_cuda_backend_for_dspark_only() {
+        let dspark = write_stub_mcf(
+            "dspark_stub.mcf",
+            br#"{"architectures":["Qwen3DSparkModel"]}"#,
+        );
+        let dspark_str = dspark.to_str().expect("utf8 path");
+        let args = run_args(&["--backend", "cuda", "--draft-model", dspark_str]);
         let load_opts = LoadOptions::default();
         let paths = TokenizerPaths::default();
         let container = dummy_container();
         let error = load_engine(&bench_request(&args, &paths), &container, &load_opts)
             .err()
-            .expect("must refuse");
+            .expect("must refuse DSpark on CUDA");
         assert!(error.to_string().contains("CPU backend only"), "{error}");
+
+        let dflash = write_stub_mcf(
+            "dflash2_stub.mcf",
+            br#"{"architectures":["DFlash2DraftModel"]}"#,
+        );
+        let dflash_str = dflash.to_str().expect("utf8 path");
+        let sidecar_args = run_args(&["--backend", "cuda", "--draft-model", dflash_str]);
+        assert_eq!(cpu_only(&sidecar_args), None);
+        assert_eq!(
+            inspect_draft_model_kind(&dflash),
+            Ok(DraftModelKind::Sidecar(mantle_engine::SidecarArch::DFlash2))
+        );
+    }
+
+    #[test]
+    fn sidecar_vram_reserve_accounts_for_weights_codebooks_and_headroom() {
+        let write_indexed_mcf =
+            |name: &str, hf_json: &[u8], records: &[mcf::TensorIndexRecord]| -> PathBuf {
+                let dir =
+                    std::env::temp_dir().join(format!("mantle-sidecar-res-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+                let path = dir.join(name);
+                let idx_bytes =
+                    mcf::encode_tensor_index_section(records).expect("encode tensor index");
+                let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+                w.write_section(SectionType::HF_CONFIG_JSON, 1, hf_json)
+                    .expect("cfg");
+                w.write_section(
+                    SectionType::TENSOR_INDEX,
+                    mcf::TENSOR_INDEX_VERSION,
+                    &idx_bytes,
+                )
+                .expect("index");
+                w.finalise().expect("finalise");
+                std::fs::write(&path, w.into_inner().into_inner()).expect("write mcf");
+                path
+            };
+
+        let dflash_records = vec![
+            mcf::TensorIndexRecord {
+                name: "fc.weight".to_string(),
+                dtype: mcf::DType::BF16,
+                shape: vec![512, 1024],
+                shard_index: 0,
+                data_off: 0,
+                data_size: 1_048_576,
+            },
+            mcf::TensorIndexRecord {
+                name: "embed_tokens.weight".to_string(),
+                dtype: mcf::DType::BF16,
+                shape: vec![1000, 512],
+                shard_index: 0,
+                data_off: 1_048_576,
+                data_size: 1_024_000,
+            },
+            mcf::TensorIndexRecord {
+                name: "candidate_selector.predecessor_codebook".to_string(),
+                dtype: mcf::DType::Q8,
+                shape: vec![1000, 64],
+                shard_index: 0,
+                data_off: 2_072_576,
+                data_size: 70_000,
+            },
+            mcf::TensorIndexRecord {
+                name: "candidate_selector.successor_codebook".to_string(),
+                dtype: mcf::DType::Q8,
+                shape: vec![1000, 64],
+                shard_index: 0,
+                data_off: 2_142_576,
+                data_size: 70_000,
+            },
+        ];
+        let dflash = write_indexed_mcf(
+            "dflash2_res.mcf",
+            br#"{"architectures":["DFlash2DraftModel"],"num_hidden_layers":5,"sliding_window":2048,"num_key_value_heads":2,"head_dim":128}"#,
+            &dflash_records,
+        );
+        let dflash_kv = 5 * 2048 * 2 * 2 * 128 * 2;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dflash, false),
+            Ok(Some(1_048_576 + dflash_kv + DFLASH2_VRAM_HEADROOM))
+        );
+        let codebook_bf16 = 2 * 1000 * 64 * 2;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dflash, true),
+            Ok(Some(
+                1_048_576 + codebook_bf16 + dflash_kv + DFLASH2_VRAM_HEADROOM
+            ))
+        );
+
+        let dspine_records = vec![mcf::TensorIndexRecord {
+            name: "layers.0.mlp_gate.weight".to_string(),
+            dtype: mcf::DType::BF16,
+            shape: vec![512, 512],
+            shard_index: 0,
+            data_off: 0,
+            data_size: 524_288,
+        }];
+        let dspine = write_indexed_mcf(
+            "dspine2_res.mcf",
+            br#"{"architectures":["Qwen4DSpine2DraftModel"],"hidden_size":2048,"dspine2_config":{"enable_qsp_bridge":true,"qsp_core_k":8192}}"#,
+            &dspine_records,
+        );
+        let dspine_emb_core = 8192 * 2048 * 2;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dspine, false),
+            Ok(Some(524_288 + dspine_emb_core + DSPINE2_VRAM_HEADROOM))
+        );
+
+        let dspark = write_stub_mcf(
+            "dspark_res.mcf",
+            br#"{"architectures":["Qwen3DSparkModel"]}"#,
+        );
+        assert_eq!(estimate_sidecar_vram_reserve(&dspark, false), Ok(None));
     }
 
     fn bench_request<'a>(args: &'a RunArgs, paths: &'a TokenizerPaths) -> BackendRequest<'a> {
@@ -2630,6 +3017,9 @@ mod tests {
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
             draft_verify_rollback: args.draft_verify_rollback,
+            draft_model: args.draft_model.as_deref(),
+            draft_tokens: args.draft_tokens,
+            draft_codebook_placement: args.draft_codebook_placement,
             specache: args.specache.options(),
             fp4_kv: args.cache_type == "fp4",
         }
@@ -2660,7 +3050,16 @@ mod tests {
         let video = run_args(&["--backend", "cuda", "--video", "clips"]);
         assert_eq!(cpu_only(&video), None);
 
-        let draft = run_args(&["--backend", "cuda", "--draft-model", "draft.mcf"]);
+        let dspark = write_stub_mcf(
+            "dspark_only_cpu.mcf",
+            br#"{"architectures":["Qwen3DSparkModel"]}"#,
+        );
+        let dspark_str = dspark.to_str().expect("utf8 path");
+        let draft = run_args(&["--backend", "cuda", "--draft-model", dspark_str]);
+        assert_eq!(
+            cpu_only(&draft),
+            Some("--draft-model runs on the CPU backend only")
+        );
         let container = dummy_container();
         let error = load_engine(
             &bench_request(&draft, &TokenizerPaths::default()),
@@ -3170,6 +3569,9 @@ for line in sys.stdin:
             mtp: false,
             mtp_steps: None,
             draft_verify_rollback: DraftVerifyRollbackArg::Auto,
+            draft_model: None,
+            draft_tokens: 0,
+            draft_codebook_placement: DraftCodebookPlacementArg::Auto,
             specache: None,
             fp4_kv: false,
         };
@@ -3313,6 +3715,64 @@ for line in sys.stdin:
                 "mantle",
                 "run",
                 "--draft-verify-rollback",
+                "bogus",
+                "m.mcf",
+                "hi"
+            ])
+            .is_err()
+        );
+
+        assert_eq!(
+            defaults.draft_codebook_placement,
+            DraftCodebookPlacementArg::Auto
+        );
+        for (raw, expected) in [
+            ("auto", DraftCodebookPlacementArg::Auto),
+            ("host", DraftCodebookPlacementArg::Host),
+            ("device", DraftCodebookPlacementArg::Device),
+        ] {
+            let Commands::Run(run) = parse_cli_no_env(&[
+                "mantle",
+                "run",
+                "--draft-codebook-placement",
+                raw,
+                "m.mcf",
+                "hi",
+            ])
+            .expect("run codebook placement")
+            .command
+            .unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!(run.draft_codebook_placement, expected);
+            let Commands::Benchmark(bench) = parse_cli_no_env(&[
+                "mantle",
+                "benchmark",
+                "--draft-codebook-placement",
+                raw,
+                "m.mcf",
+            ])
+            .expect("bench codebook placement")
+            .command
+            .unwrap() else {
+                panic!("expected Benchmark");
+            };
+            assert_eq!(bench.draft_codebook_placement, expected);
+            let Commands::Serve(serve) =
+                parse_cli_no_env(&["mantle", "serve", "--draft-codebook-placement", raw])
+                    .expect("serve codebook placement")
+                    .command
+                    .unwrap()
+            else {
+                panic!("expected Serve");
+            };
+            assert_eq!(serve.draft_codebook_placement, expected);
+        }
+        assert!(
+            parse_cli_no_env(&[
+                "mantle",
+                "run",
+                "--draft-codebook-placement",
                 "bogus",
                 "m.mcf",
                 "hi"
