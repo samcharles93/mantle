@@ -84,6 +84,8 @@ pub enum Op {
     MoeHostMerge,
     /// Output projection to the vocabulary, with logit scaling.
     LmHead,
+    /// Sidecar speculative drafter forward and candidate selection.
+    SidecarDraft,
 }
 
 impl Op {
@@ -115,6 +117,7 @@ impl Op {
             Op::MoeStream => "moe stream/compute",
             Op::MoeHostMerge => "moe host merge",
             Op::LmHead => "lm_head",
+            Op::SidecarDraft => "sidecar draft",
         }
     }
 }
@@ -837,6 +840,25 @@ mod tests {
         assert_eq!(Op::MoeHostSplit.label(), "moe host split");
         assert_eq!(Op::MoeStream.label(), "moe stream/compute");
         assert_eq!(Op::MoeHostMerge.label(), "moe host merge");
+        assert_eq!(Op::SidecarDraft.label(), "sidecar draft");
+    }
+
+    #[test]
+    fn sidecar_draft_row_renders_in_decode_table() {
+        let mut agg = Aggregate::new(limits());
+        agg.record(
+            Stage::Decode,
+            Op::SidecarDraft,
+            1.5e-3,
+            Cost::work(1_000_000, 2_000_000, Compute::Dp4a),
+        );
+        agg.finish_stage(Stage::Decode, 2.0e-3, 4);
+        let text = agg.render();
+        assert!(text.contains("Decode: 1 pass, 4 tokens"), "{text}");
+        assert!(
+            text.lines().any(|l| l.starts_with("sidecar draft")),
+            "{text}"
+        );
     }
 
     #[test]

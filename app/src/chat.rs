@@ -489,6 +489,9 @@ struct LastReply {
     context: usize,
     context_limit: usize,
     stop: &'static str,
+    spec_rounds: usize,
+    spec_drafted: usize,
+    spec_accepted: usize,
 }
 
 impl From<&style::RunSummary> for LastReply {
@@ -499,13 +502,16 @@ impl From<&style::RunSummary> for LastReply {
             context: summary.context,
             context_limit: summary.context_limit,
             stop: summary.stop,
+            spec_rounds: summary.spec_rounds,
+            spec_drafted: summary.spec_drafted,
+            spec_accepted: summary.spec_accepted,
         }
     }
 }
 
 /// The prompt's first line: the time, then the last reply's prompt and
-/// generation speeds and how full the context is, and why it stopped when the
-/// model did not end it.
+/// generation speeds and how full the context is, speculative decoding stats
+/// when active, and why it stopped when the model did not end it.
 fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
     let Some(last) = last else {
         return format!("[{clock}]");
@@ -519,6 +525,15 @@ fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
         crate::human::rate(last.prompt_tps),
         crate::human::rate(last.gen_tps),
     );
+    if last.spec_rounds > 0 {
+        let mean = (last.spec_rounds + last.spec_accepted) as f64 / last.spec_rounds as f64;
+        let rate = if last.spec_drafted > 0 {
+            100.0 * last.spec_accepted as f64 / last.spec_drafted as f64
+        } else {
+            0.0
+        };
+        line.push_str(&format!(" | Spec: {mean:.2} tok/step ({rate:.1}%)"));
+    }
     if last.stop != "eos" {
         line.push_str(&format!(" | Stopped: {}", last.stop));
     }
@@ -598,19 +613,18 @@ fn converse_loaded(
     }
     let mut first_media = !media.is_empty();
     keys::enable_bar();
-    // Messages typed under a reply, sent one per turn once it ends.
-    let mut queued = std::collections::VecDeque::new();
     let mut draft = String::new();
     let mut last: Option<LastReply> = None;
     let mut interrupted: Option<std::time::Instant> = None;
     let mut show_header = true;
+    let mut show_rule = true;
     loop {
-        let typed = keys::take();
         if CANCEL.swap(false, Ordering::SeqCst) {
             // A stopped reply sends nothing on its own: what was queued comes
             // back at the prompt to send, change or drop.
-            let parts: Vec<String> = queued
-                .drain(..)
+            let typed = keys::take();
+            let parts: Vec<String> = [std::mem::take(&mut draft)]
+                .into_iter()
                 .chain(typed.queued)
                 .chain([typed.draft])
                 .collect();
@@ -620,37 +634,46 @@ fn converse_loaded(
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-        } else {
-            queued.extend(typed.queued);
-            if !typed.draft.is_empty() {
-                draft = typed.draft;
-            }
         }
         if show_header {
             style::notice(&prompt_header(&local_clock(), last.as_ref()));
             show_header = false;
         }
-        let line = match queued.pop_front() {
+        let line = match keys::pop_queued() {
             Some(line) => {
                 println!("> {line}");
                 line
             }
-            None => match read_message(lines, &std::mem::take(&mut draft)) {
-                Input::Line(line) => line,
-                Input::Interrupted { had_text } => {
-                    if had_text {
-                        interrupted = None;
+            None => {
+                let typed_draft = keys::take_draft();
+                let initial = if draft.is_empty() {
+                    typed_draft
+                } else if typed_draft.is_empty() {
+                    std::mem::take(&mut draft)
+                } else {
+                    format!("{} {}", std::mem::take(&mut draft), typed_draft)
+                };
+                if show_rule {
+                    keys::print_prompt_rule();
+                    show_rule = false;
+                }
+                match read_message(lines, &initial) {
+                    Input::Line(line) => line,
+                    Input::Interrupted { had_text } => {
+                        if had_text {
+                            interrupted = None;
+                            continue;
+                        }
+                        if interrupted.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
+                            break;
+                        }
+                        interrupted = Some(std::time::Instant::now());
+                        style::notice("press Ctrl-C again to exit");
                         continue;
                     }
-                    if interrupted.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
-                        break;
-                    }
-                    interrupted = Some(std::time::Instant::now());
-                    style::notice("press Ctrl-C again to exit");
-                    continue;
+                    Input::End => break,
                 }
-                Input::End => break,
-            },
+            }
         };
         if line.trim().is_empty() {
             continue;
@@ -781,11 +804,13 @@ fn converse_loaded(
                 }
             }
             if retry.is_none() {
+                show_rule = true;
                 continue;
             }
         }
         let Some(active) = loaded.as_mut() else {
             style::warning("no model loaded; /model to pick one");
+            show_rule = true;
             continue;
         };
         // Turns append only. A retry also displaces the previous answer and
@@ -815,6 +840,7 @@ fn converse_loaded(
             Ok(outcome) => {
                 last = Some(LastReply::from(&outcome.summary));
                 show_header = true;
+                show_rule = true;
                 if outcome.summary.stop != turn::Stop::Cancelled.label()
                     && messages
                         .last()
@@ -836,6 +862,7 @@ fn converse_loaded(
                 }
             }
             Err(err) => {
+                show_rule = true;
                 let text = err.to_string();
                 let hint = match text.starts_with("context full") {
                     true => "; /clear to start over, or raise -c",
@@ -1045,17 +1072,130 @@ mod tests {
             context: 13537,
             context_limit: 18432,
             stop: "eos",
+            spec_rounds: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
         };
         assert_eq!(
             prompt_header("22:41:18", Some(&last)),
             "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 13537/18432"
         );
+        last.spec_rounds = 10;
+        last.spec_drafted = 70;
+        last.spec_accepted = 24;
+        assert_eq!(
+            prompt_header("22:41:18", Some(&last)),
+            "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 13537/18432 | Spec: 3.40 tok/step (34.3%)"
+        );
         last.stop = "context";
         last.context = 18432;
         assert_eq!(
             prompt_header("22:41:18", Some(&last)),
-            "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 18432/18432 | Stopped: context"
+            "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 18432/18432 | Spec: 3.40 tok/step (34.3%) | Stopped: context"
         );
+    }
+
+    #[test]
+    fn queued_commands_drain_before_delivering_unsubmitted_draft() {
+        use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let _keys_lock = lock_chat_keys();
+        struct CaptureInitial {
+            initials: Vec<String>,
+        }
+        impl Lines for CaptureInitial {
+            fn read(&mut self, _prompt: &str, initial: &str) -> Input {
+                self.initials.push(initial.to_string());
+                Input::End
+            }
+        }
+
+        let _ = keys::take();
+        CANCEL.store(false, Ordering::SeqCst);
+        keys::seed_for_test(
+            vec!["/tools code".to_string(), "/tools coding".to_string()],
+            "testing...",
+        );
+        let (loaded, _) = mock_loaded_steps(vec![ScriptedStep::ok("unused")]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let mut capture = CaptureInitial {
+            initials: Vec::new(),
+        };
+        converse_loaded(
+            &mut capture,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (None, Vec::new()),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: std::env::temp_dir(),
+                max_turns: 4,
+                confirm: false,
+                mcp: None,
+            },
+        )
+        .expect("converse");
+        assert_eq!(
+            capture.initials,
+            vec!["testing...".to_string()],
+            "unsubmitted draft must arrive at the prompt after queued slash commands drain"
+        );
+        assert_eq!(keys::take(), keys::Typed::default());
+    }
+
+    #[test]
+    fn cancelled_turn_merges_queued_and_draft_into_prompt() {
+        use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let _keys_lock = lock_chat_keys();
+        struct CaptureInitial {
+            initials: Vec<String>,
+        }
+        impl Lines for CaptureInitial {
+            fn read(&mut self, _prompt: &str, initial: &str) -> Input {
+                self.initials.push(initial.to_string());
+                Input::End
+            }
+        }
+
+        let _ = keys::take();
+        CANCEL.store(true, Ordering::SeqCst);
+        keys::seed_for_test(vec!["queued follow-up".to_string()], "partial draft");
+        let (loaded, _) = mock_loaded_steps(vec![ScriptedStep::ok("unused")]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let mut capture = CaptureInitial {
+            initials: Vec::new(),
+        };
+        converse_loaded(
+            &mut capture,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (None, Vec::new()),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: std::env::temp_dir(),
+                max_turns: 4,
+                confirm: false,
+                mcp: None,
+            },
+        )
+        .expect("converse");
+        assert_eq!(
+            capture.initials,
+            vec!["queued follow-up partial draft".to_string()]
+        );
+        assert_eq!(keys::take(), keys::Typed::default());
+    }
+
+    fn lock_chat_keys() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]
@@ -1088,6 +1228,10 @@ mod tests {
         use std::collections::VecDeque;
 
         use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let _keys_lock = lock_chat_keys();
+        let _ = keys::take();
+        CANCEL.store(false, Ordering::SeqCst);
 
         struct Inputs(VecDeque<Input>);
         impl Lines for Inputs {
@@ -1374,6 +1518,10 @@ mod tests {
     fn retry_without_user_or_on_error_preserves_existing_messages() {
         use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
 
+        let _keys_lock = lock_chat_keys();
+        let _ = keys::take();
+        CANCEL.store(false, Ordering::SeqCst);
+
         let dir = std::env::temp_dir().join(format!("mantle-retry-err-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -1516,6 +1664,10 @@ mod tests {
     #[test]
     fn empty_cancelled_round_rolls_back_user_turn_for_mistral3_alternation() {
         use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let _keys_lock = lock_chat_keys();
+        let _ = keys::take();
+        CANCEL.store(false, Ordering::SeqCst);
 
         let dir =
             std::env::temp_dir().join(format!("mantle-cancel-mistral3-{}", std::process::id()));

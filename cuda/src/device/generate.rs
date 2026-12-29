@@ -7,6 +7,7 @@ use mantle_engine::generate::{
 };
 
 use super::{DeviceError, DeviceModel};
+use crate::profile::{Stage, StageGuard};
 
 struct DraftSetup {
     pos: usize,
@@ -646,6 +647,7 @@ impl SpeculativeDraft for DeviceModel {
         n: usize,
         oracle: &mut dyn SpeculateOracle,
     ) -> Result<(Vec<i32>, SpeculateNext), String> {
+        let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
         if self.has_sidecar() {
             let (batch_i32, batch_u32, actual_n) = if oracle.needs_draft_logits() {
                 let mut sampler = |cands: &[(usize, f32)]| oracle.sample_draft_candidates(cands);
@@ -667,6 +669,7 @@ impl SpeculativeDraft for DeviceModel {
             let accepted_count = k + 1;
             self.commit_block(accepted_count)
                 .map_err(|e| e.to_string())?;
+            stage.set_tokens(accepted_count);
             return Ok((batch_i32[..accepted_count].to_vec(), next));
         }
         if self.nextn_mtp.is_some() {
@@ -691,6 +694,7 @@ impl SpeculativeDraft for DeviceModel {
             self.commit_block(accepted_count)
                 .map_err(|e| e.to_string())?;
             self.sync_nextn_after_verify(&setup, k)?;
+            stage.set_tokens(accepted_count);
             return Ok((setup.batch_i32[..accepted_count].to_vec(), next));
         }
 
@@ -717,6 +721,7 @@ impl SpeculativeDraft for DeviceModel {
             .map_err(|e| e.to_string())?;
         self.inject_mtp_taps_if_active(setup.pos, accepted_count)
             .map_err(|e| e.to_string())?;
+        stage.set_tokens(accepted_count);
 
         Ok((setup.batch_i32[..accepted_count].to_vec(), next))
     }
@@ -728,6 +733,7 @@ impl SpeculativeDraft for DeviceModel {
     ) -> Option<Result<(Vec<i32>, i32), String>> {
         if self.has_sidecar() {
             return Some((|| {
+                let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
                 let (batch_i32, batch_u32, actual_n) = self.run_sidecar_draft(anchor, n, None)?;
                 let target_argmax = self
                     .run_verify_block_argmax(&batch_u32)
@@ -737,11 +743,13 @@ impl SpeculativeDraft for DeviceModel {
                 let next_tok = target_argmax[k];
                 self.commit_block(accepted_count)
                     .map_err(|e| e.to_string())?;
+                stage.set_tokens(accepted_count);
                 Ok((batch_i32[..accepted_count].to_vec(), next_tok))
             })());
         }
         if self.nextn_mtp.is_some() {
             return Some((|| {
+                let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
                 let setup = self.run_nextn_draft(anchor, n, None)?;
                 let target_argmax = self
                     .run_verify_block_capturing_streams_argmax(&setup.batch_u32)
@@ -756,11 +764,13 @@ impl SpeculativeDraft for DeviceModel {
                 self.commit_block(accepted_count)
                     .map_err(|e| e.to_string())?;
                 self.sync_nextn_after_verify(&setup, k)?;
+                stage.set_tokens(accepted_count);
                 Ok((setup.batch_i32[..accepted_count].to_vec(), next_tok))
             })());
         }
         self.mtp.as_ref()?;
         Some((|| {
+            let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
             let setup = self.run_mtp_draft(anchor, n, None)?;
             let target_argmax = self
                 .verify_tokens_looped_argmax(&setup.batch_u32)
@@ -772,6 +782,7 @@ impl SpeculativeDraft for DeviceModel {
                 .map_err(|e| e.to_string())?;
             self.inject_mtp_taps_if_active(setup.pos, accepted_count)
                 .map_err(|e| e.to_string())?;
+            stage.set_tokens(accepted_count);
             Ok((setup.batch_i32[..accepted_count].to_vec(), next_tok))
         })())
     }

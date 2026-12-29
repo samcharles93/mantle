@@ -152,6 +152,13 @@ impl Recorder {
         state.started = Some(Instant::now());
     }
 
+    fn set_stage_tokens(&self, tokens: usize) {
+        let mut state = self.state.borrow_mut();
+        if state.depth == 1 {
+            state.tokens = tokens;
+        }
+    }
+
     /// Ends the outermost stage: drains the stream, then turns every record
     /// into a sample.
     fn end_stage(&self) {
@@ -362,6 +369,15 @@ impl StageGuard {
         }
         Self(recorder)
     }
+
+    /// Updates the token count attributed to the outermost open stage, for
+    /// speculative decode rounds whose emitted token count is known only after
+    /// verification.
+    pub(crate) fn set_tokens(&self, tokens: usize) {
+        if let Some(recorder) = &self.0 {
+            recorder.set_stage_tokens(tokens);
+        }
+    }
 }
 
 impl Drop for StageGuard {
@@ -497,5 +513,28 @@ mod tests {
             );
         }
         assert!(!evaluated.get(), "the cost is only computed when profiling");
+    }
+
+    #[test]
+    fn stage_guard_set_tokens_updates_outermost_token_count() {
+        let _gpu = mantle_testkit::gpu_lock();
+        let Some(cuda) = device() else { return };
+        let cuda = cuda.with_profiler().expect("profiler");
+        let handle = cuda.profile_handle().expect("handle");
+        let mut dst = cuda.alloc_f32(1024).expect("alloc");
+        let src = cuda.alloc_f32(1024).expect("alloc");
+        {
+            let outer = StageGuard::new(&cuda, Stage::Decode, 0);
+            {
+                let inner = StageGuard::new(&cuda, Stage::Decode, 1);
+                inner.set_tokens(99);
+            }
+            let _span = span!(&cuda, Op::SidecarDraft, Cost::traffic(0), "draft");
+            adds(&cuda, &mut dst, &src, 1024, 1);
+            outer.set_tokens(4);
+        }
+        let text = handle.report();
+        assert!(text.contains("Decode: 1 pass, 4 tokens"), "{text}");
+        assert!(text.contains("sidecar draft"), "{text}");
     }
 }

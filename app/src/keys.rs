@@ -11,6 +11,7 @@
 //! Only a terminal on stdin is read, and the bar needs stdout and stderr on a
 //! terminal too; piped input and output are untouched.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -48,6 +49,61 @@ pub struct Typed {
 /// Takes what was typed during the last turns.
 pub fn take() -> Typed {
     lock(&TYPED).take()
+}
+
+/// Pops the oldest queued line without disturbing remaining queued lines or
+/// the unsubmitted draft, so the streaming input bar keeps showing them across
+/// consecutive queued turns.
+pub fn pop_queued() -> Option<String> {
+    lock(&TYPED).pop_queued()
+}
+
+/// Takes only the unsubmitted draft text, leaving the queue untouched.
+pub fn take_draft() -> String {
+    lock(&TYPED).take_draft()
+}
+
+/// Seeds queued lines and a draft in unit tests without opening a terminal.
+#[cfg(test)]
+pub fn seed_for_test(queued: Vec<String>, draft: &str) {
+    let mut editor = lock(&TYPED);
+    editor.queued = queued.into();
+    editor.draft = draft.to_string();
+}
+
+/// Prints the prompt divider rule matching the streaming input bar when the
+/// interactive chat bar is active on a terminal.
+pub fn print_prompt_rule() {
+    if !BAR.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(cols) = bar_cols() else {
+        return;
+    };
+    let styled = rule_line(cols, 0, true);
+    let plain = rule_line(cols, 0, false);
+    crate::style::styled_notice(&styled, &plain);
+}
+
+#[cfg(unix)]
+fn bar_cols() -> Option<usize> {
+    imp::bar_cols()
+}
+
+#[cfg(windows)]
+fn bar_cols() -> Option<usize> {
+    use std::io::{self, IsTerminal};
+    use std::os::windows::io::AsRawHandle;
+    if !(io::stdout().is_terminal() && io::stderr().is_terminal()) {
+        return None;
+    }
+    let (rows, cols) = imp::size(io::stderr().as_raw_handle())?;
+    (rows >= 6 && cols >= 20).then_some(cols as usize)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn bar_cols() -> Option<usize> {
+    None
 }
 
 /// Stops the watcher and restores the terminal when dropped.
@@ -103,7 +159,7 @@ enum Escape {
 #[derive(Debug)]
 pub struct LineEditor {
     draft: String,
-    queued: Vec<String>,
+    queued: VecDeque<String>,
     #[cfg(any(unix, test))]
     escape: Escape,
     /// The start of a UTF-8 character whose other bytes have not arrived.
@@ -115,7 +171,7 @@ impl LineEditor {
     const fn new() -> Self {
         Self {
             draft: String::new(),
-            queued: Vec::new(),
+            queued: VecDeque::new(),
             #[cfg(any(unix, test))]
             escape: Escape::None,
             #[cfg(any(unix, test))]
@@ -125,9 +181,17 @@ impl LineEditor {
 
     fn take(&mut self) -> Typed {
         Typed {
-            queued: std::mem::take(&mut self.queued),
+            queued: std::mem::take(&mut self.queued).into(),
             draft: std::mem::take(&mut self.draft),
         }
+    }
+
+    fn pop_queued(&mut self) -> Option<String> {
+        self.queued.pop_front()
+    }
+
+    fn take_draft(&mut self) -> String {
+        std::mem::take(&mut self.draft)
     }
 }
 
@@ -208,7 +272,7 @@ impl LineEditor {
             '\r' | '\n' => {
                 let line = self.draft.trim();
                 if !line.is_empty() {
-                    self.queued.push(line.to_string());
+                    self.queued.push_back(line.to_string());
                 }
                 self.draft.clear();
             }
@@ -236,12 +300,12 @@ impl LineEditor {
     }
 }
 
-/// The bar's two rows, `cols` wide at most: a subtle rule (showing queued count
-/// when non-zero), and the line being typed (its end, when wider than the screen).
+/// The divider rule above the input line (`cols - 1` wide so it never wraps),
+/// labelling the queued message count when non-zero.
 #[cfg(any(unix, windows, test))]
-fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) {
+pub(crate) fn rule_line(cols: usize, queued: usize, styled: bool) -> String {
     let width = cols.saturating_sub(1);
-    let rule: String = match editor.queued.len() {
+    let rule: String = match queued {
         0 => std::iter::repeat_n('─', width).collect(),
         n => {
             let label = format!(" {n} queued ");
@@ -253,6 +317,19 @@ fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) 
                 .collect()
         }
     };
+    if styled {
+        format!("\x1b[2m{rule}\x1b[0m")
+    } else {
+        rule
+    }
+}
+
+/// The bar's two rows, `cols` wide at most: a subtle rule (showing queued count
+/// when non-zero), and the line being typed (its end, when wider than the screen).
+#[cfg(any(unix, windows, test))]
+fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) {
+    let width = cols.saturating_sub(1);
+    let rule = rule_line(cols, editor.queued.len(), styled);
     let prompt = "> ";
     let room = width.saturating_sub(prompt.chars().count() + 1);
     let count = editor.draft.chars().count();
@@ -262,10 +339,7 @@ fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) 
         .skip(count.saturating_sub(room))
         .collect();
     match styled {
-        true => (
-            format!("\x1b[2m{rule}\x1b[0m"),
-            format!("{prompt}{shown}\x1b[7m \x1b[0m"),
-        ),
+        true => (rule, format!("{prompt}{shown}\x1b[7m \x1b[0m")),
         false => (rule, format!("{prompt}{shown}_")),
     }
 }
@@ -359,6 +433,14 @@ mod imp {
         unsafe { libc::isatty(fd) == 1 }
     }
 
+    pub(super) fn bar_cols() -> Option<usize> {
+        if !(is_terminal(libc::STDOUT_FILENO) && is_terminal(libc::STDERR_FILENO)) {
+            return None;
+        }
+        let (rows, cols) = size(libc::STDERR_FILENO)?;
+        (rows >= 6 && cols >= 20).then_some(cols as usize)
+    }
+
     impl Watcher {
         pub fn start_stdin(
             cancel: &'static AtomicBool,
@@ -398,12 +480,16 @@ mod imp {
             if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &keys) } != 0 {
                 return None;
             }
+            let bar = out.and_then(Bar::open);
+            if let Some(bar) = &bar {
+                bar.draw(&lock(typed));
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let spawned = {
                 let stop = Arc::clone(&stop);
                 std::thread::Builder::new()
                     .name("keys".into())
-                    .spawn(move || read_loop(fd, out, &stop, cancel, typed))
+                    .spawn(move || read_loop(fd, out, bar, &stop, cancel, typed))
             };
             match spawned {
                 Ok(thread) => Some(Self {
@@ -498,14 +584,11 @@ mod imp {
     fn read_loop(
         fd: RawFd,
         out: Option<RawFd>,
+        mut bar: Option<Bar>,
         stop: &AtomicBool,
         cancel: &AtomicBool,
         typed: &Mutex<LineEditor>,
     ) {
-        let mut bar = out.and_then(Bar::open);
-        if let Some(bar) = &bar {
-            bar.draw(&lock(typed));
-        }
         let mut buf = [0u8; 256];
         while !stop.load(Ordering::SeqCst) {
             if bar.as_ref().is_some_and(Bar::resized) {
@@ -685,6 +768,33 @@ mod tests {
         assert_eq!(rule.chars().count(), 79);
         assert!(rule.chars().all(|c| c == '─'), "{rule}");
         assert_eq!(line, "> _");
+    }
+
+    #[test]
+    fn pop_queued_preserves_remaining_queue_and_draft_for_the_bar() {
+        let mut editor = typed(&[b"/tools code\r", b"/tools coding\r", b"testing..."]);
+        assert_eq!(editor.pop_queued().as_deref(), Some("/tools code"));
+        let (rule, line) = bar_rows(30, &editor, false);
+        assert!(rule.starts_with("── 1 queued ─"), "{rule}");
+        assert_eq!(line, "> testing..._");
+
+        assert_eq!(editor.pop_queued().as_deref(), Some("/tools coding"));
+        let (rule, line) = bar_rows(30, &editor, false);
+        assert!(rule.chars().all(|c| c == '─'), "{rule}");
+        assert_eq!(line, "> testing..._");
+
+        assert_eq!(editor.pop_queued(), None);
+        assert_eq!(editor.take_draft(), "testing...");
+        assert_eq!(editor.take(), Typed::default());
+    }
+
+    #[test]
+    fn rule_line_matches_bar_width_plain_and_styled() {
+        let plain = rule_line(40, 0, false);
+        assert_eq!(plain.chars().count(), 39);
+        assert!(plain.chars().all(|c| c == '─'), "{plain}");
+        let styled = rule_line(40, 0, true);
+        assert_eq!(styled, format!("\x1b[2m{plain}\x1b[0m"));
     }
 }
 
@@ -875,6 +985,31 @@ mod pty_tests {
             close.contains("\x1b[r"),
             "the whole screen is given back: {close:?}"
         );
+    }
+
+    #[test]
+    fn the_bar_renders_existing_queue_and_draft_immediately_on_open() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        static TYPED: Mutex<LineEditor> = Mutex::new(LineEditor::new());
+        {
+            let mut editor = TYPED.lock().unwrap();
+            editor.take();
+            editor.feed(b"second msg\rtesting...");
+        }
+        let pty = Pty::open(24, 80);
+        let watcher = Watcher::start(pty.slave, Some(pty.slave), &CANCEL, &TYPED)
+            .expect("a pty is a terminal");
+        let open = pty.drawn();
+        assert!(
+            open.contains("── 1 queued ─"),
+            "remaining queue count must render immediately on open: {open:?}"
+        );
+        assert!(
+            open.contains("> testing..."),
+            "existing draft must render immediately on open: {open:?}"
+        );
+        watcher.finish();
+        TYPED.lock().unwrap().take();
     }
 
     #[test]

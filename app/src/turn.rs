@@ -1085,8 +1085,9 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 style::notice(&sc.banner_label());
             }
             configure_engine_profile(opts.profile, false);
+            let sidecar_bytes = device.sidecar_residency_bytes();
             let profile = device.profile_handle().map(|handle| {
-                let residency_header = report.summary();
+                let residency_header = format_residency_header(&report.summary(), sidecar_bytes);
                 Box::new(move || format!("{residency_header}\n{}", handle.report()))
                     as ProfileReport
             });
@@ -1267,6 +1268,20 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         }
     };
     Ok(live(turns, None, "cpu", active_specache))
+}
+
+/// Appends the attached sidecar drafter's VRAM footprint to a CUDA residency
+/// summary line before `, free ...` so `--profile` reports sidecar memory.
+#[cfg(any(feature = "cuda", test))]
+fn format_residency_header(summary: &str, sidecar_bytes: usize) -> String {
+    if sidecar_bytes == 0 {
+        return summary.to_string();
+    }
+    let sidecar = crate::human::bytes(sidecar_bytes as u64);
+    match summary.rsplit_once(", free ") {
+        Some((head, tail)) => format!("{head}, sidecar {sidecar}, free {tail}"),
+        None => format!("{summary}, sidecar {sidecar}"),
+    }
 }
 
 fn load_d1_config(
@@ -1531,6 +1546,20 @@ pub(crate) mod tests {
         assert_eq!(Stop::of(&stats(10, false), 10, true), Stop::Context);
         assert_eq!(Stop::of(&stats(4, true), 10, true), Stop::Cancelled);
         assert_eq!(Stop::of(&stats(4, false), -1, false), Stop::Eos);
+    }
+
+    #[test]
+    fn residency_header_inserts_sidecar_bytes_before_free() {
+        let base = "residency: ctx 20992, moe 1 dev / 23 host (0 pooled, 23 pinned 12.28GiB), weights 1.77GiB, kv 798.7MiB, free 373.2MiB";
+        assert_eq!(format_residency_header(base, 0), base);
+        assert_eq!(
+            format_residency_header(base, 280 << 20),
+            "residency: ctx 20992, moe 1 dev / 23 host (0 pooled, 23 pinned 12.28GiB), weights 1.77GiB, kv 798.7MiB, sidecar 280MiB, free 373.2MiB"
+        );
+        assert_eq!(
+            format_residency_header("residency: custom", 64 << 20),
+            "residency: custom, sidecar 64MiB"
+        );
     }
 
     /// Parses `mantle run` with these arguments.

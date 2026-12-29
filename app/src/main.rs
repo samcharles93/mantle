@@ -715,16 +715,18 @@ pub(crate) fn inspect_draft_model_kind(path: &Path) -> Result<DraftModelKind, St
     }
 }
 
-/// Working scratch, target tap capture, and allocator granule headroom reserved
-/// alongside sidecar weights.
+/// Working scratch, target verify/tap capture, allocator granule rounding,
+/// Stage-1 CUDA graphs, and prefill-batch headroom reserved alongside sidecar
+/// weights and KV/logits buffers.
 #[cfg(any(feature = "cuda", test))]
-const DFLASH2_VRAM_HEADROOM: usize = 96 << 20;
+const DFLASH2_VRAM_HEADROOM: usize = 176 << 20;
 #[cfg(any(feature = "cuda", test))]
 const DSPINE2_VRAM_HEADROOM: usize = 112 << 20;
 
 /// Estimates device VRAM needed for a sidecar drafter (`DFlash2` / `DSpine2`)
-/// from its tensor index, SWA KV / bridge tables, and runtime headroom.
-/// Returns `Ok(None)` when `draft_path` is not a sidecar container.
+/// from its tensor index, SWA KV / bridge tables, logits/verify buffers, and
+/// runtime headroom. Returns `Ok(None)` when `draft_path` is not a sidecar
+/// container.
 #[cfg(any(feature = "cuda", test))]
 fn estimate_sidecar_vram_reserve(
     draft_path: &Path,
@@ -746,18 +748,40 @@ fn estimate_sidecar_vram_reserve(
     let extra_bytes = match &sidecar_cfg {
         mantle_engine::SidecarConfig::DFlash2(cfg) => {
             let layers = usize::try_from(cfg.num_hidden_layers.max(0)).unwrap_or(0);
-            let win = usize::try_from(cfg.sliding_window.max(0))
-                .unwrap_or(0)
-                .min(2048);
+            let cache_len = if cfg.sliding_window > 0 {
+                usize::try_from(cfg.sliding_window).unwrap_or(0)
+            } else if cfg.max_position_embeddings > 0 {
+                usize::try_from(cfg.max_position_embeddings)
+                    .unwrap_or(0)
+                    .min(4096)
+            } else {
+                2048
+            };
             let kv_heads = usize::try_from(cfg.num_key_value_heads.max(0)).unwrap_or(0);
             let hd = usize::try_from(cfg.head_dim.max(0)).unwrap_or(0);
             let kv_bytes = layers
-                .saturating_mul(win)
+                .saturating_mul(cache_len)
                 .saturating_mul(2)
                 .saturating_mul(kv_heads)
                 .saturating_mul(hd)
                 .saturating_mul(2);
-            kv_bytes.saturating_add(DFLASH2_VRAM_HEADROOM)
+            // Account for DFlash2 `logits` (`max_draft * vocab * f32`), lazy
+            // `logits_padded` / `screen_scores_scratch` (`max_draft * vocab * f32`),
+            // and target `verify_logits` (`block_size * vocab * f32`).
+            let block_size = usize::try_from(cfg.block_size)
+                .ok()
+                .filter(|&b| b > 0)
+                .unwrap_or(8);
+            let max_draft = block_size.saturating_sub(1);
+            let vocab = usize::try_from(cfg.vocab_size.max(0)).unwrap_or(0);
+            let logits_bytes = max_draft
+                .saturating_mul(2)
+                .saturating_add(block_size)
+                .saturating_mul(vocab)
+                .saturating_mul(4);
+            kv_bytes
+                .saturating_add(logits_bytes)
+                .saturating_add(DFLASH2_VRAM_HEADROOM)
         }
         mantle_engine::SidecarConfig::DSpine2(cfg) => {
             let emb_core = if cfg.enable_qsp_bridge {
@@ -3127,20 +3151,34 @@ mod tests {
         ];
         let dflash = write_indexed_mcf(
             "dflash2_res.mcf",
-            br#"{"architectures":["DFlash2DraftModel"],"num_hidden_layers":5,"sliding_window":2048,"num_key_value_heads":2,"head_dim":128}"#,
+            br#"{"architectures":["DFlash2DraftModel"],"num_hidden_layers":5,"sliding_window":2048,"num_key_value_heads":2,"head_dim":128,"vocab_size":201024,"dflash_config":{"block_size":8}}"#,
             &dflash_records,
         );
         let dflash_kv = 5 * 2048 * 2 * 2 * 128 * 2;
+        let dflash_logits = (2 * 7 + 8) * 201024 * 4;
         assert_eq!(
             estimate_sidecar_vram_reserve(&dflash, false),
-            Ok(Some(1_048_576 + dflash_kv + DFLASH2_VRAM_HEADROOM))
+            Ok(Some(
+                1_048_576 + dflash_kv + dflash_logits + DFLASH2_VRAM_HEADROOM
+            ))
         );
         let codebook_bf16 = 2 * 1000 * 64 * 2;
         assert_eq!(
             estimate_sidecar_vram_reserve(&dflash, true),
             Ok(Some(
-                1_048_576 + codebook_bf16 + dflash_kv + DFLASH2_VRAM_HEADROOM
+                1_048_576 + codebook_bf16 + dflash_kv + dflash_logits + DFLASH2_VRAM_HEADROOM
             ))
+        );
+
+        let dflash_no_swa = write_indexed_mcf(
+            "dflash2_noswa_res.mcf",
+            br#"{"architectures":["DFlash2DraftModel"],"num_hidden_layers":5,"max_position_embeddings":8192,"num_key_value_heads":2,"head_dim":128}"#,
+            &dflash_records,
+        );
+        let dflash_noswa_kv = 5 * 4096 * 2 * 2 * 128 * 2;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dflash_no_swa, false),
+            Ok(Some(1_048_576 + dflash_noswa_kv + DFLASH2_VRAM_HEADROOM))
         );
 
         let dspine_records = vec![mcf::TensorIndexRecord {
