@@ -9,9 +9,7 @@
 //! per second, so spawning scoped threads per call would dominate the runtime.
 
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use crate::quant::{
-    BLOCK, DecodedWeights, Nq4Planes, Nq4PlanesRef, QuantVec, WScales, fill_nq4_planes,
-};
+use crate::quant::{BLOCK, DecodedWeights, Nq4PlanesRef, QuantVec, WScales, fill_nq4_planes};
 use crate::{bf16, cpu, quant};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -169,6 +167,47 @@ pub fn quant_matvec(
     });
 }
 
+/// Builds `nq4`/`aq4` activation byte planes inside thread-local scratch so
+/// decode matvecs avoid per-call heap allocations while staying safe under
+/// nested Rayon work-stealing.
+fn with_nq4_planes<R>(
+    wants_planes: bool,
+    x: &QuantVec<'_>,
+    blocks_per_row: usize,
+    f: impl FnOnce(Option<Nq4PlanesRef<'_>>) -> R,
+) -> R {
+    if !wants_planes {
+        return f(None);
+    }
+    let need = quant::nq4_planes_bytes(blocks_per_row);
+    if need == 0 {
+        return f(None);
+    }
+    thread_local! {
+        static NQ4_PLANES: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    struct PlanesGuard(Vec<u8>);
+    impl Drop for PlanesGuard {
+        fn drop(&mut self) {
+            let buf = std::mem::take(&mut self.0);
+            let _ = NQ4_PLANES.try_with(|cell| {
+                let prev = cell.take();
+                cell.set(if buf.capacity() >= prev.capacity() {
+                    buf
+                } else {
+                    prev
+                });
+            });
+        }
+    }
+    let mut guard = PlanesGuard(NQ4_PLANES.with(std::cell::Cell::take));
+    if guard.0.len() < need {
+        guard.0.resize(need, 0);
+    }
+    let planes_ref = fill_nq4_planes(&mut guard.0[..need], x, blocks_per_row);
+    f(planes_ref)
+}
+
 /// On-disk `k6` or `nq4` matvec split across the row range.
 pub fn quant_matvec_decoded(
     dst: &mut [f32],
@@ -178,15 +217,16 @@ pub fn quant_matvec_decoded(
     cols: usize,
 ) {
     // Every row chunk reads the same activation, so split it once here.
-    let planes = if w.wants_planes() {
-        quant::nq4_planes(x, blocks_per_row)
-    } else {
-        None
-    };
-    let planes_ref = planes.as_ref().map(Nq4Planes::as_ref_planes);
-    quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
-        w.slice_rows(r0, blocks_per_row)
-            .matvec_prepared(out, blocks_per_row, x, cols, planes_ref);
+    with_nq4_planes(w.wants_planes(), x, blocks_per_row, |planes_ref| {
+        quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
+            w.slice_rows(r0, blocks_per_row).matvec_prepared(
+                out,
+                blocks_per_row,
+                x,
+                cols,
+                planes_ref,
+            );
+        });
     });
 }
 
@@ -284,19 +324,16 @@ pub fn quant_matvec_decoded_group<const N: usize>(
     x: &QuantVec<'_>,
     cols: usize,
 ) {
-    let planes = if w.iter().any(DecodedWeights::wants_planes) {
-        quant::nq4_planes(x, blocks_per_row)
-    } else {
-        None
-    };
-    let planes_ref = planes.as_ref().map(Nq4Planes::as_ref_planes);
-    quant_matvec_group_with(
-        dst,
-        blocks_per_row,
-        cols,
-        |idx, r0| w[idx].slice_rows(r0, blocks_per_row),
-        |sub, out| sub.matvec_prepared(out, blocks_per_row, x, cols, planes_ref),
-    );
+    let wants = w.iter().any(DecodedWeights::wants_planes);
+    with_nq4_planes(wants, x, blocks_per_row, |planes_ref| {
+        quant_matvec_group_with(
+            dst,
+            blocks_per_row,
+            cols,
+            |idx, r0| w[idx].slice_rows(r0, blocks_per_row),
+            |sub, out| sub.matvec_prepared(out, blocks_per_row, x, cols, planes_ref),
+        );
+    });
 }
 
 /// One slot in a [`quant_matvec_decoded_batch`] call: its starting weight rows,

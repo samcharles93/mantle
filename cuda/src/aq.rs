@@ -513,4 +513,150 @@ mod tests {
             assert!(w.decode_row(&cuda, rows, &mut row).is_err());
         }
     }
+
+    /// Verifies the `ROWS = 4` multi-segment dispatch path across both forms,
+    /// a partial final 32-column block, inline Q+gate head deinterleave,
+    /// segment boundaries straddling a 4-row warp (including a 1-row middle
+    /// segment), and a non-multiple-of-4 total row tail.
+    #[test]
+    fn aq_matvec_multi_split_rows4_matches_single_row_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu = mantle_testkit::gpu_lock();
+        let cols = 291usize;
+        let bpr = cols.div_ceil(32);
+        let head_dim = 3usize;
+        let min_rows4 = (cuda.sm_count() * 32).max(1024);
+        let mut n_heads = min_rows4.div_ceil(2).div_ceil(2 * head_dim).max(3);
+        if n_heads.is_multiple_of(2) {
+            n_heads += 1;
+        }
+        // rows0 % 4 == 2 and rows1 == 1 so one ROWS=4 warp spans all three segments.
+        let rows0 = n_heads * 2 * head_dim;
+        let rows1 = 1usize;
+        let base_v = min_rows4.saturating_sub(rows0 + rows1).max(17);
+        let rows2 = base_v + ((4 - (base_v % 4)) % 4);
+        let total_rows = rows0 + rows1 + rows2;
+        assert!(total_rows >= min_rows4);
+        assert_eq!(total_rows % 4, 3);
+
+        let x_host: Vec<f32> = (0..cols)
+            .map(|c| ((c as f32) * 0.23).cos() * 1.4 - (c % 7) as f32 * 0.04)
+            .collect();
+        let x = cuda.alloc_from(&x_host).unwrap();
+        let mut xq = cuda.alloc_i8(bpr * 32).unwrap();
+        let mut xsc = cuda.alloc_f32(bpr).unwrap();
+        quant_decode_quantize_x_batch(&cuda, &mut xq, &mut xsc, &x, 1, cols, bpr).unwrap();
+
+        let make_weights = |rows: usize, seed: usize, dtype: mcf::DType| -> AqWeights {
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let k = i + seed * 997;
+                    ((k as f32) * 0.137).sin() * 1.5 + ((k % 13) as f32 - 6.0) * 0.05
+                })
+                .collect();
+            let payload = mcf::encode_aq_tensor(&src, rows, cols, dtype).unwrap();
+            let layout = mcf::aq_payload_layout_for(&[rows as u64, cols as u64], dtype).unwrap();
+            AqWeights::from_payload(&cuda, &payload, &layout).unwrap()
+        };
+
+        for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+            let dtype = mcf::aq_dtype(form);
+            let w0 = make_weights(rows0, 1, dtype);
+            let w1 = make_weights(rows1, 2, dtype);
+            let w2 = make_weights(rows2, 3, dtype);
+
+            let mut ref0 = cuda.alloc_f32(rows0).unwrap();
+            let mut ref1 = cuda.alloc_f32(rows1).unwrap();
+            let mut ref2 = cuda.alloc_f32(rows2).unwrap();
+            w0.matvec_batch(&cuda, &xq, &xsc, &mut ref0, 1).unwrap();
+            w1.matvec_batch(&cuda, &xq, &xsc, &mut ref1, 1).unwrap();
+            w2.matvec_batch(&cuda, &xq, &xsc, &mut ref2, 1).unwrap();
+
+            let mut want0 = vec![0.0f32; rows0];
+            let mut want1 = vec![0.0f32; rows1];
+            let mut want2 = vec![0.0f32; rows2];
+            ref0.download(&cuda, &mut want0).unwrap();
+            ref1.download(&cuda, &mut want1).unwrap();
+            ref2.download(&cuda, &mut want2).unwrap();
+
+            let mut y_q = cuda.alloc_f32(rows0 / 2).unwrap();
+            let mut y_gate = cuda.alloc_f32(rows0 / 2).unwrap();
+            let mut y_k = cuda.alloc_f32(rows1).unwrap();
+            let mut y_v = cuda.alloc_f32(rows2).unwrap();
+            let mut segs = [
+                AqSegment {
+                    codes: &w0.codes,
+                    scales: &w0.scales,
+                    bias: &w0.bias,
+                    y: &mut y_q,
+                    rows: rows0,
+                },
+                AqSegment {
+                    codes: &w1.codes,
+                    scales: &w1.scales,
+                    bias: &w1.bias,
+                    y: &mut y_k,
+                    rows: rows1,
+                },
+                AqSegment {
+                    codes: &w2.codes,
+                    scales: &w2.scales,
+                    bias: &w2.bias,
+                    y: &mut y_v,
+                    rows: rows2,
+                },
+            ];
+            aq_matvec_multi_split(
+                &cuda,
+                &mut segs,
+                Some((&mut y_gate, head_dim)),
+                &xq,
+                &xsc,
+                cols,
+                bpr,
+                w0.group,
+                form,
+            )
+            .unwrap();
+
+            let mut got_q = vec![0.0f32; rows0 / 2];
+            let mut got_gate = vec![0.0f32; rows0 / 2];
+            let mut got_k = vec![0.0f32; rows1];
+            let mut got_v = vec![0.0f32; rows2];
+            y_q.download(&cuda, &mut got_q).unwrap();
+            y_gate.download(&cuda, &mut got_gate).unwrap();
+            y_k.download(&cuda, &mut got_k).unwrap();
+            y_v.download(&cuda, &mut got_v).unwrap();
+
+            let check_close = |label: &str, got: f32, want: f32| {
+                let tol = want.abs() * 1e-6 + 1e-6;
+                assert!(
+                    (got - want).abs() <= tol,
+                    "{form:?} {label}: got {got} want {want} (diff {:e})",
+                    (got - want).abs()
+                );
+            };
+            for h in 0..n_heads {
+                for d in 0..head_dim {
+                    let q_want = want0[h * 2 * head_dim + d];
+                    let g_want = want0[h * 2 * head_dim + head_dim + d];
+                    check_close(&format!("q[{h},{d}]"), got_q[h * head_dim + d], q_want);
+                    check_close(
+                        &format!("gate[{h},{d}]"),
+                        got_gate[h * head_dim + d],
+                        g_want,
+                    );
+                }
+            }
+            for r in 0..rows1 {
+                check_close(&format!("k[{r}]"), got_k[r], want1[r]);
+            }
+            for r in 0..rows2 {
+                check_close(&format!("v[{r}]"), got_v[r], want2[r]);
+            }
+        }
+    }
 }

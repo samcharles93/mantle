@@ -1034,3 +1034,483 @@ pub(super) fn upload_values(cuda: &Cuda, values: &LoadedVec) -> Result<DeviceBuf
 pub(super) fn ones(cuda: &Cuda, len: usize) -> Result<DeviceBuffer, CudaError> {
     cuda.alloc_from(&vec![1.0f32; len])
 }
+
+/// Source bytes for one device buffer of a staged host weight.
+pub(super) enum StagedBytes<'a> {
+    /// Raw bytes copied verbatim into the pinned staging buffer.
+    Raw(&'a [u8]),
+    /// Little-endian IEEE-754 f16 values widened losslessly to little-endian
+    /// f32 bytes during the copy into the pinned staging buffer.
+    F16AsF32(&'a [u8]),
+}
+
+impl StagedBytes<'_> {
+    fn byte_len(&self) -> Option<usize> {
+        match self {
+            Self::Raw(bytes) => Some(bytes.len()),
+            Self::F16AsF32(bytes) => {
+                if !bytes.len().is_multiple_of(2) {
+                    return None;
+                }
+                bytes.len().checked_mul(2)
+            }
+        }
+    }
+
+    fn write_into(&self, dst: &mut [u8]) {
+        match self {
+            Self::Raw(bytes) => dst[..bytes.len()].copy_from_slice(bytes),
+            Self::F16AsF32(bytes) => {
+                let (src_chunks, _) = bytes.as_chunks::<2>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                for (src_chunk, dst_chunk) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                    let val = mcf::fp16_to_f32(u16::from_le_bytes(*src_chunk));
+                    *dst_chunk = val.to_le_bytes();
+                }
+            }
+        }
+    }
+}
+
+/// One typed device buffer needed by a staged host weight.
+pub(super) struct StagedRegion<'a> {
+    dtype: DType,
+    elems: usize,
+    bytes: StagedBytes<'a>,
+}
+
+impl StagedRegion<'_> {
+    fn byte_len(&self) -> Option<usize> {
+        let len = self.bytes.byte_len()?;
+        let expected = self.elems.checked_mul(self.dtype.size())?;
+        (self.elems > 0 && len == expected).then_some(len)
+    }
+}
+
+/// Host-side description of a `Weight` ready to be staged asynchronously into a
+/// reusable [`StagedWeightSlot`].
+pub(super) struct StagedWeightSpec<'a> {
+    pub(super) name: &'a str,
+    pub(super) layout: ResidentLayout,
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) stride: usize,
+    primary: StagedRegion<'a>,
+    scales: Option<StagedRegion<'a>>,
+    sub_scales: Option<StagedRegion<'a>>,
+}
+
+impl<'a> StagedWeightSpec<'a> {
+    /// Builds a staging descriptor for `weight`, or returns `None` when the
+    /// weight layout cannot be staged onto the GPU directly.
+    pub(super) fn from_weight(weight: &'a Weight) -> Option<Self> {
+        let mat = weight.mat();
+        if mat.rows == 0 || mat.cols == 0 || mat.stride < mat.cols {
+            return None;
+        }
+        let spec = match weight {
+            Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
+                let elems = mat.rows.checked_mul(mat.stride)?;
+                let (layout, dtype, src_elem_bytes, copy_raw) = match mat.dtype {
+                    ModelDType::BF16 => (ResidentLayout::DenseBf16, DType::BF16, 2usize, true),
+                    ModelDType::F32 => (ResidentLayout::DenseF32, DType::F32, 4usize, true),
+                    ModelDType::F16 => (ResidentLayout::DenseF32, DType::F32, 2usize, false),
+                    _ => return None,
+                };
+                let src_bytes = elems.checked_mul(src_elem_bytes)?;
+                if mat.raw().len() < src_bytes {
+                    return None;
+                }
+                let staged_bytes = if copy_raw {
+                    StagedBytes::Raw(&mat.raw()[..src_bytes])
+                } else {
+                    StagedBytes::F16AsF32(&mat.raw()[..src_bytes])
+                };
+                Self {
+                    name: weight.name(),
+                    layout,
+                    rows: mat.rows,
+                    cols: mat.cols,
+                    stride: mat.stride,
+                    primary: StagedRegion {
+                        dtype,
+                        elems,
+                        bytes: staged_bytes,
+                    },
+                    scales: None,
+                    sub_scales: None,
+                }
+            }
+            Weight::Quant { mat, cache: qc, .. } => {
+                if qc.q.is_empty() || qc.scales.is_empty() {
+                    return None;
+                }
+                let scale_bytes = qc.scales.len().checked_mul(std::mem::size_of::<f32>())?;
+                // SAFETY: `qc.q` holds `qc.q.len()` initialized `i8` bytes and
+                // `qc.scales` holds `qc.scales.len()` initialized `f32` values.
+                let q_raw =
+                    unsafe { std::slice::from_raw_parts(qc.q.as_ptr().cast::<u8>(), qc.q.len()) };
+                let scales_raw = unsafe {
+                    std::slice::from_raw_parts(qc.scales.as_ptr().cast::<u8>(), scale_bytes)
+                };
+                Self {
+                    name: weight.name(),
+                    layout: ResidentLayout::CachedInt8 {
+                        blocks_per_row: qc.blocks_per_row,
+                    },
+                    rows: mat.rows,
+                    cols: mat.cols,
+                    stride: mat.cols,
+                    primary: StagedRegion {
+                        dtype: DType::I8,
+                        elems: qc.q.len(),
+                        bytes: StagedBytes::Raw(q_raw),
+                    },
+                    scales: Some(StagedRegion {
+                        dtype: DType::F32,
+                        elems: qc.scales.len(),
+                        bytes: StagedBytes::Raw(scales_raw),
+                    }),
+                    sub_scales: None,
+                }
+            }
+            Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+                let (layout, regions) = raw_quant_regions(weight, mat).ok()?;
+                if regions.data.is_empty()
+                    || regions.scales.is_empty()
+                    || !regions.scales.len().is_multiple_of(2)
+                {
+                    return None;
+                }
+                if let ResidentLayout::CachedInt8 { .. } = layout {
+                    Self {
+                        name: weight.name(),
+                        layout,
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        stride: mat.cols,
+                        primary: StagedRegion {
+                            dtype: DType::I8,
+                            elems: regions.data.len(),
+                            bytes: StagedBytes::Raw(regions.data),
+                        },
+                        scales: Some(StagedRegion {
+                            dtype: DType::F32,
+                            elems: regions.scales.len() / 2,
+                            bytes: StagedBytes::F16AsF32(regions.scales),
+                        }),
+                        sub_scales: None,
+                    }
+                } else {
+                    let sub_scales = match regions.sub {
+                        Some(sub) if matches!(layout, ResidentLayout::RawAq4 { .. }) => {
+                            if sub.is_empty() || !sub.len().is_multiple_of(2) {
+                                return None;
+                            }
+                            Some(StagedRegion {
+                                dtype: DType::F16,
+                                elems: sub.len() / 2,
+                                bytes: StagedBytes::Raw(sub),
+                            })
+                        }
+                        Some(sub) => {
+                            if sub.is_empty() {
+                                return None;
+                            }
+                            Some(StagedRegion {
+                                dtype: DType::U8,
+                                elems: sub.len(),
+                                bytes: StagedBytes::Raw(sub),
+                            })
+                        }
+                        None => None,
+                    };
+                    Self {
+                        name: weight.name(),
+                        layout,
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        stride: mat.cols,
+                        primary: StagedRegion {
+                            dtype: DType::U8,
+                            elems: regions.data.len(),
+                            bytes: StagedBytes::Raw(regions.data),
+                        },
+                        scales: Some(StagedRegion {
+                            dtype: DType::F16,
+                            elems: regions.scales.len() / 2,
+                            bytes: StagedBytes::Raw(regions.scales),
+                        }),
+                        sub_scales,
+                    }
+                }
+            }
+        };
+        spec.device_bytes()?;
+        spec.pinned_layout()?;
+        Some(spec)
+    }
+
+    pub(super) fn device_bytes(&self) -> Option<usize> {
+        let mut total = self.primary.byte_len()?;
+        if let Some(scales) = &self.scales {
+            total = total.checked_add(scales.byte_len()?)?;
+        }
+        if let Some(sub) = &self.sub_scales {
+            total = total.checked_add(sub.byte_len()?)?;
+        }
+        Some(total)
+    }
+
+    /// `(primary_off, scales_off, sub_scales_off, total_bytes)` within one
+    /// contiguous pinned staging buffer, 16-byte aligned between regions.
+    pub(super) fn pinned_layout(&self) -> Option<(usize, usize, usize, usize)> {
+        let p_bytes = self.primary.byte_len()?;
+        let s_off = align16(p_bytes)?;
+        let s_bytes = match &self.scales {
+            Some(scales) => scales.byte_len()?,
+            None => 0,
+        };
+        let sub_off = align16(s_off.checked_add(s_bytes)?)?;
+        let sub_bytes = match &self.sub_scales {
+            Some(sub) => sub.byte_len()?,
+            None => 0,
+        };
+        let total = sub_off.checked_add(sub_bytes)?;
+        Some((0, s_off, sub_off, total))
+    }
+}
+
+fn align16(value: usize) -> Option<usize> {
+    value.checked_add(15).map(|v| v & !15)
+}
+
+fn copy_stream_upload_bytes(
+    copy_stream: &crate::host_transfer::CopyStream,
+    dst: &DeviceBuffer,
+    src: *const u8,
+    bytes: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "cudaMemcpyAsync (H2D staged weight)";
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes > dst.byte_len() {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "transfer {bytes} B exceeds device slot {} B",
+                dst.byte_len()
+            ),
+        ));
+    }
+    // SAFETY: `bytes <= dst.byte_len()` was verified above, `src` points into a
+    // live pinned staging buffer for `bytes` bytes, and `copy_stream.raw` is live.
+    let code = unsafe {
+        crate::ffi::cudaMemcpyAsync(
+            dst.raw_pointer(),
+            src.cast(),
+            bytes,
+            crate::ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+            copy_stream.raw,
+        )
+    };
+    crate::check(code, OP)
+}
+
+/// Reusable device buffers for one double-buffered host-dense streaming slot.
+#[derive(Default)]
+pub(super) struct StagedWeightSlot {
+    primary: Option<Rc<DeviceBuffer>>,
+    scales: Option<Rc<DeviceBuffer>>,
+    sub_scales: Option<Rc<DeviceBuffer>>,
+}
+
+impl StagedWeightSlot {
+    fn fits_region(slot: &Option<Rc<DeviceBuffer>>, region: Option<&StagedRegion<'_>>) -> bool {
+        match region {
+            None => true,
+            Some(region) => slot
+                .as_ref()
+                .is_some_and(|buf| buf.dtype() == region.dtype && buf.len() >= region.elems),
+        }
+    }
+
+    fn ensure_region(
+        cuda: &Cuda,
+        slot: &mut Option<Rc<DeviceBuffer>>,
+        region: Option<&StagedRegion<'_>>,
+    ) -> Result<(), CudaError> {
+        let Some(region) = region else {
+            return Ok(());
+        };
+        if !Self::fits_region(slot, Some(region)) {
+            *slot = None;
+            *slot = Some(Rc::new(cuda.alloc_typed(region.dtype, region.elems)?));
+        }
+        Ok(())
+    }
+
+    fn preallocate_region(
+        cuda: &Cuda,
+        slot: &mut Option<Rc<DeviceBuffer>>,
+        regions: impl Iterator<Item = (DType, usize)>,
+    ) -> Result<(), CudaError> {
+        let mut target: Option<(DType, usize)> = None;
+        for (dtype, elems) in regions {
+            match target {
+                None => target = Some((dtype, elems)),
+                Some((dt, ref mut max_elems)) if dt == dtype => {
+                    *max_elems = (*max_elems).max(elems);
+                }
+                Some(_) => break,
+            }
+        }
+        if let Some((dtype, elems)) = target
+            && elems > 0
+        {
+            *slot = Some(Rc::new(cuda.alloc_typed(dtype, elems)?));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fits(&self, spec: &StagedWeightSpec<'_>) -> bool {
+        Self::fits_region(&self.primary, Some(&spec.primary))
+            && Self::fits_region(&self.scales, spec.scales.as_ref())
+            && Self::fits_region(&self.sub_scales, spec.sub_scales.as_ref())
+    }
+
+    pub(super) fn ensure_capacity(
+        &mut self,
+        cuda: &Cuda,
+        spec: &StagedWeightSpec<'_>,
+    ) -> Result<(), CudaError> {
+        Self::ensure_region(cuda, &mut self.primary, Some(&spec.primary))?;
+        Self::ensure_region(cuda, &mut self.scales, spec.scales.as_ref())?;
+        Self::ensure_region(cuda, &mut self.sub_scales, spec.sub_scales.as_ref())
+    }
+
+    pub(super) fn preallocate_for_specs(
+        &mut self,
+        cuda: &Cuda,
+        specs: &[&StagedWeightSpec<'_>],
+    ) -> Result<(), CudaError> {
+        Self::preallocate_region(
+            cuda,
+            &mut self.primary,
+            specs.iter().map(|s| (s.primary.dtype, s.primary.elems)),
+        )?;
+        Self::preallocate_region(
+            cuda,
+            &mut self.scales,
+            specs
+                .iter()
+                .filter_map(|s| s.scales.as_ref().map(|r| (r.dtype, r.elems))),
+        )?;
+        Self::preallocate_region(
+            cuda,
+            &mut self.sub_scales,
+            specs
+                .iter()
+                .filter_map(|s| s.sub_scales.as_ref().map(|r| (r.dtype, r.elems))),
+        )
+    }
+
+    /// Copies `spec` into `pinned`, queues asynchronous H2D transfers on
+    /// `copy_stream` into this slot's device buffers, and returns a [`Resident`]
+    /// sharing those device allocations.
+    pub(super) fn upload_async(
+        &self,
+        copy_stream: &crate::host_transfer::CopyStream,
+        pinned: &mut crate::host_transfer::PinnedByteBuffer,
+        spec: &StagedWeightSpec<'_>,
+    ) -> Result<Resident, CudaError> {
+        const OP: &str = "stage_weight_async";
+        let (off_p, off_s, off_sub, total) = spec
+            .pinned_layout()
+            .ok_or_else(|| CudaError::invalid(OP, "staged weight layout overflows"))?;
+        if pinned.len < total {
+            return Err(CudaError::invalid(
+                OP,
+                format!("pinned stage {} B is smaller than {total} B", pinned.len),
+            ));
+        }
+        let p_bytes = spec
+            .primary
+            .byte_len()
+            .ok_or_else(|| CudaError::invalid(OP, "invalid primary staged region"))?;
+        let s_bytes = match &spec.scales {
+            Some(scales) => scales
+                .byte_len()
+                .ok_or_else(|| CudaError::invalid(OP, "invalid scales staged region"))?,
+            None => 0,
+        };
+        let sub_bytes = match &spec.sub_scales {
+            Some(sub) => sub
+                .byte_len()
+                .ok_or_else(|| CudaError::invalid(OP, "invalid sub_scales staged region"))?,
+            None => 0,
+        };
+        let primary = self
+            .primary
+            .as_ref()
+            .ok_or_else(|| CudaError::invalid(OP, "primary staging slot not allocated"))?;
+        let scales = match &spec.scales {
+            Some(_) => Some(
+                self.scales
+                    .as_ref()
+                    .ok_or_else(|| CudaError::invalid(OP, "scales staging slot not allocated"))?,
+            ),
+            None => None,
+        };
+        let sub_scales =
+            match &spec.sub_scales {
+                Some(_) => Some(self.sub_scales.as_ref().ok_or_else(|| {
+                    CudaError::invalid(OP, "sub_scales staging slot not allocated")
+                })?),
+                None => None,
+            };
+        {
+            let dst = pinned.as_mut_slice();
+            spec.primary
+                .bytes
+                .write_into(&mut dst[off_p..off_p + p_bytes]);
+            if let Some(scales_reg) = &spec.scales {
+                scales_reg
+                    .bytes
+                    .write_into(&mut dst[off_s..off_s + s_bytes]);
+            }
+            if let Some(sub_reg) = &spec.sub_scales {
+                sub_reg
+                    .bytes
+                    .write_into(&mut dst[off_sub..off_sub + sub_bytes]);
+            }
+        }
+        let base = pinned.as_ptr();
+        // SAFETY: `off_* + *_bytes <= total <= pinned.len` holds for each region.
+        copy_stream_upload_bytes(copy_stream, primary, unsafe { base.add(off_p) }, p_bytes)?;
+        if let Some(scales_buf) = scales {
+            copy_stream_upload_bytes(copy_stream, scales_buf, unsafe { base.add(off_s) }, s_bytes)?;
+        }
+        if let Some(sub_buf) = sub_scales {
+            copy_stream_upload_bytes(
+                copy_stream,
+                sub_buf,
+                unsafe { base.add(off_sub) },
+                sub_bytes,
+            )?;
+        }
+        Ok(Resident::new(
+            spec.name,
+            spec.layout,
+            spec.rows,
+            spec.cols,
+            spec.stride,
+            ResidentBuffers {
+                primary: Rc::clone(primary),
+                scales: scales.map(Rc::clone),
+                sub_scales: sub_scales.map(Rc::clone),
+            },
+        ))
+    }
+}

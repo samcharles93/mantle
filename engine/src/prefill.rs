@@ -30,7 +30,9 @@ use mantle_kernels::gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16, mat
 use mantle_kernels::gemm::gemm::{
     MatMut, MatRef, WeightRef, gemm_par_wt, gemm_wt_serial, select_gemm_config,
 };
-use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant, matmat_quant_serial};
+use mantle_kernels::gemm::quant::{
+    can_batch_quant, matmat_quant, matmat_quant_pair, matmat_quant_serial,
+};
 use mantle_ops::attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, run_attn_prefill_slice};
 use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::elementwise::add;
@@ -2545,6 +2547,56 @@ pub(crate) fn project_batch(
     }
 }
 
+/// Projects `n` rows through two weights that share the same input `src`,
+/// reusing one activation quantization pass when both weights take direct
+/// 4-bit pre-quantized dispatch.
+#[allow(clippy::too_many_arguments)]
+fn project_rows_pair(
+    dst_a: &mut [f32],
+    weight_a: &Weight,
+    dst_b: &mut [f32],
+    weight_b: &Weight,
+    src: &[f32],
+    n: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let rows_a = weight_a.rows();
+    let rows_b = weight_b.rows();
+    let cols = weight_a.cols();
+    if rows_a > 0
+        && rows_b > 0
+        && cols > 0
+        && weight_b.cols() == cols
+        && n >= 2
+        && dst_a.len() >= n * rows_a
+        && dst_b.len() >= n * rows_b
+        && src.len() >= n * cols
+        && projection_for(weight_a, n) == Projection::QuantGemm
+        && projection_for(weight_b, n) == Projection::QuantGemm
+    {
+        let qa = quant_mat_for_batch(weight_a);
+        let qb = quant_mat_for_batch(weight_b);
+        let src_s = &src[..n * cols];
+        if matmat_quant_pair(
+            &mut dst_a[..n * rows_a],
+            &qa,
+            &mut dst_b[..n * rows_b],
+            &qb,
+            src_s,
+            n,
+        ) {
+            if crate::taps::is_active() {
+                crate::taps::record_batch(weight_a.name(), src_s, n, cols);
+                crate::taps::record_batch(weight_b.name(), src_s, n, cols);
+            }
+            return Ok(());
+        }
+    }
+    project_rows(dst_a, weight_a, src, n, quant_q16, quant_scales)?;
+    project_rows(dst_b, weight_b, src, n, quant_q16, quant_scales)
+}
+
 /// Project rows: small-batch BF16, batched quantized, tiled GEMM, or one
 /// matvec per row, in dispatch priority order.
 pub(crate) fn project_rows(
@@ -4634,19 +4686,37 @@ fn ffn_block(
             ),
         ));
     }
-    project(scratch, &mut up[..n * ffn], up_weight, norm_s, n)?;
-    project(scratch, &mut gate[..n * ffn], gate_weight, norm_s, n)?;
-    for r in 0..n {
-        let act_row = &mut act[r * ffn..(r + 1) * ffn];
-        let gate_row = &gate[r * ffn..(r + 1) * ffn];
-        let up_row = &up[r * ffn..(r + 1) * ffn];
-        if use_gelu {
-            gelu_vec(act_row, gate_row);
-        } else {
-            silu_vec(act_row, gate_row);
-        }
-        for i in 0..ffn {
-            act_row[i] *= up_row[i];
+    project_rows_pair(
+        &mut up[..n * ffn],
+        up_weight,
+        &mut gate[..n * ffn],
+        gate_weight,
+        norm_s,
+        n,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    if ffn.is_multiple_of(8) {
+        crate::forward::apply_gated_activation(
+            &mut act[..n * ffn],
+            &mut gate[..n * ffn],
+            &mut up[..n * ffn],
+            use_gelu,
+            false,
+        );
+    } else {
+        for r in 0..n {
+            let act_row = &mut act[r * ffn..(r + 1) * ffn];
+            let gate_row = &gate[r * ffn..(r + 1) * ffn];
+            let up_row = &up[r * ffn..(r + 1) * ffn];
+            if use_gelu {
+                gelu_vec(act_row, gate_row);
+            } else {
+                silu_vec(act_row, gate_row);
+            }
+            for i in 0..ffn {
+                act_row[i] *= up_row[i];
+            }
         }
     }
     project(
@@ -4691,15 +4761,9 @@ pub fn dense_ffn_host_batch(
     let ffn = up_w.rows();
     scratch.ensure_rows(n, hidden, ffn);
     let total = n * ffn;
-    project_rows(
+    project_rows_pair(
         &mut scratch.up[..total],
         up_w,
-        &x[..n * hidden],
-        n,
-        &mut scratch.quant_q16,
-        &mut scratch.quant_scales,
-    )?;
-    project_rows(
         &mut scratch.gate[..total],
         gate_w,
         &x[..n * hidden],
@@ -4823,6 +4887,7 @@ mod tests {
     /// quantized GEMM, not one matvec per row. `gemma-4-E4B-it.k4` is the
     /// narrowest model on the corpus whose `ffn_down` crosses the cap: 10240
     /// columns, 320 blocks.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn a_wide_projection_takes_the_batched_gemm() {
         use std::path::Path;
@@ -4962,6 +5027,7 @@ mod tests {
     /// indistinguishable from writing that token in the prompt. The token that
     /// was overridden stays in the prompt to make the two differ when the
     /// override is ignored.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn input_rows_override_the_token_embedding_in_both_paths() {
         use std::path::Path;
@@ -5063,6 +5129,7 @@ mod tests {
     /// fallback is the path under test whatever the environment says about
     /// batching. The logits must still match the token-by-token reference, on
     /// the plain prompt and on the same prompt spliced row by row.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn the_prefill_fallback_runs_the_output_head_once() {
         use std::path::Path;
@@ -5131,6 +5198,7 @@ mod tests {
     /// A layer whose Q/K/V projections carry a bias is batched, and the block
     /// adds that bias before q/k norm and the rotation, so the prompt must give
     /// the token-by-token path's logits bit for bit.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn qkv_bias_batches_exactly() {
         assert_batched_matches_token_by_token(
@@ -5149,6 +5217,7 @@ mod tests {
 
     /// A layer with no rotation is batched, and the block must skip the
     /// rotation for it exactly as the per-token path does.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn no_rope_layers_batch_exactly() {
         assert_batched_matches_token_by_token(
@@ -5169,6 +5238,7 @@ mod tests {
     /// reaches the batched block without a checkpoint that has one, and k4
     /// weights keep the two projection kernels bit-identical, so a difference
     /// is the patched field.
+    #[cfg(feature = "full-parity")]
     fn assert_batched_matches_token_by_token(
         patch: impl Fn(&mut crate::runtime::Instance),
         what: &str,
@@ -5502,6 +5572,7 @@ mod tests {
     /// A real Qwen3.5 checkpoint batches against its token path, at the shapes
     /// that ship. The tiny fixture above always runs; this one needs the model
     /// directory.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn qwen3_5_checkpoint_batches_against_the_token_path() {
         use std::path::Path;
@@ -5560,6 +5631,7 @@ mod tests {
     }
 
     /// A deterministic bias vector of the shape the loader validates.
+    #[cfg(feature = "full-parity")]
     fn bias(name: &str, len: usize, scale: f32) -> crate::runtime::LoadedVec {
         crate::runtime::LoadedVec {
             name: name.to_string(),

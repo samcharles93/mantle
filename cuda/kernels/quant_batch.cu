@@ -1174,6 +1174,21 @@ __device__ __forceinline__ float qb_apply_glu(float g, float u) {
     }
 }
 
+#if __CUDA_ARCH__ >= 800
+// Reduces the 8 int8 activation codes held by each lane in a 4-lane column
+// group (g = lane >> 2, t = lane & 3) into per-block sums and broadcasts the
+// two column sums (2*t, 2*t + 1) matching m16n8k32 output lanes.
+__device__ __forceinline__ void qb_xsum_pair(uint32_t b0, uint32_t b1, int t, float& xsum0, float& xsum1) {
+    int xsCol = __dp4a(0x01010101, static_cast<int>(b0),
+                       __dp4a(0x01010101, static_cast<int>(b1), 0));
+    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 1);
+    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 2);
+    const float xsColF = static_cast<float>(xsCol);
+    xsum0 = __shfl_sync(0xffffffffu, xsColF, 8 * t);
+    xsum1 = __shfl_sync(0xffffffffu, xsColF, 8 * t + 4);
+}
+#endif
+
 // Lo selects the second (residual) activation term; without it the kernel is
 // the plain Q8 activation product over the same tiling. FusedAct = 1 (SiLU) or
 // 2 (GELU) pairs gate (mi=0) and up (mi=1) for 32 output rows per CTA and
@@ -1457,12 +1472,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 xsv[ni][0] = xv.x;
                 xsv[ni][1] = xv.y;
                 if constexpr (HAS_BIAS) {
-                    int xsCol = __dp4a(0x01010101, static_cast<int>(b[ni][0]),
-                                       __dp4a(0x01010101, static_cast<int>(b[ni][1]), 0));
-                    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 1);
-                    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 2);
-                    xsum[ni][0] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t));
-                    xsum[ni][1] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t + 4));
+                    qb_xsum_pair(b[ni][0], b[ni][1], t, xsum[ni][0], xsum[ni][1]);
                 }
             }
 #pragma unroll
@@ -1509,12 +1519,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                     xsv[ni][0] = xv.x;
                     xsv[ni][1] = xv.y;
                     if constexpr (HAS_BIAS) {
-                        int xsCol = __dp4a(0x01010101, static_cast<int>(b[ni][0]),
-                                           __dp4a(0x01010101, static_cast<int>(b[ni][1]), 0));
-                        xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 1);
-                        xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 2);
-                        xsum[ni][0] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t));
-                        xsum[ni][1] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t + 4));
+                        qb_xsum_pair(b[ni][0], b[ni][1], t, xsum[ni][0], xsum[ni][1]);
                     }
                 }
 #pragma unroll
@@ -1702,7 +1707,7 @@ __host__ int mantleCudaQuantBatchMMASupported(void) {
 } // extern "C"
 
 // Few-row tensor-core GEMM for single-term batches of up to 32 activation
-// rows, over packed 4-bit weights with 16-byte blocks (nq4 and q4).
+// rows, over packed 4-bit weights with 16-byte blocks (nq4, q4, k4, and aq4).
 //
 // The 64-row tile kernel above stages decoded weights in shared memory behind
 // two block barriers per 64 columns. With 32 or fewer activation rows its
@@ -1729,12 +1734,16 @@ template <typename W>
 struct FewFormat {
     static constexpr bool kOk = false;
     static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = false;
+    static constexpr int kSWords = FEW_SWORDS;
 };
 
 template <>
 struct FewFormat<Nq4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = false;
+    static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const Nq4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Nq4RawWeights& w) { return w.scalesBf16; }
     __host__ __device__ static int scalesPerRow(const Nq4RawWeights& w, int) { return w.groupsPerRow; }
@@ -1747,6 +1756,8 @@ template <>
 struct FewFormat<Q4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = false;
+    static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const Q4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Q4RawWeights& w) { return w.scalesF16; }
     __host__ __device__ static int scalesPerRow(const Q4RawWeights&, int blocksPerRow) { return blocksPerRow; }
@@ -1763,12 +1774,31 @@ template <>
 struct FewFormat<K4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = true;
+    static constexpr bool kHasBias = false;
+    static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const K4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const K4RawWeights& w) { return w.superScales; }
     __host__ __device__ static int scalesPerRow(const K4RawWeights& w, int) { return w.superBlocksPerRow; }
     __host__ __device__ static int groupShift(const K4RawWeights&) { return 3; }
     __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
     __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
+};
+
+// Aq4 shares the 16-byte 4-bit block layout with unsigned [0..15] nibbles and
+// pairs each row's FEW_SWORDS scale words with FEW_SWORDS bias words (24B per
+// row and stage) so group sizes from 32 up to 256+ stream through cp.async.
+template <>
+struct FewFormat<Aq4RawWeights> {
+    static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = true;
+    static constexpr int kSWords = FEW_SWORDS * 2;
+    __host__ __device__ static const uint8_t* q(const Aq4RawWeights& w) { return w.q; }
+    __host__ __device__ static const uint16_t* scales(const Aq4RawWeights& w) { return w.scalesF16; }
+    __host__ __device__ static int scalesPerRow(const Aq4RawWeights& w, int) { return w.groupsPerRow; }
+    __host__ __device__ static int groupShift(const Aq4RawWeights& w) { return w.groupShift; }
+    __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
+    __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_u4x8_to_s8x8(word, first4, last4); }
 };
 
 template <typename WType>
@@ -1789,6 +1819,11 @@ __host__ static bool fewScalePtrsAligned(const WType& W, int rows, int blocksPer
         const long long sc = (long long)rows * F::scalesPerRow(W, blocksPerRow);
         if (sc >= (1LL << 30) || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) {
             return false;
+        }
+        if constexpr (F::kHasBias) {
+            if ((reinterpret_cast<uintptr_t>(W.biasF16) & 3) != 0) {
+                return false;
+            }
         }
         scaleCount = static_cast<int>(sc);
         subCount = 0;
@@ -1829,6 +1864,20 @@ __device__ __forceinline__ void few_issue_scale_word(
             const int bytes = rem >= 4 ? 4 : (rem > 0 ? rem : 0);
             few_cp_async4(dst, sub + (bytes ? b : 0), bytes);
         }
+    } else if constexpr (F::kHasBias) {
+        (void)blocksPerRow;
+        (void)subCount;
+        const bool isBias = sw >= FEW_SWORDS;
+        const int subSw = isBias ? (sw - FEW_SWORDS) : sw;
+        // Larger scale groups reuse one (group >= 128) or two (group == 64)
+        // 4-byte words across the 4-block stage; skip unused trailing slots.
+        if ((gs >= 2 && subSw > 0) || (gs == 1 && subSw == 2)) return;
+        const uint16_t* ptr = isBias
+            ? ((FusedAct != 0 && isUp) ? W_up.biasF16 : W.biasF16)
+            : ((FusedAct != 0 && isUp) ? W_up.scalesF16 : W.scalesF16);
+        const int e = (((gr * spr + (gb0 >> gs)) >> 1) + subSw) * 2;
+        const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
+        few_cp_async4(dst, ptr + (bytes ? e : 0), bytes);
     } else {
         (void)blocksPerRow;
         (void)subCount;
@@ -1863,6 +1912,62 @@ __device__ __forceinline__ float few_read_scale(
     }
 }
 
+template <typename WType>
+__device__ __forceinline__ float few_read_bias(
+    const WType& W,
+    const uint16_t* sc,
+    int slot,
+    int odd,
+    int gq0,
+    int sj,
+    float scale
+) {
+    using F = FewFormat<WType>;
+    if constexpr (F::kHasBias) {
+        const float raw = qb_f16_to_f32(sc[slot + FEW_SWORDS * 2 + ((odd + gq0) & 1) + sj]);
+        return (W.form == 0) ? (raw * scale) : raw;
+    } else {
+        (void)W;
+        (void)sc;
+        (void)slot;
+        (void)odd;
+        (void)gq0;
+        (void)sj;
+        (void)scale;
+        return 0.0f;
+    }
+}
+
+template <bool HasBias>
+__device__ __forceinline__ void few_accum_mma(
+    float (&acc)[4],
+    const int (&d)[4],
+    float ws0,
+    float ws1,
+    float wb0,
+    float wb1,
+    float xs0,
+    float xs1,
+    float xsum0,
+    float xsum1
+) {
+    if constexpr (HasBias) {
+        acc[0] = fmaf(xs0, fmaf(ws0, (float)d[0], wb0 * xsum0), acc[0]);
+        acc[1] = fmaf(xs1, fmaf(ws0, (float)d[1], wb0 * xsum1), acc[1]);
+        acc[2] = fmaf(xs0, fmaf(ws1, (float)d[2], wb1 * xsum0), acc[2]);
+        acc[3] = fmaf(xs1, fmaf(ws1, (float)d[3], wb1 * xsum1), acc[3]);
+    } else {
+        (void)wb0;
+        (void)wb1;
+        (void)xsum0;
+        (void)xsum1;
+        acc[0] = fmaf(ws0 * xs0, (float)d[0], acc[0]);
+        acc[1] = fmaf(ws0 * xs1, (float)d[1], acc[1]);
+        acc[2] = fmaf(ws1 * xs0, (float)d[2], acc[2]);
+        acc[3] = fmaf(ws1 * xs1, (float)d[3], acc[3]);
+    }
+}
+
 // Ring position of 16-byte chunk `j` of tile row `r`. The eight rows a
 // fragment word read touches then fall into 32 distinct banks.
 __device__ __forceinline__ int few_chunk(int r, int j) {
@@ -1877,14 +1982,14 @@ __device__ __forceinline__ void few_mma(const uint32_t (&a)[4], uint2 b, int (&c
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(0));
 }
 
-template <int NMT>
+template <typename WType, int NMT>
 __host__ __device__ constexpr int few_stage_bytes() {
-    return FEW_ROWS * NMT * (FEW_WROW + FEW_SWORDS * 4);
+    return FEW_ROWS * NMT * (FEW_WROW + FewFormat<WType>::kSWords * 4);
 }
 
-template <int NCG, int NMT>
+template <typename WType, int NCG, int NMT>
 __host__ __device__ constexpr int few_smem_bytes() {
-    constexpr int ring = FEW_WARPS * FEW_STAGES * few_stage_bytes<NMT>();
+    constexpr int ring = FEW_WARPS * FEW_STAGES * few_stage_bytes<WType, NMT>();
     constexpr int reduce = (FEW_WARPS - 1) * NMT * NCG * 4 * 32 * 4;
     return ring > reduce ? ring : reduce;
 }
@@ -1909,9 +2014,9 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     constexpr int MR = FEW_ROWS * NMT;
     constexpr int OUT_MR = FusedAct ? FEW_ROWS : MR;
     constexpr int W_BYTES = MR * FEW_WROW;
-    constexpr int STAGE_BYTES = few_stage_bytes<NMT>();
+    constexpr int STAGE_BYTES = few_stage_bytes<WType, NMT>();
     constexpr int W_ITEMS = MR * FEW_UNIT / 32;
-    constexpr int S_ITEMS = (MR * FEW_SWORDS + 31) / 32;
+    constexpr int S_ITEMS = (MR * F::kSWords + 31) / 32;
     extern __shared__ __align__(16) uint8_t few_smem[];
 
     const int lane = threadIdx.x & 31;
@@ -1946,7 +2051,7 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
     for (int i = 0; i < S_ITEMS; i++) {
         const int c = lane + i * 32;
-        const int tr = min(c, MR * FEW_SWORDS - 1) / FEW_SWORDS;
+        const int tr = min(c, MR * F::kSWords - 1) / F::kSWords;
         const int outRow = FusedAct ? (tr & (FEW_ROWS - 1)) : tr;
         sRow[i] = min(mBase + outRow, rows - 1);
     }
@@ -1964,11 +2069,11 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
         for (int i = 0; i < S_ITEMS; i++) {
             const int c = lane + i * 32;
-            if (c < MR * FEW_SWORDS) {
-                const int tr = c / FEW_SWORDS;
+            if (c < MR * F::kSWords) {
+                const int tr = c / F::kSWords;
                 const bool isUp = FusedAct != 0 && (tr >= FEW_ROWS);
                 few_issue_scale_word<WType, FusedAct>(
-                    base + W_BYTES + c * 4, W, W_up, isUp, sRow[i], c % FEW_SWORDS,
+                    base + W_BYTES + c * 4, W, W_up, isUp, sRow[i], c % F::kSWords,
                     gb0, spr, gs, blocksPerRow, scaleCount, subCount);
             }
         }
@@ -2031,7 +2136,7 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
             const int r = m * 16 + g + h * 8;
             const int outRow = FusedAct ? (g + h * 8) : r;
             const int gr = min(mBase + outRow, rows - 1);
-            sSlot[m][h] = r * FEW_SWORDS * 2;
+            sSlot[m][h] = r * F::kSWords * 2;
             sOdd[m][h] = (gr * spr) & 1;
             sSubOff[m][h] = F::kIsK4 ? ((gr * blocksPerRow) & 3) : 0;
         }
@@ -2051,33 +2156,46 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
         // The stage's first scale word starts at an even element, so a row's
         // first scale sits at the parity of its element index.
         const int gq0 = (u * FEW_UNIT) >> gs;
+        float wsv[NMT][2];
+        float wbv[F::kHasBias ? NMT : 1][F::kHasBias ? 2 : 1];
 #pragma unroll
         for (int j = 0; j < FEW_UNIT; j++) {
             if (u * FEW_UNIT + j >= blocksPerRow) break;
             const int sj = ((u * FEW_UNIT + j) >> gs) - gq0;
             uint32_t a[NMT][4];
-            float wsv[NMT][2];
 #pragma unroll
             for (int m = 0; m < NMT; m++) {
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     const uint32_t word = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, j));
                     F::decode(word, a[m][h], a[m][h + 2]);
-                    wsv[m][h] = few_read_scale<WType>(sc, sSlot[m][h], sOdd[m][h], sSubOff[m][h], gq0, sj, j);
+                    if (j == 0 || gs < 2 || F::kIsK4) {
+                        wsv[m][h] = few_read_scale<WType>(sc, sSlot[m][h], sOdd[m][h], sSubOff[m][h], gq0, sj, j);
+                        if constexpr (F::kHasBias) {
+                            wbv[m][h] = few_read_bias(W, sc, sSlot[m][h], sOdd[m][h], gq0, sj, wsv[m][h]);
+                        }
+                    }
                 }
             }
 #pragma unroll
             for (int c = 0; c < NCG; c++) {
                 const float xs0 = __shfl_sync(0xffffffffu, xs[j][c], 8 * t);
                 const float xs1 = __shfl_sync(0xffffffffu, xs[j][c], 8 * t + 4);
+                float xsum0 = 0.0f, xsum1 = 0.0f;
+                if constexpr (F::kHasBias) {
+                    qb_xsum_pair(xv[j][c].x, xv[j][c].y, t, xsum0, xsum1);
+                }
 #pragma unroll
                 for (int m = 0; m < NMT; m++) {
                     int d[4];
                     few_mma(a[m], xv[j][c], d);
-                    acc[m][c][0] = fmaf(wsv[m][0] * xs0, (float)d[0], acc[m][c][0]);
-                    acc[m][c][1] = fmaf(wsv[m][0] * xs1, (float)d[1], acc[m][c][1]);
-                    acc[m][c][2] = fmaf(wsv[m][1] * xs0, (float)d[2], acc[m][c][2]);
-                    acc[m][c][3] = fmaf(wsv[m][1] * xs1, (float)d[3], acc[m][c][3]);
+                    float wb0 = 0.0f, wb1 = 0.0f;
+                    if constexpr (F::kHasBias) {
+                        wb0 = wbv[m][0];
+                        wb1 = wbv[m][1];
+                    }
+                    few_accum_mma<F::kHasBias>(
+                        acc[m][c], d, wsv[m][0], wsv[m][1], wb0, wb1, xs0, xs1, xsum0, xsum1);
                 }
             }
         }
@@ -2177,7 +2295,7 @@ static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xs
             constexpr int NCG = decltype(ncg)::value;
             constexpr int NMT = decltype(nmt)::value;
             constexpr int OUT_MR = FusedAct ? FEW_ROWS : (FEW_ROWS * NMT);
-            constexpr int smem = few_smem_bytes<NCG, NMT>();
+            constexpr int smem = few_smem_bytes<WType, NCG, NMT>();
             static_assert(smem <= 48 * 1024, "the few-row ring must fit the default dynamic shared limit");
             // Wider batches run as one launch per 32 activation rows.
             const unsigned grid = static_cast<unsigned>((rows + OUT_MR - 1) / OUT_MR);
@@ -2203,9 +2321,9 @@ static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xs
 }
 
 // Wide-batch tensor-core GEMM for single-term activations over packed 4-bit
-// weights with 16-byte blocks (nq4 and q4): 128 weight rows by 64 or 128
-// activation rows per CTA, eight warps, and a three-stage cp.async ring of raw
-// packed weights, activation codes and both sets of scales.
+// weights with 16-byte blocks (nq4, q4, k4, and aq4): 128 weight rows by 64 or
+// 128 activation rows per CTA, eight warps, and a three-stage cp.async ring of
+// raw packed weights, activation codes and both sets of scales.
 //
 // The 64-row tile kernel above decodes weights through registers into shared
 // memory and crosses two block barriers per 64 columns, so with 8 warps per SM
@@ -2223,10 +2341,10 @@ static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xs
 #define TL_WROW (TL_UNIT * 16)             // packed bytes per weight row and stage
 #define TL_XROW (TL_UNIT * 32)             // activation codes per column and stage
 
-template <int BN>
+template <typename WType, int BN>
 struct TlLayout {
     static constexpr int W = TL_BM * TL_WROW;
-    static constexpr int S = TL_BM * FEW_SWORDS * 4;
+    static constexpr int S = TL_BM * FewFormat<WType>::kSWords * 4;
     static constexpr int X = BN * TL_XROW;
     static constexpr int XS = TL_UNIT * BN * 4;
     static constexpr int STAGE = W + S + X + XS;
@@ -2257,7 +2375,7 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 ) {
 #if __CUDA_ARCH__ >= 800
     using F = FewFormat<WType>;
-    using L = TlLayout<BN>;
+    using L = TlLayout<WType, BN>;
     constexpr int THREADS = TL_WARPS * 32;
     constexpr int NI = BN / 16;            // 8-column MMA tiles per warp
     constexpr int OUT_BM = FusedAct ? (TL_BM / 2) : TL_BM;
@@ -2281,7 +2399,7 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 
     // Per-thread copy sources at k = 0; a stage only adds its k offset.
     constexpr int W_ITEMS = TL_BM * TL_UNIT / THREADS;
-    constexpr int S_ITEMS = (TL_BM * FEW_SWORDS + THREADS - 1) / THREADS;
+    constexpr int S_ITEMS = (TL_BM * F::kSWords + THREADS - 1) / THREADS;
     constexpr int X_ITEMS = BN * (TL_XROW / 16) / THREADS;
     constexpr int XS_ITEMS = (TL_UNIT * BN + THREADS - 1) / THREADS;
     static_assert(W_ITEMS * THREADS == TL_BM * TL_UNIT && X_ITEMS * THREADS == BN * (TL_XROW / 16),
@@ -2299,8 +2417,8 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     int sRow[S_ITEMS];
 #pragma unroll
     for (int i = 0; i < S_ITEMS; i++) {
-        const int c = min(tid + i * THREADS, TL_BM * FEW_SWORDS - 1);
-        const int tr = c / FEW_SWORDS;
+        const int c = min(tid + i * THREADS, TL_BM * F::kSWords - 1);
+        const int tr = c / F::kSWords;
         const int outRow = FusedAct ? (((tr >> 5) << 4) | (tr & 15)) : tr;
         sRow[i] = min(mBase + outRow, rows - 1);
     }
@@ -2332,11 +2450,11 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #pragma unroll
         for (int i = 0; i < S_ITEMS; i++) {
             const int c = tid + i * THREADS;
-            if (c < TL_BM * FEW_SWORDS) {
-                const int tr = c / FEW_SWORDS;
+            if (c < TL_BM * F::kSWords) {
+                const int tr = c / F::kSWords;
                 const bool isUp = FusedAct != 0 && (((tr >> 4) & 1) != 0);
                 few_issue_scale_word<WType, FusedAct>(
-                    base + L::W + c * 4, W, W_up, isUp, sRow[i], c % FEW_SWORDS,
+                    base + L::W + c * 4, W, W_up, isUp, sRow[i], c % F::kSWords,
                     gb0, spr, gs, blocksPerRow, scaleCount, subCount);
             }
         }
@@ -2366,7 +2484,7 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
             const int r = warpM + mi * 16 + g + h * 8;
             const int outRow = FusedAct ? ((warpM >> 1) + g + h * 8) : r;
             const int gr = min(mBase + outRow, rows - 1);
-            sSlot[mi][h] = r * FEW_SWORDS * 2;
+            sSlot[mi][h] = r * F::kSWords * 2;
             sOdd[mi][h] = (gr * spr) & 1;
             sSubOff[mi][h] = F::kIsK4 ? ((gr * blocksPerRow) & 3) : 0;
         }
@@ -2386,12 +2504,13 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
         const uint8_t* xs = st + L::W + L::S;
         const float* xss = reinterpret_cast<const float*>(st + L::W + L::S + L::X);
         const int gq0 = (kt * TL_UNIT) >> gs;
+        float wsv[2][2];
+        float wbv[F::kHasBias ? 2 : 1][F::kHasBias ? 2 : 1];
 #pragma unroll
         for (int j = 0; j < TL_UNIT; j++) {
             if (kt * TL_UNIT + j >= blocksPerRow) break;
             const int sj = ((kt * TL_UNIT + j) >> gs) - gq0;
             uint32_t a[2][4];
-            float wsv[2][2];
 #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
 #pragma unroll
@@ -2400,7 +2519,12 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
                     const uint32_t word = *reinterpret_cast<const uint32_t*>(
                         st + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16 + t * 4);
                     F::decode(word, a[mi][h], a[mi][h + 2]);
-                    wsv[mi][h] = few_read_scale<WType>(sc, sSlot[mi][h], sOdd[mi][h], sSubOff[mi][h], gq0, sj, j);
+                    if (j == 0 || gs < 2 || F::kIsK4) {
+                        wsv[mi][h] = few_read_scale<WType>(sc, sSlot[mi][h], sOdd[mi][h], sSubOff[mi][h], gq0, sj, j);
+                        if constexpr (F::kHasBias) {
+                            wbv[mi][h] = few_read_bias(W, sc, sSlot[mi][h], sOdd[mi][h], gq0, sj, wsv[mi][h]);
+                        }
+                    }
                 }
             }
 #pragma unroll
@@ -2408,14 +2532,21 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
                 const int colB = warpN + ni * 8 + g;
                 const uint2 b = *reinterpret_cast<const uint2*>(xs + tl_xchunk(colB, 2 * j + (t >> 1)) + 8 * (t & 1));
                 const float2 xv = *reinterpret_cast<const float2*>(xss + j * BN + warpN + ni * 8 + 2 * t);
+                float xsum0 = 0.0f, xsum1 = 0.0f;
+                if constexpr (F::kHasBias) {
+                    qb_xsum_pair(b.x, b.y, t, xsum0, xsum1);
+                }
 #pragma unroll
                 for (int mi = 0; mi < 2; mi++) {
                     int d[4];
                     few_mma(a[mi], b, d);
-                    acc[mi][ni][0] = fmaf(wsv[mi][0] * xv.x, (float)d[0], acc[mi][ni][0]);
-                    acc[mi][ni][1] = fmaf(wsv[mi][0] * xv.y, (float)d[1], acc[mi][ni][1]);
-                    acc[mi][ni][2] = fmaf(wsv[mi][1] * xv.x, (float)d[2], acc[mi][ni][2]);
-                    acc[mi][ni][3] = fmaf(wsv[mi][1] * xv.y, (float)d[3], acc[mi][ni][3]);
+                    float wb0 = 0.0f, wb1 = 0.0f;
+                    if constexpr (F::kHasBias) {
+                        wb0 = wbv[mi][0];
+                        wb1 = wbv[mi][1];
+                    }
+                    few_accum_mma<F::kHasBias>(
+                        acc[mi][ni], d, wsv[mi][0], wsv[mi][1], wb0, wb1, xv.x, xv.y, xsum0, xsum1);
                 }
             }
         }
@@ -2528,7 +2659,7 @@ static int launchBatchTile(WType W, WType W_up, int bn, const int8_t* xq, const 
         constexpr int OUT_BM = FusedAct ? (TL_BM / 2) : TL_BM;
         auto run = [&](auto bn) {
             constexpr int BN = decltype(bn)::value;
-            constexpr int smem = TlLayout<BN>::BYTES;
+            constexpr int smem = TlLayout<WType, BN>::BYTES;
             static bool attributed = false;
             if (!attributed) {
                 (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN, FusedAct>),
@@ -2610,7 +2741,7 @@ static WideChoice chooseWide(int rows, int n, int cols, int tiledBn) {
     auto wide = [&](auto bnc, double cost) {
         constexpr int BN = decltype(bnc)::value;
         static const int slots = residentCtas(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN>),
-                                              TL_WARPS * 32, TlLayout<BN>::BYTES);
+                                              TL_WARPS * 32, TlLayout<WType, BN>::BYTES);
         const double time = waveTime(ceilDiv(rows, TL_BM) * ceilDiv(n, BN), slots, sms, (double)TL_BM * BN * k, cost);
         if (time < bestTime) {
             bestTime = time;
@@ -2625,7 +2756,7 @@ static WideChoice chooseWide(int rows, int n, int cols, int tiledBn) {
         constexpr int NCG = 4;
         constexpr int NMT = 2;
         static const int slots = residentCtas(reinterpret_cast<const void*>(quant_matmul_few_kernel<WType, NCG, NMT>),
-                                              FEW_WARPS * 32, few_smem_bytes<NCG, NMT>());
+                                              FEW_WARPS * 32, few_smem_bytes<WType, NCG, NMT>());
         // One launch per 32 activation rows, each its own set of waves.
         const double time = ceilDiv(n, 32) * waveTime(ceilDiv(rows, FEW_ROWS * NMT), slots, sms, (double)FEW_ROWS * NMT * 32 * k, 1.76);
         if (time < bestTime) best = WideChoice{WideChoice::kFew, 32};
@@ -2990,10 +3121,10 @@ static int launchBatchGateUpActMMAHilo(
 }
 
 // Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` over packed 4-bit
-// weights (K4, Q4, Nq4). act: 1 = SiLU, 2 = GELU. When `outXq` is non-null
-// (and `rows` is a multiple of 32), the tile path quantizes the activated
-// epilogue straight into `(outXq, outXsc)` without writing `y`; the few-row
-// path writes `y` and quantizes it into `(outXq, outXsc)`.
+// weights (K4, Q4, Nq4, Aq4). act: 1 = SiLU, 2 = GELU. When `outXq` is
+// non-null (and `rows` is a multiple of 32), the tile path quantizes the
+// activated epilogue straight into `(outXq, outXsc)` without writing `y`; the
+// small-batch and few-row paths write `y` and quantize it into `(outXq, outXsc)`.
 template <typename WType>
 static int launchBatchGateUpActMMA(
     WType W_gate,
@@ -3038,6 +3169,13 @@ static int launchBatchGateUpActMMA(
 
         auto dispatch = [&](auto act_tag) -> int {
             constexpr int kAct = decltype(act_tag)::value;
+            if (n <= 4) {
+                const int e = launchBatchSmallDp4a<WType, kAct>(
+                    W_gate, W_up, xq, xsc, y, rows, n, blocksPerRow, stream);
+                if (e != cudaSuccess || outXq == nullptr) return e;
+                return launchBatchQuantizeX<Q4RawWeights>(
+                    y, outXq, outXsc, nullptr, nullptr, n, rows, rows >> 5, false, false, stream);
+            }
             auto runFewAndQuant = [&]() -> int {
                 const int e = launchBatchFew<WType, kAct>(W_gate, W_up, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
                 if (e != cudaSuccess || outXq == nullptr) return e;
@@ -3662,6 +3800,11 @@ __host__ int mantleCudaQuantMatVecAq4GateUpActBatchMMA(
     const int groupShift = __builtin_ctz(group >> 5);
     const Aq4RawWeights Wg{codesGate, scalesGate, biasGate, groupsPerRow, groupShift, form};
     const Aq4RawWeights Wu{codesUp, scalesUp, biasUp, groupsPerRow, groupShift, form};
+    const int savedReuse = g_reuseQuantised;
+    const int e = launchBatchGateUpActMMA(
+        Wg, Wu, codesGate, codesUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    if (e != cudaErrorNotSupported) return e;
+    g_reuseQuantised = savedReuse;
     return launchBatchGateUpActMMAHilo(
         Wg, Wu, codesGate, codesUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
 }

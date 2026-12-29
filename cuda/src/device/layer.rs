@@ -296,8 +296,9 @@ impl DeviceLayer {
 pub(super) enum DeviceFfn {
     /// A gated FFN resident on the device.
     Dense(Box<DenseFfn>),
-    /// A dense gated FFN kept in host memory and evaluated on the CPU when the
-    /// full model exceeds device VRAM.
+    /// A dense gated FFN kept in host memory when the full model exceeds
+    /// device VRAM; single-token decode and small/fallback batches run on the
+    /// CPU while batched prefill streams matrices over PCIe to GPU Tensor Cores.
     HostDense(Box<HostDenseFfn>),
     /// Routed experts left in host memory and run on the CPU. See
     /// [`HostRoutedFfn`].
@@ -471,6 +472,256 @@ impl DeviceFfn {
         match self {
             Self::Dense(ffn) => Some(ffn),
             Self::HostDense(_) | Self::HostRouted(_) | Self::DeviceRouted(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::prefill::{
+        Gemm, GemmScratch, HOST_DENSE_STREAM_MIN_N, HostDenseStreamState, QuantReuse,
+        host_dense_stream_env_enabled, try_run_host_dense_streamed,
+    };
+
+    fn seeded_values(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect()
+    }
+
+    fn make_aq4_256_weight(name: &str, rows: usize, cols: usize, seed: u64) -> Weight {
+        let vals = seeded_values(rows * cols, seed, 0.14);
+        let dtype = mcf::aq_dtype(mcf::AqForm::Offset);
+        let raw = mcf::encode_aq_tensor(&vals, rows, cols, dtype).expect("encode aq4-256");
+        let mat = Mat::from_owned_raw(rows, cols, dtype, raw).expect("aq4 mat");
+        Weight::QuantRaw {
+            name: name.to_string(),
+            mat,
+        }
+    }
+
+    fn make_nq4_weight(name: &str, rows: usize, cols: usize, seed: u64) -> Weight {
+        let vals = seeded_values(rows * cols, seed, 0.14);
+        let (dtype, raw) = mcf::encode_nq_tensor(&vals, rows, cols, 32).expect("encode nq4");
+        let mat = Mat::from_owned_raw(rows, cols, dtype, raw).expect("nq4 mat");
+        Weight::QuantRaw {
+            name: name.to_string(),
+            mat,
+        }
+    }
+
+    fn make_f16_weight(name: &str, rows: usize, cols: usize, seed: u64) -> Weight {
+        let vals = seeded_values(rows * cols, seed, 0.14);
+        let mut raw = Vec::with_capacity(vals.len() * 2);
+        for v in vals {
+            raw.extend_from_slice(&mcf::float32_to_fp16(v).to_le_bytes());
+        }
+        let mat = Mat::from_owned(rows, cols, ModelDType::F16, raw).expect("f16 mat");
+        Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }
+    }
+
+    fn make_gemm_scratch(cuda: &Cuda, n: usize, hidden: usize, width: usize) -> GemmScratch {
+        let widest = hidden.max(width);
+        let blocks = widest.div_ceil(32);
+        GemmScratch {
+            bf16: vec![
+                cuda.alloc_bf16(n * hidden).expect("bf16 hidden"),
+                cuda.alloc_bf16(n * width).expect("bf16 width"),
+            ],
+            xq: cuda.alloc_i8(n * blocks * 32).expect("xq"),
+            xsc: cuda.alloc_f32(n * blocks).expect("xsc"),
+            xq2: cuda.alloc_i8(n * blocks * 32).expect("xq2"),
+            xsc2: cuda.alloc_f32(n * blocks).expect("xsc2"),
+            reuse: QuantReuse::default(),
+        }
+    }
+
+    #[test]
+    fn host_dense_stream_env_switch_parses_disable_values() {
+        assert!(host_dense_stream_env_enabled(None));
+        assert!(host_dense_stream_env_enabled(Some("1")));
+        assert!(host_dense_stream_env_enabled(Some("true")));
+        assert!(!host_dense_stream_env_enabled(Some("0")));
+        assert!(!host_dense_stream_env_enabled(Some("false")));
+        assert!(!host_dense_stream_env_enabled(Some("OFF")));
+        assert!(!host_dense_stream_env_enabled(Some("no")));
+    }
+
+    #[test]
+    fn host_dense_streamed_prefill_matches_cpu_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = Blas::new(&cuda).expect("blas");
+        let gemm = Gemm::new(&cuda, &blas, MmaTerms::One);
+
+        let hidden = 256usize;
+        let width = 512usize;
+        let max_n = 32usize;
+        let mut gemm_scratch = make_gemm_scratch(&cuda, max_n, hidden, width);
+        let mut stream_state = HostDenseStreamState::Uninitialized;
+
+        let x_dev = cuda.alloc_f32(max_n * hidden).expect("x_dev");
+        let mut up_buf = cuda.alloc_f32(max_n * width).expect("up_buf");
+        let mut gate_buf = cuda.alloc_f32(max_n * width).expect("gate_buf");
+        let mut act_buf = cuda.alloc_f32(max_n * width).expect("act_buf");
+        let mut down_buf = cuda.alloc_f32(max_n * hidden).expect("down_buf");
+
+        let cases: [(&str, HostDenseFfn, f32, f32); 3] = [
+            (
+                "aq4-256",
+                HostDenseFfn::new(
+                    &cuda,
+                    make_aq4_256_weight("l0.ffn_up", width, hidden, 101),
+                    make_aq4_256_weight("l0.ffn_gate", width, hidden, 202),
+                    make_aq4_256_weight("l0.ffn_down", hidden, width, 303),
+                    hidden,
+                )
+                .expect("aq4 host dense"),
+                0.05,
+                0.03,
+            ),
+            (
+                "nq4-32",
+                HostDenseFfn::new(
+                    &cuda,
+                    make_nq4_weight("l1.ffn_up", width, hidden, 404),
+                    make_nq4_weight("l1.ffn_gate", width, hidden, 505),
+                    make_nq4_weight("l1.ffn_down", hidden, width, 606),
+                    hidden,
+                )
+                .expect("nq4 host dense"),
+                0.05,
+                0.03,
+            ),
+            (
+                "f16",
+                HostDenseFfn::new(
+                    &cuda,
+                    make_f16_weight("l2.ffn_up", width, hidden, 707),
+                    make_f16_weight("l2.ffn_gate", width, hidden, 808),
+                    make_f16_weight("l2.ffn_down", hidden, width, 909),
+                    hidden,
+                )
+                .expect("f16 host dense"),
+                1e-3,
+                1e-3,
+            ),
+        ];
+
+        // Below `HOST_DENSE_STREAM_MIN_N`, streaming declines so callers stay on
+        // the CPU path.
+        let small_n = HOST_DENSE_STREAM_MIN_N - 1;
+        let declined = try_run_host_dense_streamed(
+            &gemm,
+            &mut gemm_scratch,
+            &mut stream_state,
+            &cases[0].1,
+            &x_dev,
+            &mut up_buf,
+            &mut gate_buf,
+            &mut act_buf,
+            &mut down_buf,
+            small_n,
+            0,
+            FfnActivation::Silu,
+            false,
+            1.0,
+            1.0,
+        )
+        .expect("small-n gate");
+        assert!(!declined, "n={small_n} must fall back to CPU");
+
+        let mut cpu_scratch = mantle_engine::forward::DenseFfnHostScratch::new(hidden, width);
+
+        for (layer_idx, (label, host, max_abs_tol, rel_l2_tol)) in cases.iter().enumerate() {
+            for &n in &[8usize, 32usize] {
+                let x_host =
+                    seeded_values(n * hidden, 1000 + layer_idx as u64 * 37 + n as u64, 0.5);
+                x_dev.upload_f32_at(&cuda, 0, &x_host).expect("upload x");
+                cuda.synchronize().expect("sync x upload");
+
+                for &activation in &[FfnActivation::Silu, FfnActivation::Gelu] {
+                    let streamed = try_run_host_dense_streamed(
+                        &gemm,
+                        &mut gemm_scratch,
+                        &mut stream_state,
+                        host,
+                        &x_dev,
+                        &mut up_buf,
+                        &mut gate_buf,
+                        &mut act_buf,
+                        &mut down_buf,
+                        n,
+                        layer_idx,
+                        activation,
+                        false,
+                        1.0,
+                        1.0,
+                    )
+                    .expect("streamed host dense FFN");
+                    assert!(
+                        streamed,
+                        "{label} n={n} {activation:?}: expected GPU streamed path"
+                    );
+
+                    let mut got = vec![0.0f32; n * hidden];
+                    down_buf
+                        .download_f32_prefix(&cuda, &mut got)
+                        .expect("download gpu output");
+
+                    let mut expected = vec![0.0f32; n * hidden];
+                    mantle_engine::prefill::dense_ffn_host_batch(
+                        &mut expected,
+                        &host.up,
+                        &host.gate,
+                        &host.down,
+                        &x_host,
+                        n,
+                        activation == FfnActivation::Gelu,
+                        false,
+                        &mut cpu_scratch,
+                    )
+                    .expect("cpu reference");
+
+                    let mut max_abs_err = 0.0f32;
+                    let mut max_ref = 0.0f32;
+                    let mut sq_err = 0.0f64;
+                    let mut sq_ref = 0.0f64;
+                    for (&g, &e) in got.iter().zip(expected.iter()) {
+                        assert!(
+                            g.is_finite() && e.is_finite(),
+                            "{label} n={n} {activation:?}: non-finite value got={g} ref={e}"
+                        );
+                        max_abs_err = max_abs_err.max((g - e).abs());
+                        max_ref = max_ref.max(e.abs());
+                        let diff = f64::from(g - e);
+                        let rv = f64::from(e);
+                        sq_err += diff * diff;
+                        sq_ref += rv * rv;
+                    }
+                    assert!(
+                        max_ref > 1e-2,
+                        "{label} n={n} {activation:?}: degenerate reference max={max_ref}"
+                    );
+                    let rel_l2 = (sq_err / sq_ref).sqrt() as f32;
+                    assert!(
+                        max_abs_err <= max_abs_tol * max_ref.max(1.0) && rel_l2 <= *rel_l2_tol,
+                        "{label} n={n} {activation:?}: max_abs_err={max_abs_err} (max_ref={max_ref}), rel_l2={rel_l2}"
+                    );
+                }
+            }
         }
     }
 }

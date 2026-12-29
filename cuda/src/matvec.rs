@@ -6382,6 +6382,331 @@ mod tests {
     }
 
     #[test]
+    fn aq4_few_and_tile_groups_and_tails_match_reference() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        if !quant_batch_mma_supported(&cuda) {
+            return;
+        }
+        let upload_f16 = |data: &[u16]| -> DeviceBuffer {
+            let buf = cuda.alloc_f16(data.len()).expect("alloc f16");
+            buf.upload_u16(&cuda, data).expect("upload u16");
+            buf
+        };
+        let make_codes = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i * 53 + seed * 17 + 7) & 0xFF) as u8)
+                .collect()
+        };
+        let make_scales = |len: usize, seed: usize| -> Vec<u16> {
+            (0..len)
+                .map(|i| {
+                    let v = 0.04 + (((i * 19 + seed * 11) % 23) as f32) * 0.015;
+                    mcf::float32_to_fp16(v)
+                })
+                .collect()
+        };
+        let make_biases = |len: usize, seed: usize, form: mcf::AqForm| -> Vec<u16> {
+            (0..len)
+                .map(|i| {
+                    let base = (((i * 23 + seed * 7) % 19) as f32) - 9.0;
+                    let v = match form {
+                        mcf::AqForm::Offset => base * 0.75,
+                        mcf::AqForm::Min => base * 0.08,
+                    };
+                    mcf::float32_to_fp16(v)
+                })
+                .collect()
+        };
+        let decode_dense = |codes: &[u8],
+                            scales: &[u16],
+                            biases: &[u16],
+                            rows: usize,
+                            cols: usize,
+                            group: usize,
+                            form: mcf::AqForm|
+         -> Vec<f32> {
+            let bpr = cols / 32;
+            let gpr = cols.div_ceil(group);
+            let mut dense = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let blk = r * bpr + (c / 32);
+                    let byte = codes[blk * 16 + ((c % 32) / 2)];
+                    let code = if (c & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+                    let gi = r * gpr + (c / group);
+                    let sc = mcf::fp16_to_f32(scales[gi]);
+                    let raw_b = mcf::fp16_to_f32(biases[gi]);
+                    let bias = match form {
+                        mcf::AqForm::Offset => raw_b * sc,
+                        mcf::AqForm::Min => raw_b,
+                    };
+                    dense[r * cols + c] = sc * f32::from(code) + bias;
+                }
+            }
+            dense
+        };
+
+        // Cover `few_kernel` with ragged rows/cols/groups (70x576, n=17),
+        // `tile_kernel` with ragged rows (134x512, n=72), and epilogue int8
+        // quantization on both `few` (160x512, n=17) and `tile` (160x512, n=136).
+        for &(rows, cols, n) in &[
+            (70usize, 576usize, 17usize),
+            (134, 512, 72),
+            (160, 512, 17),
+            (160, 512, 136),
+        ] {
+            let bpr = cols / 32;
+            let x_host: Vec<f32> = (0..n * cols)
+                .map(|i| (((i * 31 + 13) % 199) as f32 - 99.0) * 0.025)
+                .collect();
+            let d_x = cuda.alloc_from(&x_host).expect("x");
+            let mut d_xq = cuda.alloc_i8(n * cols).expect("xq");
+            let mut d_xsc = cuda.alloc_f32(n * bpr).expect("xsc");
+            let mut d_dp4a = cuda.alloc_f32(n * rows).expect("dp4a");
+            let mut d_gate = cuda.alloc_f32(n * rows).expect("gate");
+            let mut d_up = cuda.alloc_f32(n * rows).expect("up");
+            let mut d_ref = cuda.alloc_f32(n * rows).expect("ref");
+            let mut d_fused = cuda.alloc_f32(n * rows).expect("fused");
+
+            for &group in &[32usize, 64, 128, 256] {
+                let gpr = cols.div_ceil(group);
+                for &form in &[mcf::AqForm::Offset, mcf::AqForm::Min] {
+                    let codes_g = make_codes(rows * bpr * 16, group + 1);
+                    let mut scales_g = make_scales(rows * gpr, group + 3);
+                    let mut biases_g = make_biases(rows * gpr, group + 5, form);
+                    // Exercise constant non-zero group (scale == 0, bias != 0) on row 0.
+                    if form == mcf::AqForm::Min {
+                        scales_g[0] = mcf::float32_to_fp16(0.0);
+                        biases_g[0] = mcf::float32_to_fp16(0.375);
+                    }
+                    let codes_u = make_codes(rows * bpr * 16, group + 17);
+                    let scales_u = make_scales(rows * gpr, group + 19);
+                    let biases_u = make_biases(rows * gpr, group + 23, form);
+
+                    let cd_g = upload_u8(&cuda, &codes_g);
+                    let sc_g = upload_f16(&scales_g);
+                    let bi_g = upload_f16(&biases_g);
+                    let cd_u = upload_u8(&cuda, &codes_u);
+                    let sc_u = upload_f16(&scales_u);
+                    let bi_u = upload_f16(&biases_u);
+
+                    // 1. Standalone MMA vs scalar dp4a on identical `(xq, xsc)`.
+                    quant_decode_quantize_x_batch(&cuda, &mut d_xq, &mut d_xsc, &d_x, n, cols, bpr)
+                        .expect("qx");
+                    crate::aq_matvec_batch_raw(
+                        &cuda,
+                        &cd_g,
+                        &sc_g,
+                        &bi_g,
+                        &d_xq,
+                        &d_xsc,
+                        &mut d_dp4a,
+                        rows,
+                        n,
+                        bpr,
+                        cols,
+                        group,
+                        form,
+                    )
+                    .expect("aq dp4a");
+                    quant_reuse_next();
+                    quant_matvec_aq4_batch_mma_hilo(
+                        &cuda,
+                        &cd_g,
+                        &sc_g,
+                        &bi_g,
+                        group,
+                        form,
+                        &d_x,
+                        &mut d_xq,
+                        &mut d_xsc,
+                        None,
+                        None,
+                        &mut d_gate,
+                        rows,
+                        n,
+                        cols,
+                        bpr,
+                    )
+                    .expect("aq mma reuse");
+                    let got_dp4a = download(&cuda, &d_dp4a, n * rows);
+                    let got_reuse = download(&cuda, &d_gate, n * rows);
+                    let scale_mag = got_dp4a
+                        .iter()
+                        .fold(0.0f32, |m, v| m.max(v.abs()))
+                        .max(1e-6);
+                    let rel_dp4a = max_abs_diff(&got_reuse, &got_dp4a) / scale_mag;
+                    assert!(
+                        rel_dp4a < 1e-5,
+                        "aq4-{group} {form:?} ({rows}x{n}x{cols}) MMA vs dp4a rel={rel_dp4a:.3e}"
+                    );
+
+                    // 2. End-to-end standalone MMA vs exact CPU dense reference.
+                    quant_matvec_aq4_batch_mma_hilo(
+                        &cuda,
+                        &cd_g,
+                        &sc_g,
+                        &bi_g,
+                        group,
+                        form,
+                        &d_x,
+                        &mut d_xq,
+                        &mut d_xsc,
+                        None,
+                        None,
+                        &mut d_gate,
+                        rows,
+                        n,
+                        cols,
+                        bpr,
+                    )
+                    .expect("aq gate");
+                    let got_gate = download(&cuda, &d_gate, n * rows);
+                    let dense_g =
+                        decode_dense(&codes_g, &scales_g, &biases_g, rows, cols, group, form);
+                    let mut worst_rel = 0.0f64;
+                    let mut wrong_rel = 0.0f64;
+                    for t in 0..n {
+                        let xt = &x_host[t * cols..(t + 1) * cols];
+                        let wt = &x_host[((t + 1) % n) * cols..((t + 1) % n + 1) * cols];
+                        for r in 0..rows {
+                            let mut want = 0.0f64;
+                            let mut denom = 0.0f64;
+                            let mut wrong = 0.0f64;
+                            for c in 0..cols {
+                                let w = f64::from(dense_g[r * cols + c]);
+                                want += w * f64::from(xt[c]);
+                                denom += (w * f64::from(xt[c])).abs();
+                                wrong += w * f64::from(wt[c]);
+                            }
+                            let got = f64::from(got_gate[t * rows + r]);
+                            worst_rel = worst_rel.max((got - want).abs() / denom.max(1e-6));
+                            wrong_rel = wrong_rel.max((got - wrong).abs() / denom.max(1e-6));
+                        }
+                    }
+                    assert!(
+                        worst_rel < 5e-3,
+                        "aq4-{group} {form:?} ({rows}x{n}x{cols}) dense residual={worst_rel:.3e} wrong={wrong_rel:.3e}"
+                    );
+                    assert!(
+                        wrong_rel > 0.25,
+                        "aq4-{group} {form:?} ({rows}x{n}x{cols}) discrimination={wrong_rel:.3e}"
+                    );
+
+                    // 3. Fused gate+up+act matches unfused bit-for-bit across SiLU and GELU.
+                    quant_matvec_aq4_batch_mma_hilo(
+                        &cuda, &cd_u, &sc_u, &bi_u, group, form, &d_x, &mut d_xq, &mut d_xsc, None,
+                        None, &mut d_up, rows, n, cols, bpr,
+                    )
+                    .expect("aq up");
+                    let got_up = download(&cuda, &d_up, n * rows);
+                    for act in [QuantActivation::Silu, QuantActivation::Gelu] {
+                        match act {
+                            QuantActivation::Silu => {
+                                crate::silu_mul_n(&cuda, &mut d_ref, &d_gate, &d_up, n * rows)
+                                    .expect("silu");
+                            }
+                            QuantActivation::Gelu => {
+                                crate::gelu_mul_n(&cuda, &mut d_ref, &d_gate, &d_up, n * rows)
+                                    .expect("gelu");
+                            }
+                            QuantActivation::None => unreachable!(),
+                        }
+                        quant_matvec_aq4_gate_up_act_batch_mma(
+                            &cuda,
+                            &cd_g,
+                            &sc_g,
+                            &bi_g,
+                            &cd_u,
+                            &sc_u,
+                            &bi_u,
+                            group,
+                            form,
+                            &d_x,
+                            &mut d_xq,
+                            &mut d_xsc,
+                            &mut d_fused,
+                            None,
+                            rows,
+                            n,
+                            cols,
+                            bpr,
+                            act,
+                        )
+                        .expect("aq fused");
+                        let got_f = download(&cuda, &d_fused, n * rows);
+                        let want_f = download(&cuda, &d_ref, n * rows);
+                        let diff_f = max_abs_diff(&got_f, &want_f);
+                        let disc_f = max_abs_diff(&got_f, &got_up);
+                        assert_eq!(
+                            diff_f, 0.0,
+                            "aq4-{group} {form:?} {act:?} ({rows}x{n}x{cols}) fused diff={diff_f:.3e}"
+                        );
+                        assert!(
+                            disc_f > 1e-2,
+                            "aq4-{group} {form:?} {act:?} ({rows}x{n}x{cols}) discrimination={disc_f:.3e}"
+                        );
+
+                        if rows.is_multiple_of(32) && act == QuantActivation::Silu {
+                            let mut d_oxq = cuda.alloc_i8(n * rows).expect("oxq");
+                            let mut d_oxsc = cuda.alloc_f32(n * (rows / 32)).expect("oxsc");
+                            quant_matvec_aq4_gate_up_act_batch_mma(
+                                &cuda,
+                                &cd_g,
+                                &sc_g,
+                                &bi_g,
+                                &cd_u,
+                                &sc_u,
+                                &bi_u,
+                                group,
+                                form,
+                                &d_x,
+                                &mut d_xq,
+                                &mut d_xsc,
+                                &mut d_fused,
+                                Some((&mut d_oxq, &mut d_oxsc)),
+                                rows,
+                                n,
+                                cols,
+                                bpr,
+                                act,
+                            )
+                            .expect("aq fused quant");
+                            let mut got_xq = vec![0i8; n * rows];
+                            let mut got_xsc = vec![0f32; n * (rows / 32)];
+                            d_oxq.download_i8(&cuda, &mut got_xq).expect("dl oxq");
+                            d_oxsc.download(&cuda, &mut got_xsc).expect("dl oxsc");
+                            for blk in 0..n * (rows / 32) {
+                                let sl = &want_f[blk * 32..(blk + 1) * 32];
+                                let sc = sl.iter().fold(0.0f32, |a, &v| a.max(v.abs())) / 127.0;
+                                assert_eq!(
+                                    got_xsc[blk], sc,
+                                    "aq4-{group} {form:?} ({rows}x{n}x{cols}) epilogue scale blk={blk}"
+                                );
+                                for (lane, &v) in sl.iter().enumerate() {
+                                    let qf = if sc > 0.0 {
+                                        (v / sc).clamp(-127.0, 127.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    assert_eq!(
+                                        got_xq[blk * 32 + lane],
+                                        qf.round_ties_even() as i8,
+                                        "aq4-{group} {form:?} ({rows}x{n}x{cols}) epilogue code blk={blk} lane={lane}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tc2_tc3_tq_fused_gate_up_act_batch_mma_matches_unfused() {
         let _gpu_guard = mantle_testkit::gpu_lock();
         let Ok(cuda) = Cuda::new() else {

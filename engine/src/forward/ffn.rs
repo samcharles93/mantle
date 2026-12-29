@@ -7,6 +7,7 @@ use super::{
 
 use mantle_ops::activations::{silu, softcapped_swiglu};
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
+use rayon::prelude::*;
 
 use crate::profile::{self, Phase};
 use crate::runtime::{Instance, MoEActivation, Weight};
@@ -54,7 +55,14 @@ impl DenseFfnHostScratch {
     }
 }
 
-pub(crate) fn apply_gated_activation(
+/// Minimum element count before [`apply_gated_activation`] fans out across
+/// Rayon threads. Single-token decode stays serial with zero pool overhead.
+const GATED_ACT_PAR_MIN_ELEMS: usize = 131_072;
+/// Chunk width for parallel gated activation; a multiple of 8 so AVX2/NEON
+/// SIMD lanes and any scalar tail match the serial pass bit-for-bit.
+const GATED_ACT_CHUNK_ELEMS: usize = 16_384;
+
+fn apply_gated_activation_chunk(
     act: &mut [f32],
     gate: &mut [f32],
     up: &mut [f32],
@@ -82,6 +90,28 @@ pub(crate) fn apply_gated_activation(
             act[i] *= up[i];
         }
     }
+}
+
+pub(crate) fn apply_gated_activation(
+    act: &mut [f32],
+    gate: &mut [f32],
+    up: &mut [f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+) {
+    assert_eq!(act.len(), gate.len(), "gated activation length mismatch");
+    assert_eq!(act.len(), up.len(), "gated activation length mismatch");
+    if act.len() < GATED_ACT_PAR_MIN_ELEMS {
+        apply_gated_activation_chunk(act, gate, up, use_gelu, round_bf16_act);
+        return;
+    }
+    mantle_kernels::parallel::init();
+    act.par_chunks_mut(GATED_ACT_CHUNK_ELEMS)
+        .zip(gate.par_chunks_mut(GATED_ACT_CHUNK_ELEMS))
+        .zip(up.par_chunks_mut(GATED_ACT_CHUNK_ELEMS))
+        .for_each(|((act_c, gate_c), up_c)| {
+            apply_gated_activation_chunk(act_c, gate_c, up_c, use_gelu, round_bf16_act);
+        });
 }
 
 /// Evaluates one host-resident dense gated FFN (`up`, `gate`, activation, `down`)
@@ -310,4 +340,67 @@ pub(super) fn ffn(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_gated_activation_parallel_matches_serial_bit_for_bit() {
+        for &len in &[123usize, GATED_ACT_PAR_MIN_ELEMS + 17_003] {
+            let base_gate: Vec<f32> = (0..len)
+                .map(|i| (((i * 29 + 7) % 199) as f32 / 99.0 - 1.0) * 3.5)
+                .collect();
+            let base_up: Vec<f32> = (0..len)
+                .map(|i| (((i * 41 + 13) % 193) as f32 / 96.0 - 1.0) * 2.5)
+                .collect();
+
+            for (use_gelu, round_bf16_act) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut got_act = vec![0.0f32; len];
+                let mut got_gate = base_gate.clone();
+                let mut got_up = base_up.clone();
+                apply_gated_activation(
+                    &mut got_act,
+                    &mut got_gate,
+                    &mut got_up,
+                    use_gelu,
+                    round_bf16_act,
+                );
+
+                let mut want_act = vec![0.0f32; len];
+                let mut want_gate = base_gate.clone();
+                let mut want_up = base_up.clone();
+                apply_gated_activation_chunk(
+                    &mut want_act,
+                    &mut want_gate,
+                    &mut want_up,
+                    use_gelu,
+                    round_bf16_act,
+                );
+
+                assert!(
+                    got_act.iter().any(|&v| v != 0.0),
+                    "expected non-zero outputs len={len} gelu={use_gelu} bf16={round_bf16_act}"
+                );
+                assert_eq!(
+                    got_act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "act mismatch len={len} gelu={use_gelu} bf16={round_bf16_act}"
+                );
+                assert_eq!(
+                    got_gate.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_gate.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "gate mismatch len={len} gelu={use_gelu} bf16={round_bf16_act}"
+                );
+                assert_eq!(
+                    got_up.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_up.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "up mismatch len={len} gelu={use_gelu} bf16={round_bf16_act}"
+                );
+            }
+        }
+    }
 }

@@ -267,6 +267,7 @@ __global__ void aq_matvec_multi_kernel(const AqDecodeSegArray sa,
       const uint4 x_lo = *reinterpret_cast<const uint4 *>(xb);
       const uint4 x_hi = *reinterpret_cast<const uint4 *>(xb + 16);
       const int x_sum = aq_sum16(x_lo) + aq_sum16(x_hi);
+      const float x_sum_f = static_cast<float>(x_sum);
       const float xs_val = __ldg(xs + blk);
       const int g = aq_group_idx(blk, sa.group, sa.gshift);
       uint4 packed_v[ROWS];
@@ -292,7 +293,7 @@ __global__ void aq_matvec_multi_kernel(const AqDecodeSegArray sa,
         const float a = aq_f16(sv[r]);
         const float raw_b = aq_f16(bv[r]);
         const float b = (sa.form == AQ_FORM_OFFSET) ? raw_b * a : raw_b;
-        sum[r] = fmaf(xs_val, a * static_cast<float>(dot) + b * static_cast<float>(x_sum), sum[r]);
+        sum[r] = fmaf(xs_val, a * static_cast<float>(dot) + b * x_sum_f, sum[r]);
       }
     }
     if (rem > 0 && lane < rem) {
@@ -441,6 +442,31 @@ extern "C" int mantleCudaAqMatVecBatch(const uint8_t *codes, const uint16_t *sca
   return static_cast<int>(cudaSuccess);
 }
 
+static int aq_sm_count() {
+  static const int sms = []() {
+    int dev = 0;
+    int count = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        count > 0) {
+      return count;
+    }
+    return 0;
+  }();
+  return sms;
+}
+
+template <int ROWS>
+static int launch_aq_matvec_multi(const AqDecodeSegArray &sa, const int8_t *xq,
+                                  const float *xs, cudaStream_t stream) {
+  const dim3 block(QD_WARP, AQ_WARPS);
+  const size_t rows_per_cta = static_cast<size_t>(AQ_WARPS) * ROWS;
+  const unsigned grid = static_cast<unsigned>(
+      (static_cast<size_t>(sa.totalRows) + rows_per_cta - 1) / rows_per_cta);
+  return static_cast<int>(
+      mantle_launch_pdl(stream, dim3(grid), block, 0, aq_matvec_multi_kernel<ROWS>, sa, xq, xs));
+}
+
 extern "C" int mantleCudaAqMatVecMultiSplit(
     const uint8_t *const *codes, const uint16_t *const *scales,
     const uint16_t *const *biases, float *const *ys, float *const *y2s,
@@ -480,16 +506,16 @@ extern "C" int mantleCudaAqMatVecMultiSplit(
     return static_cast<int>(cudaErrorInvalidValue);
   }
   sa.totalRows = static_cast<int>(total);
-  const dim3 block(QD_WARP, AQ_WARPS);
-  if (sa.totalRows >= 256) {
-    const int rows_per_cta = AQ_WARPS * 2;
-    const unsigned grid = static_cast<unsigned>((sa.totalRows + rows_per_cta - 1) / rows_per_cta);
-    return static_cast<int>(
-        mantle_launch_pdl(stream, dim3(grid), block, 0, aq_matvec_multi_kernel<2>, sa, xq, xs));
+  const int sm_count = aq_sm_count();
+  const size_t k_hi = (sm_count > 0) ? (static_cast<size_t>(sm_count) * 32) : 1024;
+  const size_t k_mid = (sm_count > 0) ? (static_cast<size_t>(sm_count) * 16) : 512;
+  if (total >= k_hi) {
+    return launch_aq_matvec_multi<4>(sa, xq, xs, stream);
   }
-  const unsigned grid = static_cast<unsigned>((sa.totalRows + AQ_WARPS - 1) / AQ_WARPS);
-  return static_cast<int>(
-      mantle_launch_pdl(stream, dim3(grid), block, 0, aq_matvec_multi_kernel<1>, sa, xq, xs));
+  if (total >= k_mid) {
+    return launch_aq_matvec_multi<2>(sa, xq, xs, stream);
+  }
+  return launch_aq_matvec_multi<1>(sa, xq, xs, stream);
 }
 
 extern "C" int mantleCudaAqMatVecF32(const uint8_t *codes, const uint16_t *scales,

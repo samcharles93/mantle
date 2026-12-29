@@ -104,13 +104,14 @@ use super::streams::{
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceMamba, DeviceModel, DevicePerLayerInputs,
-    DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, MambaRuntimeConfig, MmaTerms,
-    MoeBatchScratch, QsaScratch, Resident, ResidentLayout, Scratch, ShortConvRollback,
-    SpecacheShared, VerifyRollbackMode, VerifyRollbackPolicy, apply_activation_mul, branch_scale,
-    flush_pending_d2h_all, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
-    matvec_selected_ready, run_specache_prefill_attention, run_specache_prefill_dense_tiles, shape,
-    unsupported,
+    DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, HostDenseFfn, MambaRuntimeConfig,
+    MmaTerms, MoeBatchScratch, QsaScratch, Resident, ResidentLayout, Scratch, ShortConvRollback,
+    SpecacheShared, StagedWeightSlot, StagedWeightSpec, VerifyRollbackMode, VerifyRollbackPolicy,
+    apply_activation_mul, branch_scale, flush_pending_d2h_all, host_embedding_row, llama4_scale_at,
+    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention,
+    run_specache_prefill_dense_tiles, shape, unsupported,
 };
+use crate::host_transfer::{AsyncEvent, CopyStream, PinnedByteBuffer};
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
 
@@ -180,6 +181,217 @@ fn first_ffn_weight(layer: &DeviceLayer) -> Option<&Resident> {
 /// Smallest batch the tensor-core quant GEMM takes (`quant_matmul_few_kernel`
 /// and `BN=32` MMA handle any `n >= 2` far faster than the f32-activation path).
 pub(super) const QUANT_MMA_MIN_ROWS: usize = 2;
+
+/// Minimum batch row count at which `HostDenseFfn` streams weights over PCIe
+/// to GPU Tensor Cores instead of evaluating on CPU threads.
+pub(super) const HOST_DENSE_STREAM_MIN_N: usize = 4;
+
+/// Parses `MANTLE_HOST_DENSE_STREAM`, enabled by default and disabled for
+/// `0`/`false`/`off`/`no`.
+pub(super) fn host_dense_stream_env_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| {
+        !v.eq_ignore_ascii_case("0")
+            && !v.eq_ignore_ascii_case("false")
+            && !v.eq_ignore_ascii_case("off")
+            && !v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn host_dense_stream_enabled() -> bool {
+    host_dense_stream_env_enabled(std::env::var("MANTLE_HOST_DENSE_STREAM").ok().as_deref())
+}
+
+fn max_host_dense_matrix_bytes(layers: &[DeviceLayer]) -> usize {
+    layers
+        .iter()
+        .filter_map(|layer| match &layer.ffn {
+            DeviceFfn::HostDense(host) => Some(host),
+            _ => None,
+        })
+        .flat_map(|host| [&host.up, &host.gate, &host.down])
+        .filter_map(|w| StagedWeightSpec::from_weight(w).and_then(|s| s.device_bytes()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Reusable two-slot double-buffered PCIe staging for streaming `HostDenseFfn`
+/// weights (`up`, `gate`, `down`) onto GPU Tensor Cores during prefill.
+pub(super) struct HostDenseStreamScratch {
+    copy_stream: CopyStream,
+    slots: [StagedWeightSlot; 2],
+    pinned_stages: [Option<PinnedByteBuffer>; 2],
+    h2d_done: [AsyncEvent; 2],
+    h2d_pending: [bool; 2],
+    compute_done: [AsyncEvent; 2],
+    compute_pending: [bool; 2],
+    next_slot: usize,
+}
+
+impl HostDenseStreamScratch {
+    /// Lazily allocates two device staging slots and pinned host buffers when
+    /// free VRAM exceeds `2 * max_matrix_bytes + PREFILL_WORKSPACE_HEADROOM`.
+    /// Returns `Ok(None)` when headroom is insufficient or allocation fails so
+    /// the caller falls back cleanly to CPU evaluation.
+    pub(super) fn try_new(
+        cuda: &Cuda,
+        specs: &[&StagedWeightSpec<'_>],
+    ) -> Result<Option<Self>, CudaError> {
+        let max_device_bytes = specs
+            .iter()
+            .filter_map(|s| s.device_bytes())
+            .max()
+            .unwrap_or(0);
+        let max_pinned_bytes = specs
+            .iter()
+            .filter_map(|s| s.pinned_layout().map(|(_, _, _, total)| total))
+            .max()
+            .unwrap_or(0);
+        if max_device_bytes == 0 || max_pinned_bytes == 0 {
+            return Ok(None);
+        }
+        let needed = max_device_bytes
+            .saturating_mul(2)
+            .saturating_add(super::PREFILL_WORKSPACE_HEADROOM);
+        let (free, _) = cuda.mem_info()?;
+        if free < needed {
+            return Ok(None);
+        }
+        let Ok(copy_stream) = CopyStream::new() else {
+            return Ok(None);
+        };
+        let (Ok(h0), Ok(h1), Ok(c0), Ok(c1)) = (
+            AsyncEvent::new(),
+            AsyncEvent::new(),
+            AsyncEvent::new(),
+            AsyncEvent::new(),
+        ) else {
+            return Ok(None);
+        };
+        let mut slot0 = StagedWeightSlot::default();
+        let mut slot1 = StagedWeightSlot::default();
+        if slot0.preallocate_for_specs(cuda, specs).is_err()
+            || slot1.preallocate_for_specs(cuda, specs).is_err()
+        {
+            return Ok(None);
+        }
+        let (Ok(p0), Ok(p1)) = (
+            PinnedByteBuffer::alloc(max_pinned_bytes),
+            PinnedByteBuffer::alloc(max_pinned_bytes),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            copy_stream,
+            slots: [slot0, slot1],
+            pinned_stages: [Some(p0), Some(p1)],
+            h2d_done: [h0, h1],
+            h2d_pending: [false, false],
+            compute_done: [c0, c1],
+            compute_pending: [false, false],
+            next_slot: 0,
+        }))
+    }
+
+    fn stage_async(
+        &mut self,
+        cuda: &Cuda,
+        spec: &StagedWeightSpec<'_>,
+    ) -> Result<(usize, Resident), CudaError> {
+        let (_, _, _, total_pinned) = spec
+            .pinned_layout()
+            .ok_or_else(|| CudaError::invalid("stage_async", "staged weight layout overflows"))?;
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+
+        // Wait for any previous H2D reading `pinned_stages[slot]` before the
+        // host overwrites it.
+        if self.h2d_pending[slot] {
+            self.h2d_done[slot].synchronize()?;
+            self.h2d_pending[slot] = false;
+        }
+
+        // If a heterogeneous layer needs a larger or different-dtype device
+        // slot, drain any compute reading the old allocation before freeing it.
+        if !self.slots[slot].fits(spec) {
+            if self.compute_pending[slot] {
+                self.compute_done[slot].synchronize()?;
+                self.compute_pending[slot] = false;
+            }
+            self.slots[slot].ensure_capacity(cuda, spec)?;
+        }
+
+        if self.pinned_stages[slot]
+            .as_ref()
+            .is_none_or(|buf| buf.len < total_pinned)
+        {
+            self.pinned_stages[slot] = None;
+            self.pinned_stages[slot] = Some(PinnedByteBuffer::alloc(total_pinned)?);
+        }
+
+        // Order the H2D overwrite after any in-flight GEMM still reading
+        // `slots[slot]` on the compute stream.
+        if self.compute_pending[slot] {
+            self.compute_done[slot].wait_on(self.copy_stream.raw)?;
+        }
+
+        let pinned = self.pinned_stages[slot]
+            .as_mut()
+            .ok_or_else(|| CudaError::invalid("stage_async", "missing pinned stage"))?;
+        let resident = self.slots[slot].upload_async(&self.copy_stream, pinned, spec)?;
+        self.h2d_done[slot].record(self.copy_stream.raw)?;
+        self.h2d_pending[slot] = true;
+        Ok((slot, resident))
+    }
+
+    fn wait_h2d_on_compute(
+        &self,
+        slot: usize,
+        compute_stream: crate::ffi::CudaStream,
+    ) -> Result<(), CudaError> {
+        if self.h2d_pending[slot] {
+            self.h2d_done[slot].wait_on(compute_stream)?;
+        }
+        Ok(())
+    }
+
+    fn record_compute_done(
+        &mut self,
+        slot: usize,
+        compute_stream: crate::ffi::CudaStream,
+    ) -> Result<(), CudaError> {
+        self.compute_done[slot].record(compute_stream)?;
+        self.compute_pending[slot] = true;
+        Ok(())
+    }
+}
+
+impl Drop for HostDenseStreamScratch {
+    fn drop(&mut self) {
+        // Ensure no asynchronous H2D DMA still reads `pinned_stages` and no
+        // GPU GEMM still reads `slots` before their backing memory is freed.
+        for slot in 0..2 {
+            if self.h2d_pending[slot] {
+                let _ = self.h2d_done[slot].synchronize();
+                self.h2d_pending[slot] = false;
+            }
+            if self.compute_pending[slot] {
+                let _ = self.compute_done[slot].synchronize();
+                self.compute_pending[slot] = false;
+            }
+        }
+    }
+}
+
+/// Lifecycle state of double-buffered PCIe streaming for `HostDenseFfn` layers
+/// within one [`Batch`].
+pub(super) enum HostDenseStreamState {
+    /// Lazily allocates on the first eligible `HostDenseFfn` call.
+    Uninitialized,
+    /// Active reusable double-buffered streamer.
+    Active(Box<HostDenseStreamScratch>),
+    /// Disabled (env opt-out, insufficient VRAM, or allocation failure).
+    Disabled,
+}
 
 /// Extra free-VRAM cushion kept beyond `PREFILL_WORKSPACE_HEADROOM` when
 /// `VerifyRollbackPolicy::Auto` chooses per-row snapshot buffers over compact
@@ -2817,7 +3029,6 @@ impl DeviceModel {
             // Embeddings: gathered on the host, one upload. An embedding norm
             // runs on the device after the upload and before the scales, the
             // order the CPU path applies them in.
-            let embed_range = span!(cuda, Op::Embed, Cost::traffic(0), "embed [{n}x{hidden}]");
             let device_norm = embedding_norm.as_ref();
             if device_norm.is_some() && embeds.is_some_and(|rows| rows.iter().any(Option::is_some))
             {
@@ -2849,6 +3060,15 @@ impl DeviceModel {
                 }
                 host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
             }
+            // Open the GPU span after host gathering so cold mmap page faults
+            // on the embedding table are not billed to GPU embed time.
+            let upload_bytes = std::mem::size_of_val(host.as_slice());
+            let embed_range = span!(
+                cuda,
+                Op::Embed,
+                Cost::traffic(upload_bytes),
+                "embed [{n}x{hidden}]"
+            );
             batch.x.upload_f32_at(cuda, 0, &host)?;
             if let Some(norm) = device_norm {
                 rmsnorm_rows(cuda, &mut batch.normed, &batch.x, norm, eps, hidden, n)?;
@@ -3995,6 +4215,7 @@ pub(super) struct Batch {
     specache_row_sum: Option<DeviceBuffer>,
     pub(super) gemm: GemmScratch,
     moe: MoeBatchScratch,
+    host_dense_stream: HostDenseStreamState,
 }
 
 impl Batch {
@@ -4010,6 +4231,17 @@ impl Batch {
             // for the next launch to inherit.
             cuda.alloc_u8(usize::MAX / 2)?;
         }
+        let host_dense_stream_bytes =
+            if !for_decode && n > HOST_DENSE_STREAM_MIN_N && host_dense_stream_enabled() {
+                max_host_dense_matrix_bytes(&model.layers).saturating_mul(2)
+            } else {
+                0
+            };
+        let free_before_batch = if host_dense_stream_bytes > 0 {
+            cuda.mem_info().map(|(free, _)| free).unwrap_or(0)
+        } else {
+            0
+        };
         let dims = &model.dims;
         let hidden = dims.hidden;
         let stream_width = dims.streams * hidden;
@@ -4250,8 +4482,27 @@ impl Batch {
                 reuse: QuantReuse::default(),
             },
             moe: MoeBatchScratch::preallocate(cuda, model, n)?,
+            host_dense_stream: HostDenseStreamState::Uninitialized,
         };
         super::ensure_prefill_headroom(cuda)?;
+        if host_dense_stream_bytes > 0 {
+            let need = host_dense_stream_bytes.saturating_add(super::PREFILL_WORKSPACE_HEADROOM);
+            // Shrink oversized prefill chunks when the device had room for the
+            // double-buffered host-dense staging slots before `Batch` was
+            // allocated, so large prompts do not starve streaming into slow CPU
+            // FFN evaluation.
+            if free_before_batch >= need.saturating_add(32 << 20) {
+                let (free_after, _) = cuda.mem_info()?;
+                if free_after < need {
+                    return Err(CudaError::invalid(
+                        "prefill batch",
+                        format!(
+                            "insufficient free VRAM for host-dense streaming ({free_after} B < {need} B)"
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(batch)
     }
 }
@@ -4337,7 +4588,8 @@ impl<'a> Gemm<'a> {
         );
         let key = (x.address(), n, cols, wants_rht64);
         let reuse_requested = std::mem::take(&mut reuse.requested);
-        let skip_quantise = reuse_requested && reuse.held == Some(key);
+        let prev_held = reuse.held;
+        let skip_quantise = reuse_requested && prev_held == Some(key);
         let prev_bf16 = reuse.held_bf16;
         reuse.held = None;
         reuse.held_bf16 = None;
@@ -4386,6 +4638,23 @@ impl<'a> Gemm<'a> {
             stride: weight.stride,
         };
         let primary = &weight.buffers.primary;
+        // When the caller guarantees `x` is unchanged (`project_again`), a
+        // projection whose layout does not overwrite the quantised or BF16
+        // staging buffers leaves the other entry valid for a later projection
+        // in the same group (for example a BF16 QSA indexer between quantised
+        // QKV and attention-gate projections).
+        if reuse_requested {
+            if prev_held
+                .is_some_and(|(addr, pn, pc, _)| addr == x.address() && pn == n && pc == cols)
+            {
+                reuse.held = prev_held;
+            }
+            if prev_bf16
+                .is_some_and(|(_, addr, pn, pc)| addr == x.address() && pn == n && pc == cols)
+            {
+                reuse.held_bf16 = prev_bf16;
+            }
+        }
         match weight.layout {
             ResidentLayout::DenseF32 => {
                 self.blas.gemm_f32(out, primary, x, gemm_shape)?;
@@ -4735,6 +5004,7 @@ impl<'a> Gemm<'a> {
             let key = (x.address(), n, cols, wants_rht64);
             let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
             reuse.held = Some(key);
+            reuse.held_bf16 = None;
             let range = span!(
                 self.cuda,
                 Op::GateUp,
@@ -5103,6 +5373,27 @@ fn run_ffn_batch(
             );
         }
         DeviceFfn::HostDense(host) => {
+            let mlp_gate_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_gate);
+            let mlp_down_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_down);
+            if try_run_host_dense_streamed(
+                gemm,
+                &mut batch.gemm,
+                &mut batch.host_dense_stream,
+                host,
+                &batch.normed,
+                &mut batch.up,
+                &mut batch.ffn_gate,
+                &mut batch.act,
+                &mut batch.down,
+                n,
+                index,
+                layer.ffn_activation,
+                layer.round_bf16,
+                mlp_gate_scale,
+                mlp_down_scale,
+            )? {
+                return Ok(());
+            }
             let _r = span!(
                 cuda,
                 Op::GateUp,
@@ -5135,7 +5426,6 @@ fn run_ffn_batch(
     } = batch;
     let mlp_gate_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_gate);
     let mlp_down_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_down);
-    let wide = n * ffn.width;
     let quant_down = prefill_quant_ready(gemm, &ffn.down, scratch, n, ffn.width);
     let fused = !layer.round_bf16
         && mlp_gate_scale == 1.0
@@ -5152,34 +5442,209 @@ fn run_ffn_batch(
     if !fused {
         gemm.project(Op::GateUp, scratch, &ffn.up, normed, up, n)?;
         gemm.project_again(Op::GateUp, scratch, &ffn.gate, normed, ffn_gate, n)?;
-        let range = span!(
+        run_dense_ffn_activation(
             cuda,
-            Op::Activation,
-            cost::elementwise(wide, 3),
-            "L{index} ffn_activation [{n}x{}]",
-            ffn.width
-        );
-        if layer.round_bf16 {
-            round_bf16_n(cuda, up, wide)?;
-            round_bf16_n(cuda, ffn_gate, wide)?;
-        }
-        if mlp_gate_scale != 1.0 {
-            scale_f32_in_place_n(cuda, ffn_gate, mlp_gate_scale, wide)?;
-        }
-        apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
-        if layer.round_bf16 {
-            round_bf16_n(cuda, act, wide)?;
-        }
-        drop(range);
+            index,
+            n,
+            ffn.width,
+            layer.ffn_activation,
+            layer.round_bf16,
+            mlp_gate_scale,
+            up,
+            ffn_gate,
+            act,
+        )?;
     }
     gemm.project(Op::Down, scratch, &ffn.down, act, down, n)?;
-    if layer.round_bf16 {
-        round_bf16_n(cuda, down, n * ffn.down.rows)?;
+    finish_dense_ffn_down(
+        cuda,
+        down,
+        n * ffn.down.rows,
+        layer.round_bf16,
+        mlp_down_scale,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dense_ffn_activation(
+    cuda: &Cuda,
+    index: usize,
+    n: usize,
+    width: usize,
+    activation: super::FfnActivation,
+    round_bf16: bool,
+    mlp_gate_scale: f32,
+    up: &mut DeviceBuffer,
+    ffn_gate: &mut DeviceBuffer,
+    act: &mut DeviceBuffer,
+) -> Result<(), DeviceError> {
+    let wide = n * width;
+    let _range = span!(
+        cuda,
+        Op::Activation,
+        cost::elementwise(wide, 3),
+        "L{index} ffn_activation [{n}x{width}]"
+    );
+    if round_bf16 {
+        round_bf16_n(cuda, up, wide)?;
+        round_bf16_n(cuda, ffn_gate, wide)?;
     }
-    if mlp_down_scale != 1.0 {
-        scale_f32_in_place_n(cuda, down, mlp_down_scale, n * ffn.down.rows)?;
+    if mlp_gate_scale != 1.0 {
+        scale_f32_in_place_n(cuda, ffn_gate, mlp_gate_scale, wide)?;
+    }
+    apply_activation_mul(cuda, activation, act, ffn_gate, up, wide)?;
+    if round_bf16 {
+        round_bf16_n(cuda, act, wide)?;
     }
     Ok(())
+}
+
+fn finish_dense_ffn_down(
+    cuda: &Cuda,
+    down: &mut DeviceBuffer,
+    elems: usize,
+    round_bf16: bool,
+    mlp_down_scale: f32,
+) -> Result<(), DeviceError> {
+    if round_bf16 {
+        round_bf16_n(cuda, down, elems)?;
+    }
+    if mlp_down_scale != 1.0 {
+        scale_f32_in_place_n(cuda, down, mlp_down_scale, elems)?;
+    }
+    Ok(())
+}
+
+/// Evaluates a `HostDenseFfn` on GPU Tensor Cores by double-buffered PCIe
+/// streaming of `up`, `gate`, and `down` into two reusable device slots.
+/// Returns `Ok(false)` when the caller should fall back to CPU evaluation
+/// (`n < HOST_DENSE_STREAM_MIN_N`, unsupported weight layout, env opt-out, or
+/// insufficient free VRAM).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_run_host_dense_streamed(
+    gemm: &Gemm,
+    scratch: &mut GemmScratch,
+    stream_state: &mut HostDenseStreamState,
+    host: &HostDenseFfn,
+    normed: &DeviceBuffer,
+    up_buf: &mut DeviceBuffer,
+    ffn_gate_buf: &mut DeviceBuffer,
+    act_buf: &mut DeviceBuffer,
+    down_buf: &mut DeviceBuffer,
+    n: usize,
+    index: usize,
+    activation: super::FfnActivation,
+    round_bf16: bool,
+    mlp_gate_scale: f32,
+    mlp_down_scale: f32,
+) -> Result<bool, DeviceError> {
+    if n < HOST_DENSE_STREAM_MIN_N || matches!(stream_state, HostDenseStreamState::Disabled) {
+        return Ok(false);
+    }
+    let (Some(up_spec), Some(gate_spec), Some(down_spec)) = (
+        StagedWeightSpec::from_weight(&host.up),
+        StagedWeightSpec::from_weight(&host.gate),
+        StagedWeightSpec::from_weight(&host.down),
+    ) else {
+        return Ok(false);
+    };
+    let width = up_spec.rows;
+    let wide = n * width;
+    if gate_spec.rows != width
+        || down_spec.cols != width
+        || up_buf.len() < wide
+        || ffn_gate_buf.len() < wide
+        || act_buf.len() < wide
+        || down_buf.len() < n * down_spec.rows
+    {
+        return Ok(false);
+    }
+    if matches!(stream_state, HostDenseStreamState::Uninitialized) {
+        if !host_dense_stream_enabled() {
+            *stream_state = HostDenseStreamState::Disabled;
+            return Ok(false);
+        }
+        match HostDenseStreamScratch::try_new(gemm.cuda, &[&up_spec, &gate_spec, &down_spec]) {
+            Ok(Some(streamer)) => *stream_state = HostDenseStreamState::Active(Box::new(streamer)),
+            Ok(None) | Err(_) => {
+                *stream_state = HostDenseStreamState::Disabled;
+                return Ok(false);
+            }
+        }
+    }
+    let HostDenseStreamState::Active(streamer) = stream_state else {
+        return Ok(false);
+    };
+    let cuda = gemm.cuda;
+
+    // Slot A: stage `up` on `copy_stream` and queue `up` GEMM on `cuda.stream`.
+    let (slot_up, up_res) = streamer.stage_async(cuda, &up_spec)?;
+    {
+        let _wait = span!(
+            cuda,
+            Op::GateUp,
+            Cost::traffic(0),
+            "L{index} host_ffn_up_stream [{n}x{width}]"
+        );
+        streamer.wait_h2d_on_compute(slot_up, cuda.stream)?;
+        let proj = gemm.project(Op::GateUp, scratch, &up_res, normed, up_buf, n);
+        let _ = streamer.record_compute_done(slot_up, cuda.stream);
+        proj?;
+    }
+
+    // Slot B: stage `gate` overlapped with `up` DMA + GEMM, then run `gate`
+    // GEMM (reusing quantized `normed`) and gated activation.
+    let (slot_gate, gate_res) = streamer.stage_async(cuda, &gate_spec)?;
+    {
+        let _wait = span!(
+            cuda,
+            Op::GateUp,
+            Cost::traffic(0),
+            "L{index} host_ffn_gate_stream [{n}x{width}]"
+        );
+        streamer.wait_h2d_on_compute(slot_gate, cuda.stream)?;
+        let proj = gemm.project_again(Op::GateUp, scratch, &gate_res, normed, ffn_gate_buf, n);
+        let _ = streamer.record_compute_done(slot_gate, cuda.stream);
+        proj?;
+    }
+    run_dense_ffn_activation(
+        cuda,
+        index,
+        n,
+        width,
+        activation,
+        round_bf16,
+        mlp_gate_scale,
+        up_buf,
+        ffn_gate_buf,
+        act_buf,
+    )?;
+
+    // Slot A: stage `down` overlapped with `gate` DMA + GEMM + activation
+    // (`copy_stream` waits on `compute_done[slot_up]`), then run `down` GEMM.
+    let (slot_down, down_res) = streamer.stage_async(cuda, &down_spec)?;
+    {
+        let _wait = span!(
+            cuda,
+            Op::Down,
+            Cost::traffic(0),
+            "L{index} host_ffn_down_stream [{n}x{}]",
+            down_spec.rows
+        );
+        streamer.wait_h2d_on_compute(slot_down, cuda.stream)?;
+        let proj = gemm.project(Op::Down, scratch, &down_res, act_buf, down_buf, n);
+        let _ = streamer.record_compute_done(slot_down, cuda.stream);
+        proj?;
+    }
+    finish_dense_ffn_down(
+        cuda,
+        down_buf,
+        n * down_spec.rows,
+        round_bf16,
+        mlp_down_scale,
+    )?;
+    Ok(true)
 }
 
 /// Gemma 4 per-layer inputs for every row of the chunk: the projection of the
@@ -7476,7 +7941,9 @@ fn run_attention_batch(
         )
     });
     if let Some(gate_weight) = &attention.gate {
-        gemm.project(Op::QkvProj, scratch, gate_weight, normed, gate, n)?;
+        // `normed` and `scratch` are untouched since the Q/K/V/QSA projections,
+        // so `project_again` reuses the already-staged activations.
+        gemm.project_again(Op::QkvProj, scratch, gate_weight, normed, gate, n)?;
     }
     if attention.gate.is_some() || attention.fused_q_gate {
         attn_gate_scale(

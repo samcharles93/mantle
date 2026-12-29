@@ -1336,11 +1336,58 @@ pub fn can_aq4_prequant(w: &QuantMat<'_>) -> bool {
     }
 }
 
+fn check_strided_dst(dst_len: usize, ld: usize, n: usize, row_count: usize, label: &str) {
+    assert!(ld >= row_count, "{label} ld shorter than row_count");
+    let min_len = (n - 1)
+        .checked_mul(ld)
+        .and_then(|v| v.checked_add(row_count))
+        .expect("prequant dst length overflow");
+    assert!(dst_len >= min_len, "{label} dst too short");
+}
+
 /// Direct `nq4 x q8` batched matrix multiply reading pre-quantized activation
 /// rows from `act` without intermediate `i8` weight decoding or heap
 /// allocation. Returns `false` if the weight or host CPU is unsupported.
 pub fn matmat_nq4_prequant(
     dst: &mut [f32],
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    matmat_nq4_prequant_strided(dst, row_count, w, row0, row_count, act)
+}
+
+/// Strided form of [`matmat_nq4_prequant`] writing `[act.n, row_count]` into a
+/// buffer with row stride `ld >= row_count`.
+pub fn matmat_nq4_prequant_strided(
+    dst: &mut [f32],
+    ld: usize,
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    if row_count == 0 || act.n == 0 || w.cols == 0 {
+        return true;
+    }
+    check_strided_dst(dst.len(), ld, act.n, row_count, "nq4 prequant");
+    // SAFETY: `dst` has exclusive access to at least `(act.n - 1) * ld + row_count`
+    // floats with `ld >= row_count`.
+    unsafe { matmat_nq4_prequant_raw(dst.as_mut_ptr(), ld, w, row0, row_count, act) }
+}
+
+/// Raw-pointer backend for [`matmat_nq4_prequant_strided`] so parallel workers
+/// can write disjoint column bands of one output matrix without aliasing `&mut`.
+///
+/// # Safety
+///
+/// For every `r in 0..act.n`, the range `dst.add(r * ld) .. dst.add(r * ld + row_count)`
+/// must be valid for writes and disjoint from every concurrent access, with
+/// `ld >= row_count`.
+unsafe fn matmat_nq4_prequant_raw(
+    dst: *mut f32,
+    ld: usize,
     w: &QuantMat<'_>,
     row0: usize,
     row_count: usize,
@@ -1364,16 +1411,16 @@ pub fn matmat_nq4_prequant(
         let Some(row1) = row0.checked_add(row_count) else {
             return false;
         };
-        if row1 > w.rows || w.cols != act.blocks * BLOCK {
+        if row1 > w.rows || w.cols != act.blocks * BLOCK || ld < row_count {
             return false;
         }
-        assert!(dst.len() >= act.n * row_count, "nq4 prequant dst too short");
-        // SAFETY: avx2 + fma (and avxvnni when selected) detected; row bounds
-        // and buffer sizes verified.
+        // SAFETY: avx2 + fma (and avxvnni/avx512 when selected) detected; row
+        // bounds verified and caller guarantees disjoint writable `dst` ranges.
         unsafe {
             if f.zmm_vnni() && act.n >= ZMM_MIN_TOKENS {
                 avx512::matmat_nq4_prequant(
                     dst,
+                    ld,
                     &nq4,
                     row0,
                     row1,
@@ -1386,6 +1433,7 @@ pub fn matmat_nq4_prequant(
             } else if f.avxvnni {
                 avx2::matmat_nq4_prequant_vnni(
                     dst,
+                    ld,
                     &nq4,
                     row0,
                     row1,
@@ -1398,6 +1446,7 @@ pub fn matmat_nq4_prequant(
             } else {
                 avx2::matmat_nq4_prequant_avx2(
                     dst,
+                    ld,
                     &nq4,
                     row0,
                     row1,
@@ -1412,7 +1461,7 @@ pub fn matmat_nq4_prequant(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (dst, w, row0, row_count, act);
+        let _ = (dst, ld, w, row0, row_count, act);
         false
     }
 }
@@ -1422,6 +1471,44 @@ pub fn matmat_nq4_prequant(
 /// allocation. Returns `false` if the weight or host CPU is unsupported.
 pub fn matmat_aq4_prequant(
     dst: &mut [f32],
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    matmat_aq4_prequant_strided(dst, row_count, w, row0, row_count, act)
+}
+
+/// Strided form of [`matmat_aq4_prequant`] writing `[act.n, row_count]` into a
+/// buffer with row stride `ld >= row_count`.
+pub fn matmat_aq4_prequant_strided(
+    dst: &mut [f32],
+    ld: usize,
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    if row_count == 0 || act.n == 0 || w.cols == 0 {
+        return true;
+    }
+    check_strided_dst(dst.len(), ld, act.n, row_count, "aq4 prequant");
+    // SAFETY: `dst` has exclusive access to at least `(act.n - 1) * ld + row_count`
+    // floats with `ld >= row_count`.
+    unsafe { matmat_aq4_prequant_raw(dst.as_mut_ptr(), ld, w, row0, row_count, act) }
+}
+
+/// Raw-pointer backend for [`matmat_aq4_prequant_strided`] so parallel workers
+/// can write disjoint column bands of one output matrix without aliasing `&mut`.
+///
+/// # Safety
+///
+/// For every `r in 0..act.n`, the range `dst.add(r * ld) .. dst.add(r * ld + row_count)`
+/// must be valid for writes and disjoint from every concurrent access, with
+/// `ld >= row_count`.
+unsafe fn matmat_aq4_prequant_raw(
+    dst: *mut f32,
+    ld: usize,
     w: &QuantMat<'_>,
     row0: usize,
     row_count: usize,
@@ -1445,16 +1532,16 @@ pub fn matmat_aq4_prequant(
         let Some(row1) = row0.checked_add(row_count) else {
             return false;
         };
-        if row1 > w.rows || w.cols != act.blocks * BLOCK {
+        if row1 > w.rows || w.cols != act.blocks * BLOCK || ld < row_count {
             return false;
         }
-        assert!(dst.len() >= act.n * row_count, "aq4 prequant dst too short");
-        // SAFETY: avx2 + fma + f16c (and avxvnni when selected) detected; row
-        // bounds and buffer sizes verified.
+        // SAFETY: avx2 + fma + f16c (and avxvnni/avx512 when selected) detected;
+        // row bounds verified and caller guarantees disjoint writable `dst` ranges.
         unsafe {
             if f.zmm_vnni() && act.n >= ZMM_MIN_TOKENS {
                 avx512::matmat_aq4_prequant(
                     dst,
+                    ld,
                     &aq4,
                     row0,
                     row1,
@@ -1467,6 +1554,7 @@ pub fn matmat_aq4_prequant(
             } else if f.avxvnni {
                 avx2::matmat_aq4_prequant_vnni(
                     dst,
+                    ld,
                     &aq4,
                     row0,
                     row1,
@@ -1479,6 +1567,7 @@ pub fn matmat_aq4_prequant(
             } else {
                 avx2::matmat_aq4_prequant_avx2(
                     dst,
+                    ld,
                     &aq4,
                     row0,
                     row1,
@@ -1494,7 +1583,58 @@ pub fn matmat_aq4_prequant(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (dst, w, row0, row_count, act);
+        let _ = (dst, ld, w, row0, row_count, act);
+        false
+    }
+}
+
+/// Evaluates two packed 4-bit (`nq4` or `aq4`) matrix multiplies that share
+/// `[n, cols]` activation `x`, quantizing `x` once into thread-local scratch
+/// and writing both outputs directly in parallel without intermediate buffers.
+/// Returns `false` if either weight or the host CPU is unsupported.
+pub fn matmat_quant_pair(
+    dst_a: &mut [f32],
+    w_a: &QuantMat<'_>,
+    dst_b: &mut [f32],
+    w_b: &QuantMat<'_>,
+    x: &[f32],
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if w_a.cols != w_b.cols
+            || w_a.cache.is_some()
+            || w_b.cache.is_some()
+            || !(can_nq4_prequant(w_a) || can_aq4_prequant(w_a))
+            || !(can_nq4_prequant(w_b) || can_aq4_prequant(w_b))
+        {
+            return false;
+        }
+        if n == 0 || w_a.cols == 0 {
+            return true;
+        }
+        assert!(
+            dst_a.len() >= n * w_a.rows && dst_b.len() >= n * w_b.rows && x.len() >= n * w_a.cols,
+            "matmat pair shape mismatch"
+        );
+        let work = n
+            .saturating_mul(w_a.rows.max(w_b.rows))
+            .saturating_mul(w_a.cols);
+        let par_quant = work >= (1 << 17);
+        with_dense_nq4_act(|act| {
+            act.quantize_rows(x, n, w_a.cols, par_quant);
+            if w_a.rows > 0 {
+                matmat_prequant_par(dst_a, w_a, act, false);
+            }
+            if w_b.rows > 0 {
+                matmat_prequant_par(dst_b, w_b, act, false);
+            }
+        });
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst_a, w_a, dst_b, w_b, x, n);
         false
     }
 }
@@ -2658,6 +2798,100 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+
+#[cfg(target_arch = "x86_64")]
+impl SendMutPtr {
+    #[inline]
+    fn as_ptr(self) -> *mut f32 {
+        self.0
+    }
+}
+
+// SAFETY: Parallel pre-quantized workers only write disjoint column ranges
+// `dst[r * ld + i0 .. r * ld + i1]` for `r in 0..n` where `[i0, i1)`
+// partitions `0..w.rows`.
+#[cfg(target_arch = "x86_64")]
+unsafe impl Send for SendMutPtr {}
+#[cfg(target_arch = "x86_64")]
+unsafe impl Sync for SendMutPtr {}
+
+#[cfg(target_arch = "x86_64")]
+fn with_dense_nq4_act<R>(f: impl FnOnce(&mut Nq4ActBatch) -> R) -> R {
+    thread_local! {
+        static DENSE_NQ4_ACT: std::cell::Cell<Nq4ActBatch> =
+            const { std::cell::Cell::new(Nq4ActBatch::new()) };
+    }
+    struct ActGuard(Nq4ActBatch);
+    impl Drop for ActGuard {
+        fn drop(&mut self) {
+            let cur = std::mem::take(&mut self.0);
+            let _ = DENSE_NQ4_ACT.try_with(|cell| {
+                let prev = cell.take();
+                cell.set(if cur.q8_pair.capacity() >= prev.q8_pair.capacity() {
+                    cur
+                } else {
+                    prev
+                });
+            });
+        }
+    }
+    let mut guard = ActGuard(DENSE_NQ4_ACT.with(std::cell::Cell::take));
+    f(&mut guard.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn matmat_prequant_par(dst: &mut [f32], w: &QuantMat<'_>, act: &Nq4ActBatch, serial: bool) {
+    let n = act.n;
+    let is_nq4 = can_nq4_prequant(w);
+    let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
+    let par = !serial && work >= (1 << 17);
+    if !par {
+        let ok = if is_nq4 {
+            matmat_nq4_prequant(dst, w, 0, w.rows, act)
+        } else {
+            matmat_aq4_prequant(dst, w, 0, w.rows, act)
+        };
+        debug_assert!(ok);
+        return;
+    }
+    parallel::init();
+    let threads = rayon::current_num_threads().max(1).min(w.rows.max(1));
+    if threads <= 1 {
+        let ok = if is_nq4 {
+            matmat_nq4_prequant(dst, w, 0, w.rows, act)
+        } else {
+            matmat_aq4_prequant(dst, w, 0, w.rows, act)
+        };
+        debug_assert!(ok);
+        return;
+    }
+    let align = if n == 1 { 8 } else { 4 };
+    let per = w.rows.div_ceil(threads).next_multiple_of(align);
+    let ld = w.rows;
+    let dst_ptr = SendMutPtr(dst.as_mut_ptr());
+    (0..w.rows.div_ceil(per)).into_par_iter().for_each(|t| {
+        let i0 = t * per;
+        let i1 = (i0 + per).min(w.rows);
+        let width = i1 - i0;
+        // SAFETY: `dst` holds at least `n * ld` floats with `ld = w.rows`.
+        // Worker `t` writes only `dst[r * ld + i0 .. r * ld + i1]` across
+        // `r in 0..n`; because `[i0, i1)` partitions `0..w.rows`, all worker
+        // writes are strictly non-overlapping.
+        let ok = unsafe {
+            let col_ptr = dst_ptr.as_ptr().add(i0);
+            if is_nq4 {
+                matmat_nq4_prequant_raw(col_ptr, ld, w, i0, width, act)
+            } else {
+                matmat_aq4_prequant_raw(col_ptr, ld, w, i0, width, act)
+            }
+        };
+        debug_assert!(ok);
+    });
+}
+
 fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, serial: bool) {
     if w.rows == 0 || w.cols == 0 || n == 0 {
         return;
@@ -2673,56 +2907,11 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
 
     #[cfg(target_arch = "x86_64")]
     if w.cache.is_none() && (can_nq4_prequant(w) || can_aq4_prequant(w)) {
-        let is_nq4 = can_nq4_prequant(w);
-        thread_local! {
-            static DENSE_NQ4_ACT: std::cell::RefCell<Nq4ActBatch> =
-                const { std::cell::RefCell::new(Nq4ActBatch::new()) };
-        }
-        let run_range = |out: &mut [f32], i0: usize, width: usize, act: &Nq4ActBatch| {
-            let ok = if is_nq4 {
-                matmat_nq4_prequant(out, w, i0, width, act)
-            } else {
-                matmat_aq4_prequant(out, w, i0, width, act)
-            };
-            debug_assert!(ok);
-        };
         let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
         let par = !serial && work >= (1 << 17);
-        DENSE_NQ4_ACT.with(|cell| {
-            let mut act = cell.borrow_mut();
+        with_dense_nq4_act(|act| {
             act.quantize_rows(x, n, w.cols, par);
-            if !par {
-                run_range(dst, 0, w.rows, &act);
-                return;
-            }
-            parallel::init();
-            let threads = rayon::current_num_threads().max(1).min(w.rows.max(1));
-            if threads <= 1 {
-                run_range(dst, 0, w.rows, &act);
-                return;
-            }
-            let align = if n == 1 { 8 } else { 4 };
-            let per = w.rows.div_ceil(threads).next_multiple_of(align);
-            let act_ref = &*act;
-            let parts: Vec<Vec<f32>> = (0..w.rows.div_ceil(per))
-                .into_par_iter()
-                .map(|t| {
-                    let i0 = t * per;
-                    let i1 = (i0 + per).min(w.rows);
-                    let width = i1 - i0;
-                    let mut buf = vec![0.0f32; n * width];
-                    run_range(&mut buf, i0, width, act_ref);
-                    buf
-                })
-                .collect();
-            for (t, buf) in parts.iter().enumerate() {
-                let i0 = t * per;
-                let i1 = (i0 + per).min(w.rows);
-                let width = i1 - i0;
-                for (r, row) in buf.chunks_exact(width).enumerate() {
-                    dst[r * w.rows + i0..r * w.rows + i1].copy_from_slice(row);
-                }
-            }
+            matmat_prequant_par(dst, w, act, serial);
         });
         return;
     }
@@ -4808,31 +4997,31 @@ mod avx2 {
     /// Tile runner trait for [`dispatch_prequant_tiles`] so every arm carries
     /// `#[inline(always)]` instead of closures that drop `#[target_feature]`.
     trait PrequantTiles {
-        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize);
+        unsafe fn run_1row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize);
         unsafe fn run_2p<const PAIRS: usize, const M: usize>(
             &self,
-            dst: &mut [f32],
+            dst: *mut f32,
             tile_r0: usize,
             tile_r1: usize,
             r: usize,
         );
-        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize);
+        unsafe fn run_3row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize);
     }
 
     /// Shared row-tile and token-batch dispatcher for pre-quantized 4-bit GEMM
     /// (`nq4` and `aq4`, both AVX2 and AVX-VNNI).
     #[inline(always)]
     unsafe fn dispatch_prequant_tiles<T: PrequantTiles>(
-        dst: &mut [f32],
+        dst: *mut f32,
         row0: usize,
         row1: usize,
         blocks: usize,
         n: usize,
         tiles: &T,
     ) {
-        let ld = row1 - row0;
+        let row_count = row1 - row0;
         let row_tile = if n <= 8 {
-            ld
+            row_count
         } else if blocks > 128 {
             32
         } else {
@@ -4876,7 +5065,7 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn nq4_8x1_with<const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot>(
-        dst: &mut [f32],
+        dst: *mut f32,
         nq4: &Nq4Weights<'_>,
         row_start: usize,
         row_end: usize,
@@ -4960,7 +5149,7 @@ mod avx2 {
                     let xs = _mm256_set1_ps(*x_scales.get_unchecked(b));
                     acc = _mm256_add_ps(acc, _mm256_mul_ps(dots, _mm256_mul_ps(wsb, xs)));
                 }
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row_start), acc);
+                _mm256_storeu_ps(dst.add(i - row_start), acc);
                 i += 8;
             }
         }
@@ -4975,7 +5164,7 @@ mod avx2 {
         const SUB_BIAS: bool,
         D: Nq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
@@ -5051,14 +5240,8 @@ mod avx2 {
                 for (p, &acc_p) in acc.iter().enumerate() {
                     let ra = r0 + p * 2;
                     let rb = ra + 1;
-                    _mm_storeu_ps(
-                        dst.as_mut_ptr().add(ra * ld + col),
-                        _mm256_castps256_ps128(acc_p),
-                    );
-                    _mm_storeu_ps(
-                        dst.as_mut_ptr().add(rb * ld + col),
-                        _mm256_extractf128_ps::<1>(acc_p),
-                    );
+                    _mm_storeu_ps(dst.add(ra * ld + col), _mm256_castps256_ps128(acc_p));
+                    _mm_storeu_ps(dst.add(rb * ld + col), _mm256_extractf128_ps::<1>(acc_p));
                 }
                 i += 4;
             }
@@ -5074,7 +5257,7 @@ mod avx2 {
         const SUB_BIAS: bool,
         D: Nq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
@@ -5129,7 +5312,7 @@ mod avx2 {
                     }
                 }
                 for (t, &acc_t) in acc.iter().enumerate() {
-                    let out_ptr = dst.as_mut_ptr().add((r0 + t) * ld + (i - row0));
+                    let out_ptr = dst.add((r0 + t) * ld + (i - row0));
                     _mm_storeu_ps(out_ptr, acc_t);
                 }
                 i += 4;
@@ -5146,7 +5329,7 @@ mod avx2 {
         const SUB_BIAS: bool,
         D: Nq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
@@ -5193,7 +5376,7 @@ mod avx2 {
                     }
                 }
                 for (t, &v) in acc.iter().enumerate() {
-                    *dst.get_unchecked_mut((r0 + t) * ld + (i - row0)) = v;
+                    *dst.add((r0 + t) * ld + (i - row0)) = v;
                 }
             }
         }
@@ -5215,13 +5398,12 @@ mod avx2 {
         for Nq4TileRunner<'_, BPG, SUB_BIAS, D>
     {
         #[inline(always)]
-        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+        unsafe fn run_1row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize) {
             let row_len = self.blocks * BLOCK;
             let col0 = tile_r0 - self.row0;
-            let col1 = tile_r1 - self.row0;
             unsafe {
                 let next = nq4_8x1_with::<BPG, SUB_BIAS, D>(
-                    &mut dst[r * self.ld + col0..r * self.ld + col1],
+                    dst.add(r * self.ld + col0),
                     self.nq4,
                     tile_r0,
                     tile_r1,
@@ -5272,7 +5454,7 @@ mod avx2 {
         #[inline(always)]
         unsafe fn run_2p<const PAIRS: usize, const M: usize>(
             &self,
-            dst: &mut [f32],
+            dst: *mut f32,
             tile_r0: usize,
             tile_r1: usize,
             r: usize,
@@ -5312,7 +5494,7 @@ mod avx2 {
         }
 
         #[inline(always)]
-        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+        unsafe fn run_3row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize) {
             unsafe {
                 let next = nq4_4xm_with::<3, BPG, SUB_BIAS, D>(
                     dst,
@@ -5351,7 +5533,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn nq4_prequant_with<const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot>(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -5364,7 +5547,7 @@ mod avx2 {
         state: D::State,
     ) {
         let runner = Nq4TileRunner::<BPG, SUB_BIAS, D> {
-            ld: row1 - row0,
+            ld,
             nq4,
             row0,
             blocks,
@@ -5380,7 +5563,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,avxvnni")]
     pub unsafe fn matmat_nq4_prequant_vnni(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -5399,16 +5583,16 @@ mod avx2 {
             let bp = bias_128.as_ptr();
             match nq4.blocks_per_group {
                 1 => nq4_prequant_with::<1, true, Nq4VnniBlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
                 2 => nq4_prequant_with::<2, true, Nq4VnniBlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
                 4 => nq4_prequant_with::<4, true, Nq4VnniBlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
                 _ => nq4_prequant_with::<8, true, Nq4VnniBlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
             }
         }
@@ -5421,7 +5605,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn matmat_nq4_prequant_avx2(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -5439,16 +5624,16 @@ mod avx2 {
             let bp = core::ptr::null();
             match nq4.blocks_per_group {
                 1 => nq4_prequant_with::<1, false, Nq4Avx2BlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
                 ),
                 2 => nq4_prequant_with::<2, false, Nq4Avx2BlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
                 ),
                 4 => nq4_prequant_with::<4, false, Nq4Avx2BlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
                 ),
                 _ => nq4_prequant_with::<8, false, Nq4Avx2BlockDot>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                    dst, ld, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
                 ),
             }
         }
@@ -5457,7 +5642,7 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn aq4_8x1_with<const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot>(
-        dst: &mut [f32],
+        dst: *mut f32,
         aq4: &Aq4Weights<'_>,
         row_start: usize,
         row_end: usize,
@@ -5514,7 +5699,7 @@ mod avx2 {
                     }
                     b0 = b_end;
                 }
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row_start), acc);
+                _mm256_storeu_ps(dst.add(i - row_start), acc);
                 i += 8;
             }
         }
@@ -5529,7 +5714,7 @@ mod avx2 {
         const IS_OFFSET: bool,
         D: Aq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
@@ -5617,14 +5802,8 @@ mod avx2 {
                 for (p, &acc_p) in acc.iter().enumerate() {
                     let ra = r0 + p * 2;
                     let rb = ra + 1;
-                    _mm_storeu_ps(
-                        dst.as_mut_ptr().add(ra * ld + col),
-                        _mm256_castps256_ps128(acc_p),
-                    );
-                    _mm_storeu_ps(
-                        dst.as_mut_ptr().add(rb * ld + col),
-                        _mm256_extractf128_ps::<1>(acc_p),
-                    );
+                    _mm_storeu_ps(dst.add(ra * ld + col), _mm256_castps256_ps128(acc_p));
+                    _mm_storeu_ps(dst.add(rb * ld + col), _mm256_extractf128_ps::<1>(acc_p));
                 }
                 i += 4;
             }
@@ -5640,7 +5819,7 @@ mod avx2 {
         const IS_OFFSET: bool,
         D: Aq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
@@ -5708,7 +5887,7 @@ mod avx2 {
                     b0 = b_end;
                 }
                 for (t, &acc_t) in acc.iter().enumerate() {
-                    let out_ptr = dst.as_mut_ptr().add((r0 + t) * ld + (i - row0));
+                    let out_ptr = dst.add((r0 + t) * ld + (i - row0));
                     _mm_storeu_ps(out_ptr, acc_t);
                 }
                 i += 4;
@@ -5725,7 +5904,7 @@ mod avx2 {
         const IS_OFFSET: bool,
         D: Aq4BlockDot,
     >(
-        dst: &mut [f32],
+        dst: *mut f32,
         ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
@@ -5784,7 +5963,7 @@ mod avx2 {
                     b0 = b_end;
                 }
                 for (t, &v) in acc.iter().enumerate() {
-                    *dst.get_unchecked_mut((r0 + t) * ld + (i - row0)) = v;
+                    *dst.add((r0 + t) * ld + (i - row0)) = v;
                 }
             }
         }
@@ -5805,13 +5984,12 @@ mod avx2 {
         for Aq4TileRunner<'_, BPG, IS_OFFSET, D>
     {
         #[inline(always)]
-        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+        unsafe fn run_1row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize) {
             let row_len = self.blocks * BLOCK;
             let col0 = tile_r0 - self.row0;
-            let col1 = tile_r1 - self.row0;
             unsafe {
                 let next = aq4_8x1_with::<BPG, IS_OFFSET, D>(
-                    &mut dst[r * self.ld + col0..r * self.ld + col1],
+                    dst.add(r * self.ld + col0),
                     self.aq4,
                     tile_r0,
                     tile_r1,
@@ -5855,7 +6033,7 @@ mod avx2 {
         #[inline(always)]
         unsafe fn run_2p<const PAIRS: usize, const M: usize>(
             &self,
-            dst: &mut [f32],
+            dst: *mut f32,
             tile_r0: usize,
             tile_r1: usize,
             r: usize,
@@ -5893,7 +6071,7 @@ mod avx2 {
         }
 
         #[inline(always)]
-        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+        unsafe fn run_3row(&self, dst: *mut f32, tile_r0: usize, tile_r1: usize, r: usize) {
             unsafe {
                 let next = aq4_4xm_with::<3, BPG, IS_OFFSET, D>(
                     dst,
@@ -5930,7 +6108,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn aq4_prequant_with<const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot>(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -5942,7 +6121,7 @@ mod avx2 {
         state: D::State,
     ) {
         let runner = Aq4TileRunner::<BPG, IS_OFFSET, D> {
-            ld: row1 - row0,
+            ld,
             aq4,
             row0,
             blocks,
@@ -5957,7 +6136,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn dispatch_aq4_prequant<D: Aq4BlockDot>(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -5973,28 +6153,28 @@ mod avx2 {
         unsafe {
             match (is_offset, aq4.group / BLOCK) {
                 (true, 1) => aq4_prequant_with::<1, true, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (true, 2) => aq4_prequant_with::<2, true, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (true, 4) => aq4_prequant_with::<4, true, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (true, _) => aq4_prequant_with::<8, true, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (false, 1) => aq4_prequant_with::<1, false, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (false, 2) => aq4_prequant_with::<2, false, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (false, 4) => aq4_prequant_with::<4, false, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
                 (false, _) => aq4_prequant_with::<8, false, D>(
-                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                    dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
                 ),
             }
         }
@@ -6003,7 +6183,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
     pub unsafe fn matmat_aq4_prequant_vnni(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -6017,7 +6198,7 @@ mod avx2 {
         unsafe {
             let zero = _mm256_setzero_si256();
             dispatch_aq4_prequant::<Aq4VnniBlockDot>(
-                dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, zero,
+                dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, zero,
             );
         }
     }
@@ -6025,7 +6206,8 @@ mod avx2 {
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn matmat_aq4_prequant_avx2(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -6040,7 +6222,7 @@ mod avx2 {
         unsafe {
             let ones = _mm256_set1_epi16(1);
             dispatch_aq4_prequant::<Aq4Avx2BlockDot>(
-                dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, ones,
+                dst, ld, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, ones,
             );
         }
     }
@@ -6231,6 +6413,7 @@ mod avx512 {
 
     /// Shape of a 4-bit weight matrix and its activation batch.
     struct Tiles<'a> {
+        ld: usize,
         data: *const u8,
         scales: *const u8,
         bias_w: *const u8,
@@ -6251,8 +6434,9 @@ mod avx512 {
     /// of the chunk. Per output the float fold is the 256-bit kernels' in
     /// block order, so results match them bit for bit.
     #[inline(always)]
-    unsafe fn prequant_tiles<K: Kind4, const BPG: usize>(dst: &mut [f32], kind: &K, t: &Tiles<'_>) {
+    unsafe fn prequant_tiles<K: Kind4, const BPG: usize>(dst: *mut f32, kind: &K, t: &Tiles<'_>) {
         let Tiles {
+            ld,
             data,
             scales,
             bias_w,
@@ -6265,7 +6449,6 @@ mod avx512 {
             bias_128,
             n,
         } = *t;
-        let ld = row1 - row0;
         let row_data = blocks * NQ4_BLOCK_BYTES;
         let row_len = blocks * BLOCK;
         // SAFETY: the caller verified the features, `row1 <= rows`, and that
@@ -6329,7 +6512,7 @@ mod avx512 {
                     }
                     for (tt, &facc_t) in facc[..tcnt].iter().enumerate() {
                         _mm512_mask_storeu_ps(
-                            dst.as_mut_ptr().add((tok0 + tt) * ld + (tile - row0)),
+                            dst.add((tok0 + tt) * ld + (tile - row0)),
                             lane_mask,
                             facc_t,
                         );
@@ -6341,12 +6524,13 @@ mod avx512 {
         }
     }
 
-    /// Batched `nq4 x q8` over weight rows `row0..row1`, `dst` laid out
-    /// `[n, row1 - row0]`.
+    /// Batched `nq4 x q8` over weight rows `row0..row1`, `dst` laid out with
+    /// row stride `ld >= row1 - row0`.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     pub unsafe fn matmat_nq4_prequant(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -6365,6 +6549,7 @@ mod avx512 {
                 nibble: _mm512_set1_epi8(0x0F),
             };
             let t = Tiles {
+                ld,
                 data: nq4.data.as_ptr(),
                 scales: nq4.scales.as_ptr(),
                 bias_w: nq4.scales.as_ptr(),
@@ -6386,12 +6571,13 @@ mod avx512 {
         }
     }
 
-    /// Batched `aq4 x q8` over weight rows `row0..row1`, `dst` laid out
-    /// `[n, row1 - row0]`.
+    /// Batched `aq4 x q8` over weight rows `row0..row1`, `dst` laid out with
+    /// row stride `ld >= row1 - row0`.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     pub unsafe fn matmat_aq4_prequant(
-        dst: &mut [f32],
+        dst: *mut f32,
+        ld: usize,
         aq4: &Aq4Weights<'_>,
         row0: usize,
         row1: usize,
@@ -6405,6 +6591,7 @@ mod avx512 {
         unsafe {
             let nibble = _mm512_set1_epi8(0x0F);
             let t = Tiles {
+                ld,
                 data: aq4.data.as_ptr(),
                 scales: aq4.scales.as_ptr(),
                 bias_w: aq4.bias.as_ptr(),
@@ -7660,7 +7847,8 @@ mod tests {
                 let mut got_avx2 = vec![0.0f32; n * row_count];
                 unsafe {
                     avx2::matmat_nq4_prequant_avx2(
-                        &mut got_avx2,
+                        got_avx2.as_mut_ptr(),
+                        row_count,
                         &nq4,
                         row0,
                         row0 + row_count,
@@ -7685,7 +7873,8 @@ mod tests {
                     let mut got_vnni = vec![0.0f32; n * row_count];
                     unsafe {
                         avx2::matmat_nq4_prequant_vnni(
-                            &mut got_vnni,
+                            got_vnni.as_mut_ptr(),
+                            row_count,
                             &nq4,
                             row0,
                             row0 + row_count,
@@ -7890,11 +8079,27 @@ mod tests {
                         let mut zmm = vec![f32::NAN; n * row_count];
                         unsafe {
                             avx2::matmat_nq4_prequant_vnni(
-                                &mut vnni, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+                                vnni.as_mut_ptr(),
+                                row_count,
+                                args.0,
+                                args.1,
+                                args.2,
+                                args.3,
+                                args.4,
+                                args.5,
+                                args.6,
                                 args.7,
                             );
                             avx512::matmat_nq4_prequant(
-                                &mut zmm, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+                                zmm.as_mut_ptr(),
+                                row_count,
+                                args.0,
+                                args.1,
+                                args.2,
+                                args.3,
+                                args.4,
+                                args.5,
+                                args.6,
                                 args.7,
                             );
                         }
@@ -7962,7 +8167,8 @@ mod tests {
                         );
                         unsafe {
                             avx2::matmat_aq4_prequant_vnni(
-                                &mut vnni,
+                                vnni.as_mut_ptr(),
+                                row_count,
                                 &aq4,
                                 row0,
                                 row0 + row_count,
@@ -7973,7 +8179,8 @@ mod tests {
                                 n,
                             );
                             avx2::matmat_aq4_prequant_avx2(
-                                &mut avx2_out,
+                                avx2_out.as_mut_ptr(),
+                                row_count,
                                 &aq4,
                                 row0,
                                 row0 + row_count,
@@ -7984,7 +8191,8 @@ mod tests {
                                 n,
                             );
                             avx512::matmat_aq4_prequant(
-                                &mut zmm,
+                                zmm.as_mut_ptr(),
+                                row_count,
                                 &aq4,
                                 row0,
                                 row0 + row_count,
@@ -8053,7 +8261,8 @@ mod tests {
                     let mut got_avx2 = vec![0.0f32; n * row_count];
                     unsafe {
                         avx2::matmat_aq4_prequant_avx2(
-                            &mut got_avx2,
+                            got_avx2.as_mut_ptr(),
+                            row_count,
                             &aq4,
                             row0,
                             row0 + row_count,
@@ -8068,7 +8277,8 @@ mod tests {
                         let mut got_vnni = vec![0.0f32; n * row_count];
                         unsafe {
                             avx2::matmat_aq4_prequant_vnni(
-                                &mut got_vnni,
+                                got_vnni.as_mut_ptr(),
+                                row_count,
                                 &aq4,
                                 row0,
                                 row0 + row_count,
@@ -8362,6 +8572,192 @@ mod block_major_tests {
                     (actual - want).abs() <= 5e-2 * want.abs().max(1.0),
                     "wide batched tq64 row {r} tok {t}: got {actual}, want {want}"
                 );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn matmat_prequant_parallel_strided_and_pair_match_serial_bit_for_bit() {
+        let f = cpu::features();
+        if !(f.avx2 && f.fma && f.f16c) {
+            return;
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let cases = [
+            // `n = 9`: exercises 4x2p (8) + 1row (1) and ZMM when present.
+            (131usize, 256usize, 9usize),
+            // `n = 1`: exercises the 8x1 + 4xm + 1xm parallel strided path.
+            (521usize, 256usize, 1usize),
+        ];
+        for (rows, cols, n) in cases {
+            assert!(
+                n * rows * cols >= (1 << 17),
+                "test shape must cross parallel work threshold"
+            );
+            let vals_a: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 31 + 11) % 103) as f32 / 51.0 - 1.0) * 0.8)
+                .collect();
+            let vals_b: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 23 + 17) % 97) as f32 / 48.0 - 1.0) * 0.7)
+                .collect();
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i as f32) * 0.173 - 0.7).cos() * 2.0)
+                .collect();
+
+            // `aq4-256` (both Offset and Min forms)
+            for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+                let dtype = mcf::aq_dtype(form);
+                let raw_a = mcf::encode_aq_tensor(&vals_a, rows, cols, dtype).expect("aq4 a");
+                let raw_b = mcf::encode_aq_tensor(&vals_b, rows, cols, dtype).expect("aq4 b");
+                let wa = QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw_a,
+                    cache: None,
+                    packed4x8: None,
+                };
+                let wb = QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw_b,
+                    cache: None,
+                    packed4x8: None,
+                };
+                let mut serial_a = vec![0.0f32; n * rows];
+                let mut serial_b = vec![0.0f32; n * rows];
+                matmat_quant_serial(&mut serial_a, &wa, &x, n);
+                matmat_quant_serial(&mut serial_b, &wb, &x, n);
+
+                let mut par_a = vec![f32::NAN; n * rows];
+                matmat_quant(&mut par_a, &wa, &x, n);
+                assert_eq!(
+                    bits(&par_a),
+                    bits(&serial_a),
+                    "aq4 parallel strided vs serial {form:?} rows={rows} n={n}"
+                );
+
+                let mut pair_a = vec![f32::NAN; n * rows];
+                let mut pair_b = vec![f32::NAN; n * rows];
+                assert!(matmat_quant_pair(&mut pair_a, &wa, &mut pair_b, &wb, &x, n));
+                assert_eq!(
+                    bits(&pair_a),
+                    bits(&serial_a),
+                    "aq4 pair_a vs serial {form:?} rows={rows} n={n}"
+                );
+                assert_eq!(
+                    bits(&pair_b),
+                    bits(&serial_b),
+                    "aq4 pair_b vs serial {form:?} rows={rows} n={n}"
+                );
+
+                // Direct strided call into a sub-range with sentinel guard columns.
+                let mut act = Nq4ActBatch::default();
+                act.quantize_rows(&x, n, cols, false);
+                let sub_r0 = 7usize;
+                let sub_count = 37usize;
+                let sentinel = f32::from_bits(0x7fc0_1234);
+                let mut strided = vec![sentinel; n * rows];
+                assert!(matmat_aq4_prequant_strided(
+                    &mut strided[sub_r0..],
+                    rows,
+                    &wa,
+                    sub_r0,
+                    sub_count,
+                    &act,
+                ));
+                for r in 0..n {
+                    for c in 0..rows {
+                        let got_bits = strided[r * rows + c].to_bits();
+                        let want_bits = if c >= sub_r0 && c < sub_r0 + sub_count {
+                            serial_a[r * rows + c].to_bits()
+                        } else {
+                            sentinel.to_bits()
+                        };
+                        assert_eq!(
+                            got_bits, want_bits,
+                            "aq4 strided mismatch {form:?} r={r} c={c} rows={rows} n={n}"
+                        );
+                    }
+                }
+            }
+
+            // `nq4-32`
+            let (nq_dtype, raw_a) =
+                mcf::encode_nq_tensor(&vals_a, rows, cols, 32).expect("nq4-32 a");
+            let (_, raw_b) = mcf::encode_nq_tensor(&vals_b, rows, cols, 32).expect("nq4-32 b");
+            let wa = QuantMat {
+                rows,
+                cols,
+                dtype: nq_dtype,
+                raw: &raw_a,
+                cache: None,
+                packed4x8: None,
+            };
+            let wb = QuantMat {
+                rows,
+                cols,
+                dtype: nq_dtype,
+                raw: &raw_b,
+                cache: None,
+                packed4x8: None,
+            };
+            let mut serial_a = vec![0.0f32; n * rows];
+            let mut serial_b = vec![0.0f32; n * rows];
+            matmat_quant_serial(&mut serial_a, &wa, &x, n);
+            matmat_quant_serial(&mut serial_b, &wb, &x, n);
+
+            let mut par_a = vec![f32::NAN; n * rows];
+            matmat_quant(&mut par_a, &wa, &x, n);
+            assert_eq!(
+                bits(&par_a),
+                bits(&serial_a),
+                "nq4-32 parallel strided vs serial rows={rows} n={n}"
+            );
+
+            let mut pair_a = vec![f32::NAN; n * rows];
+            let mut pair_b = vec![f32::NAN; n * rows];
+            assert!(matmat_quant_pair(&mut pair_a, &wa, &mut pair_b, &wb, &x, n));
+            assert_eq!(
+                bits(&pair_a),
+                bits(&serial_a),
+                "nq4-32 pair_a vs serial rows={rows} n={n}"
+            );
+            assert_eq!(
+                bits(&pair_b),
+                bits(&serial_b),
+                "nq4-32 pair_b vs serial rows={rows} n={n}"
+            );
+
+            let mut act = Nq4ActBatch::default();
+            act.quantize_rows(&x, n, cols, false);
+            let sub_r0 = 7usize;
+            let sub_count = 37usize;
+            let sentinel = f32::from_bits(0x7fc0_1234);
+            let mut strided = vec![sentinel; n * rows];
+            assert!(matmat_nq4_prequant_strided(
+                &mut strided[sub_r0..],
+                rows,
+                &wa,
+                sub_r0,
+                sub_count,
+                &act,
+            ));
+            for r in 0..n {
+                for c in 0..rows {
+                    let got_bits = strided[r * rows + c].to_bits();
+                    let want_bits = if c >= sub_r0 && c < sub_r0 + sub_count {
+                        serial_a[r * rows + c].to_bits()
+                    } else {
+                        sentinel.to_bits()
+                    };
+                    assert_eq!(
+                        got_bits, want_bits,
+                        "nq4-32 strided mismatch r={r} c={c} rows={rows} n={n}"
+                    );
+                }
             }
         }
     }
