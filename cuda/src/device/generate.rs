@@ -9,6 +9,25 @@ use mantle_engine::generate::{
 use super::{DeviceError, DeviceModel};
 use crate::profile::{Stage, StageGuard};
 
+/// Default draft-token cap when the target has host-offloaded routed MoE layers
+/// and the caller did not specify `--draft-tokens`. Verify-batch host-MoE work
+/// scales with block length, so capping auto drafts at 3 avoids verifying
+/// low-probability tail tokens while leaving all-GPU targets and explicit
+/// overrides untouched.
+const HOST_MOE_DEFAULT_SIDECAR_DRAFT_TOKENS: usize = 3;
+
+fn resolve_sidecar_draft_tokens(
+    configured: Option<usize>,
+    max_draft: usize,
+    host_expert_layers: usize,
+) -> usize {
+    match configured {
+        Some(n) => n.min(max_draft),
+        None if host_expert_layers > 0 => HOST_MOE_DEFAULT_SIDECAR_DRAFT_TOKENS.min(max_draft),
+        None => max_draft,
+    }
+}
+
 struct DraftSetup {
     pos: usize,
     n: usize,
@@ -239,10 +258,11 @@ impl DeviceModel {
             return Err("sidecar draft model not initialized".into());
         };
         let max_draft = sidecar.max_draft_tokens();
-        let draft_limit = self
-            .sidecar_draft_tokens
-            .unwrap_or(max_draft)
-            .min(max_draft);
+        let draft_limit = resolve_sidecar_draft_tokens(
+            self.sidecar_draft_tokens,
+            max_draft,
+            self.residency.host_expert_layers,
+        );
         let req_n = n.min(room).min(draft_limit);
         if req_n == 0 {
             self.sidecar = Some(sidecar);
@@ -577,9 +597,11 @@ impl SpeculativeDraft for DeviceModel {
             .sidecar
             .as_deref()
             .map(|sc| {
-                self.sidecar_draft_tokens
-                    .unwrap_or_else(|| sc.max_draft_tokens())
-                    .min(sc.max_draft_tokens())
+                resolve_sidecar_draft_tokens(
+                    self.sidecar_draft_tokens,
+                    sc.max_draft_tokens(),
+                    self.residency.host_expert_layers,
+                )
             })
             .or_else(|| {
                 self.mtp
@@ -795,5 +817,20 @@ impl SpeculativeDraft for DeviceModel {
             stage.set_tokens(accepted_count);
             Ok((setup.batch_i32[..accepted_count].to_vec(), next_tok))
         })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_draft_tokens_auto_caps_only_for_host_offloaded_moe() {
+        assert_eq!(resolve_sidecar_draft_tokens(None, 7, 0), 7);
+        assert_eq!(resolve_sidecar_draft_tokens(None, 7, 23), 3);
+        assert_eq!(resolve_sidecar_draft_tokens(None, 2, 23), 2);
+        assert_eq!(resolve_sidecar_draft_tokens(Some(7), 7, 23), 7);
+        assert_eq!(resolve_sidecar_draft_tokens(Some(2), 7, 23), 2);
+        assert_eq!(resolve_sidecar_draft_tokens(Some(9), 7, 0), 7);
     }
 }
