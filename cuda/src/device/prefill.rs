@@ -703,19 +703,29 @@ impl DeviceModel {
         let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap).max(1);
         let mut evicted_verify = false;
         let mut batch = loop {
-            match Batch::new(&self.cuda, self, rows, false) {
+            let attempt = self
+                .prepare_sidecar_batch_slot(suppress_sidecar, rows)
+                .and_then(|()| {
+                    Batch::new(&self.cuda, self, rows, false).map_err(DeviceError::from)
+                });
+            match attempt {
                 Ok(batch) => break batch,
                 Err(_)
                     if !evicted_verify
                         && !self.inject_batch_alloc_failure
                         && self.evict_idle_verify_buffers() =>
                 {
+                    self.release_sidecar_batch_slot();
                     evicted_verify = true;
                 }
-                Err(_) if rows > QUANT_MMA_MIN_ROWS => rows = (rows / 2).max(QUANT_MMA_MIN_ROWS),
+                Err(_) if rows > QUANT_MMA_MIN_ROWS => {
+                    self.release_sidecar_batch_slot();
+                    rows = (rows / 2).max(QUANT_MMA_MIN_ROWS);
+                }
                 Err(error) => {
+                    self.release_sidecar_batch_slot();
                     if positions_3d.is_some() {
-                        return Err(error.into());
+                        return Err(error);
                     }
                     // Not even the smallest chunk worth running allocates. No KV
                     // has been written yet, and the failed allocation has already
@@ -734,52 +744,57 @@ impl DeviceModel {
         };
         let rows = batch.n;
         let mut chunks = 0;
-        let mut logits = Vec::new();
         let chunk_count = n.div_ceil(rows);
-        for (index, chunk) in tokens.chunks(rows).enumerate() {
-            // The scratch is allocated for `rows`; `n` is what this pass runs.
-            batch.n = chunk.len();
-            let start = index * rows;
-            // Issue SSD -> host RAM `madvise(MADV_WILLNEED)` ahead of layer 0:
-            // chunk 0 prefetches itself plus the next chunk; subsequent chunks
-            // prefetch only the next chunk (since their own pages were already
-            // requested while the previous chunk ran on the GPU).
-            let next_start = start + chunk.len();
-            let next_end = (next_start + rows).min(n);
-            if index == 0 {
-                prefetch_ngram_layers_madvise(&mut self.layers, tokens, start, next_end);
-            } else if next_start < next_end {
-                prefetch_ngram_layers_madvise(&mut self.layers, tokens, next_start, next_end);
-            }
-            let overrides = embeds.map(|input| &input[start..start + chunk.len()]);
-            let pos_thw_dev = if let Some(pos3d) = positions_3d {
-                let slice = &pos3d[start..start + chunk.len()];
-                let mut flat = Vec::with_capacity(slice.len() * 3);
-                for &[t, h, w] in slice {
-                    for v in [t, h, w] {
-                        flat.push(
-                            i32::try_from(v)
-                                .map_err(|_| shape("positions_3d", "position overflows i32"))?,
-                        );
-                    }
+        let run_result = (|| -> Result<Vec<f32>, DeviceError> {
+            let mut logits = Vec::new();
+            for (index, chunk) in tokens.chunks(rows).enumerate() {
+                // The scratch is allocated for `rows`; `n` is what this pass runs.
+                batch.n = chunk.len();
+                let start = index * rows;
+                // Issue SSD -> host RAM `madvise(MADV_WILLNEED)` ahead of layer 0:
+                // chunk 0 prefetches itself plus the next chunk; subsequent chunks
+                // prefetch only the next chunk (since their own pages were already
+                // requested while the previous chunk ran on the GPU).
+                let next_start = start + chunk.len();
+                let next_end = (next_start + rows).min(n);
+                if index == 0 {
+                    prefetch_ngram_layers_madvise(&mut self.layers, tokens, start, next_end);
+                } else if next_start < next_end {
+                    prefetch_ngram_layers_madvise(&mut self.layers, tokens, next_start, next_end);
                 }
-                let buf = self.cuda.alloc_i32(flat.len())?;
-                buf.upload_i32(&self.cuda, &flat)?;
-                Some(buf)
-            } else {
-                None
-            };
-            logits = self.prefill_batched(
-                chunk,
-                overrides,
-                pos_thw_dev.as_ref(),
-                &mut batch,
-                index + 1 == chunk_count,
-                suppress_sidecar,
-                compute_logits,
-            )?;
-            chunks += 1;
-        }
+                let overrides = embeds.map(|input| &input[start..start + chunk.len()]);
+                let pos_thw_dev = if let Some(pos3d) = positions_3d {
+                    let slice = &pos3d[start..start + chunk.len()];
+                    let mut flat = Vec::with_capacity(slice.len() * 3);
+                    for &[t, h, w] in slice {
+                        for v in [t, h, w] {
+                            flat.push(
+                                i32::try_from(v)
+                                    .map_err(|_| shape("positions_3d", "position overflows i32"))?,
+                            );
+                        }
+                    }
+                    let buf = self.cuda.alloc_i32(flat.len())?;
+                    buf.upload_i32(&self.cuda, &flat)?;
+                    Some(buf)
+                } else {
+                    None
+                };
+                logits = self.prefill_batched(
+                    chunk,
+                    overrides,
+                    pos_thw_dev.as_ref(),
+                    &mut batch,
+                    index + 1 == chunk_count,
+                    suppress_sidecar,
+                    compute_logits,
+                )?;
+                chunks += 1;
+            }
+            Ok(logits)
+        })();
+        self.release_sidecar_batch_slot();
+        let logits = run_result?;
         self.prefill_stats = PrefillStats {
             batched: true,
             prompt_tokens: n,
@@ -1896,6 +1911,38 @@ impl DeviceModel {
             }
         }
         had_any
+    }
+
+    /// Releases the prefill-scoped sidecar capture tap buffers once a prefill
+    /// probe fails or a batched prefill completes so decode/verify keeps full
+    /// VRAM headroom.
+    pub(super) fn release_sidecar_batch_slot(&mut self) {
+        if let Some(cap) = self.sidecar_capture.as_mut() {
+            cap.batch_taps = None;
+        }
+    }
+
+    /// Allocates the sidecar prefill tap slot for `rows` tokens inside the
+    /// prefill chunk-probing loop so batch scratch and headroom checks account
+    /// for its VRAM before the chunk loop starts.
+    pub(super) fn prepare_sidecar_batch_slot(
+        &mut self,
+        suppress_sidecar: bool,
+        rows: usize,
+    ) -> Result<(), DeviceError> {
+        self.release_sidecar_batch_slot();
+        if suppress_sidecar || self.inject_batch_alloc_failure {
+            return Ok(());
+        }
+        if let Some(cap) = self.sidecar_capture.as_mut() {
+            cap.prepare_slot(
+                &self.cuda,
+                SidecarCaptureSlot::Batch,
+                rows,
+                self.dims.hidden,
+            )?;
+        }
+        Ok(())
     }
 
     fn check_hybrid_rollback_recorded(

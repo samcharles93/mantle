@@ -586,7 +586,8 @@ fn launch_grouped_chunk_step(
         op,
     )?;
     let num_tiles_c = dim(op, "num_tiles", chunk.tiles)?;
-    let gate_out = bufs.gate_up.f32_ptr(op)?;
+    let gu = bufs.gate_up_bufs(op)?;
+    let gate_out = gu.gate_up.f32_ptr(op)?;
     let (down, gu_layout) = launch_table_grouped_gate_up(
         cuda,
         op,
@@ -602,8 +603,8 @@ fn launch_grouped_chunk_step(
         x_bpr_c,
         use_mma,
     )?;
-    let act_xq = bufs.act_xq.i8_ptr(op)?;
-    let act_xs = bufs.act_xs.f32_ptr(op)?;
+    let act_xq = gu.act_xq.i8_ptr(op)?;
+    let act_xs = gu.act_xs.f32_ptr(op)?;
     let rows_c = dim(op, "active_rows", chunk.rows)?;
     activate_and_quantize(
         cuda,
@@ -636,14 +637,17 @@ fn launch_grouped_chunk_step(
 }
 
 /// Packs only active experts (`host.counts[e] > 0`) into chunks of at most
-/// `bank_cap` experts assigned to strictly alternating banks (`chunks.len() & 1`),
-/// rebasing tile offsets in `host.plan` per chunk and returning
-/// `(chunks, expert_slots, max_chunk_rows)`.
+/// `bank_cap` experts and at most `max_bank_rows` total rows (when
+/// `max_bank_rows > 0`, always permitting at least one expert per chunk so
+/// progress is guaranteed) assigned to strictly alternating banks
+/// (`chunks.len() & 1`), rebasing tile offsets in `host.plan` per chunk and
+/// returning `(chunks, expert_slots, max_chunk_rows)`.
 fn pack_arena_chunks(
     host: &mut HostGroupScratch,
     num_tiles: usize,
     experts: usize,
     bank_cap: usize,
+    max_bank_rows: usize,
     tile_m: usize,
     op: &'static str,
 ) -> Result<(Vec<PooledChunkWork>, Vec<usize>, usize), CudaError> {
@@ -690,7 +694,10 @@ fn pack_arena_chunks(
         if c == 0 {
             continue;
         }
-        if cur_ids.len() == bank_cap {
+        let over_cap = cur_ids.len() == bank_cap;
+        let over_rows =
+            !cur_ids.is_empty() && max_bank_rows > 0 && cur_rows.saturating_add(c) > max_bank_rows;
+        if over_cap || over_rows {
             flush(
                 &mut cur_ids,
                 cur_tile_off,
@@ -813,8 +820,15 @@ fn routed_table_arena_chunk(
                 );
             }
 
-            let (chunks, expert_slots, max_chunk_rows) =
-                pack_arena_chunks(host, grouped.num_tiles, experts, plan.bank_cap, tile_m, OP)?;
+            let (chunks, expert_slots, max_chunk_rows) = pack_arena_chunks(
+                host,
+                grouped.num_tiles,
+                experts,
+                plan.bank_cap,
+                bufs.gate_up_rows,
+                tile_m,
+                OP,
+            )?;
             bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
             if transfer_slot.is_none() {
                 *transfer_slot = Some(StreamTransfer::new()?);
@@ -1427,5 +1441,100 @@ Buffers:         1024000 kB\n";
             host_128 < host_128_unpinned,
             "faster pinned DMA should keep more experts on GPU ({host_128} vs {host_128_unpinned})"
         );
+    }
+
+    #[test]
+    fn pack_arena_chunks_respects_max_bank_rows_and_isolates_oversized_experts() {
+        let experts = 16usize;
+        let bank_cap = 7usize;
+        let max_bank_rows = 100usize;
+        let tile_m = 16usize;
+        // Skewed routing with empty experts, clusters whose sum exceeds
+        // `max_bank_rows`, and one hot expert (e=5) with 140 rows > max_bank_rows.
+        let counts = [
+            40usize, 0, 45, 50, 30, 140, 20, 0, 15, 15, 15, 15, 15, 15, 15, 15,
+        ];
+        let total_rows: usize = counts.iter().sum();
+
+        let mut host = HostGroupScratch::default();
+        host.indices.clear();
+        for (e, &c) in counts.iter().enumerate() {
+            host.indices.extend(std::iter::repeat_n(e as i32, c));
+        }
+        let grouped = build_expert_groups_tiled(&mut host, total_rows, 1, experts, tile_m);
+        let (chunks, expert_slots, max_chunk_rows) = pack_arena_chunks(
+            &mut host,
+            grouped.num_tiles,
+            experts,
+            bank_cap,
+            max_bank_rows,
+            tile_m,
+            "test",
+        )
+        .expect("pack skewed arena chunks");
+
+        assert_eq!(
+            max_chunk_rows, 140,
+            "max_chunk_rows must be bounded by max(max_bank_rows, max single expert)"
+        );
+
+        let mut seen = vec![0usize; experts];
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.bank, idx & 1, "banks must strictly alternate");
+            assert!(!chunk.ids.is_empty() && chunk.ids.len() <= bank_cap);
+            if chunk.ids.len() > 1 {
+                assert!(
+                    chunk.rows <= max_bank_rows,
+                    "multi-expert chunk {} exceeded max_bank_rows: {} > {}",
+                    idx,
+                    chunk.rows,
+                    max_bank_rows
+                );
+            } else if chunk.ids[0] == 5 {
+                assert_eq!(chunk.rows, 140);
+            }
+            for (pos, &e) in chunk.ids.iter().enumerate() {
+                assert_eq!(expert_slots[e], pos);
+                seen[e] += 1;
+            }
+            // Verify every tile's rebased row offset stays within [0, chunk.rows).
+            let tile_row_starts = &host.plan[grouped.num_tiles + chunk.tile_off
+                ..grouped.num_tiles + chunk.tile_off + chunk.tiles];
+            let tile_lens = &host.plan[2 * grouped.num_tiles + chunk.tile_off
+                ..2 * grouped.num_tiles + chunk.tile_off + chunk.tiles];
+            let mut sum_len = 0usize;
+            for (&rs, &len) in tile_row_starts.iter().zip(tile_lens) {
+                assert!(rs >= 0 && len > 0);
+                assert!((rs + len) as usize <= chunk.rows);
+                sum_len += len as usize;
+            }
+            assert_eq!(sum_len, chunk.rows);
+        }
+        for (e, &c) in counts.iter().enumerate() {
+            assert_eq!(seen[e], usize::from(c > 0));
+        }
+
+        // Balanced routing under `max_bank_rows` still packs full `bank_cap` chunks.
+        let mut balanced_host = HostGroupScratch {
+            indices: (0..experts)
+                .flat_map(|e| std::iter::repeat_n(e as i32, 10))
+                .collect(),
+            ..Default::default()
+        };
+        let bal_grouped =
+            build_expert_groups_tiled(&mut balanced_host, experts * 10, 1, experts, tile_m);
+        let (bal_chunks, _, bal_max_rows) = pack_arena_chunks(
+            &mut balanced_host,
+            bal_grouped.num_tiles,
+            experts,
+            bank_cap,
+            max_bank_rows,
+            tile_m,
+            "test_bal",
+        )
+        .expect("pack balanced chunks");
+        assert_eq!(bal_chunks.len(), experts.div_ceil(bank_cap));
+        assert_eq!(bal_chunks[0].ids.len(), bank_cap);
+        assert_eq!(bal_max_rows, bank_cap * 10);
     }
 }

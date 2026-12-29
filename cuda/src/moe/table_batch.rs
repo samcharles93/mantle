@@ -15,6 +15,12 @@ use crate::host_transfer::StreamTransfer;
 use crate::{Blas, Cuda, CudaError, DeviceBuffer, PinnedBuffer, check, dim};
 use mantle_engine::RouterScore;
 
+pub(super) struct GateUpBufs {
+    pub(super) gate_up: DeviceBuffer,
+    pub(super) act_xq: DeviceBuffer,
+    pub(super) act_xs: DeviceBuffer,
+}
+
 pub(crate) struct TableBatchBufs {
     pub(super) cap_tokens: usize,
     pub(super) gate_up_rows: usize,
@@ -25,9 +31,7 @@ pub(crate) struct TableBatchBufs {
     pub(super) x_xq: DeviceBuffer,
     pub(super) x_xs: DeviceBuffer,
     pub(super) x_bf16: Option<DeviceBuffer>,
-    pub(super) gate_up: DeviceBuffer,
-    pub(super) act_xq: DeviceBuffer,
-    pub(super) act_xs: DeviceBuffer,
+    pub(super) gate_up: Option<GateUpBufs>,
     pub(super) expert_out: DeviceBuffer,
     pub(super) chunk_in: Option<DeviceBuffer>,
     pub(super) chunk_out: Option<DeviceBuffer>,
@@ -68,13 +72,21 @@ impl TableBatchBufs {
             x_xq: cuda.alloc_i8(cap_tokens * x_bpr * 32)?,
             x_xs: cuda.alloc_f32(cap_tokens * x_bpr)?,
             x_bf16: None,
-            gate_up: cuda.alloc_f32(gu_rows * 2 * width)?,
-            act_xq: cuda.alloc_i8(gu_rows * act_bpr * 32)?,
-            act_xs: cuda.alloc_f32(gu_rows * act_bpr)?,
+            gate_up: Some(GateUpBufs {
+                gate_up: cuda.alloc_f32(gu_rows * 2 * width)?,
+                act_xq: cuda.alloc_i8(gu_rows * act_bpr * 32)?,
+                act_xs: cuda.alloc_f32(gu_rows * act_bpr)?,
+            }),
             expert_out: cuda.alloc_f32(slots * hidden)?,
             chunk_in,
             chunk_out,
         })
+    }
+
+    pub(super) fn gate_up_bufs(&self, op: &'static str) -> Result<&GateUpBufs, CudaError> {
+        self.gate_up
+            .as_ref()
+            .ok_or_else(|| CudaError::invalid(op, "missing MoE gate_up scratch buffers"))
     }
 
     pub(super) fn non_pooled_cap(&self, top_k: usize) -> usize {
@@ -104,16 +116,27 @@ impl TableBatchBufs {
     ) -> Result<(), CudaError> {
         let act_bpr = width.div_ceil(32);
         if self.gate_up_rows >= need_rows
-            && self.gate_up.len() >= need_rows * 2 * width
-            && self.act_xq.len() >= need_rows * act_bpr * 32
-            && self.act_xs.len() >= need_rows * act_bpr
+            && self.gate_up.as_ref().is_some_and(|b| {
+                b.gate_up.len() >= need_rows * 2 * width
+                    && b.act_xq.len() >= need_rows * act_bpr * 32
+                    && b.act_xs.len() >= need_rows * act_bpr
+            })
         {
             return Ok(());
         }
+        // Release the existing buffers before allocating larger ones so growth
+        // never spikes to 2x peak VRAM under tight prefill headroom.
+        self.gate_up = None;
+        self.gate_up_rows = 0;
         let rows = need_rows.max(1);
-        self.gate_up = cuda.alloc_f32(rows * 2 * width)?;
-        self.act_xq = cuda.alloc_i8(rows * act_bpr * 32)?;
-        self.act_xs = cuda.alloc_f32(rows * act_bpr)?;
+        let gate_up = cuda.alloc_f32(rows * 2 * width)?;
+        let act_xq = cuda.alloc_i8(rows * act_bpr * 32)?;
+        let act_xs = cuda.alloc_f32(rows * act_bpr)?;
+        self.gate_up = Some(GateUpBufs {
+            gate_up,
+            act_xq,
+            act_xs,
+        });
         self.gate_up_rows = rows;
         Ok(())
     }
@@ -139,9 +162,11 @@ impl TableBatchBufs {
             && self.plan.len() >= 5 * slots
             && self.x_xq.len() >= cap * x_bpr * 32
             && self.x_xs.len() >= cap * x_bpr
-            && self.gate_up.len() >= slots * 2 * width
-            && self.act_xq.len() >= slots * act_bpr * 32
-            && self.act_xs.len() >= slots * act_bpr
+            && self.gate_up.as_ref().is_some_and(|b| {
+                b.gate_up.len() >= slots * 2 * width
+                    && b.act_xq.len() >= slots * act_bpr * 32
+                    && b.act_xs.len() >= slots * act_bpr
+            })
             && self.expert_out.len() >= slots * hidden
     }
 
@@ -172,9 +197,11 @@ impl TableBatchBufs {
             && self.plan.len() >= 5 * slots
             && self.x_xq.len() >= cap * x_bpr * 32
             && self.x_xs.len() >= cap * x_bpr
-            && self.gate_up.len() >= self.gate_up_rows * 2 * width
-            && self.act_xq.len() >= self.gate_up_rows * act_bpr * 32
-            && self.act_xs.len() >= self.gate_up_rows * act_bpr
+            && self.gate_up.as_ref().is_some_and(|b| {
+                b.gate_up.len() >= self.gate_up_rows * 2 * width
+                    && b.act_xq.len() >= self.gate_up_rows * act_bpr * 32
+                    && b.act_xs.len() >= self.gate_up_rows * act_bpr
+            })
             && self.expert_out.len() >= slots * hidden
             && io_ok
     }
@@ -774,16 +801,22 @@ pub(super) fn routed_table_chunk(
             hidden,
             x_bpr,
         )?;
+        let x_xq_ptr = bufs.x_xq.i8_const(OP)?;
+        let x_xs_ptr = bufs.x_xs.f32_const(OP)?;
+        let gu = bufs
+            .gate_up
+            .as_mut()
+            .ok_or_else(|| CudaError::invalid(OP, "missing MoE gate_up scratch buffers"))?;
         return routed_table_direct_steps(
             cuda,
             OP,
             experts_layout,
             &bufs.indices,
             &bufs.weights,
-            bufs.x_xq.i8_const(OP)?,
-            bufs.x_xs.f32_const(OP)?,
-            &mut bufs.act_xq,
-            &mut bufs.act_xs,
+            x_xq_ptr,
+            x_xs_ptr,
+            &mut gu.act_xq,
+            &mut gu.act_xs,
             out,
             n,
             top_k,
@@ -855,7 +888,8 @@ pub(super) fn routed_table_chunk(
         let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
         let x_xq_ptr = bufs.x_xq.i8_const(OP)?;
         let x_xs_ptr = bufs.x_xs.f32_const(OP)?;
-        let gu_out_ptr = bufs.gate_up.f32_ptr(OP)?;
+        let gu = bufs.gate_up_bufs(OP)?;
+        let gu_out_ptr = gu.gate_up.f32_ptr(OP)?;
 
         let layout_ptrs = experts_layout.as_ptrs(OP)?;
         let (down, gu_layout) = launch_table_grouped_gate_up(
@@ -877,9 +911,9 @@ pub(super) fn routed_table_chunk(
         let width_c = dim(OP, "width", width)?;
         let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
         let active_c = dim(OP, "total_active", grouped.total_active)?;
-        let gate_out = bufs.gate_up.f32_const(OP)?;
-        let act_xq = bufs.act_xq.i8_ptr(OP)?;
-        let act_xs = bufs.act_xs.f32_ptr(OP)?;
+        let gate_out = gu.gate_up.f32_const(OP)?;
+        let act_xq = gu.act_xq.i8_ptr(OP)?;
+        let act_xs = gu.act_xs.f32_ptr(OP)?;
         activate_and_quantize(
             cuda,
             OP,
@@ -899,8 +933,8 @@ pub(super) fn routed_table_chunk(
             OP,
             down,
             &ptrs,
-            bufs.act_xq.i8_const(OP)?,
-            bufs.act_xs.f32_const(OP)?,
+            gu.act_xq.i8_const(OP)?,
+            gu.act_xs.f32_const(OP)?,
             bufs.expert_out.f32_ptr(OP)?,
             hidden_c,
             num_tiles_c,
@@ -1267,16 +1301,22 @@ pub fn routed_table_ffn_batch_masked(
         hidden,
         x_bpr,
     )?;
+    let x_xq_ptr = bufs.x_xq.i8_const(OP)?;
+    let x_xs_ptr = bufs.x_xs.f32_const(OP)?;
+    let gu = bufs
+        .gate_up
+        .as_mut()
+        .ok_or_else(|| CudaError::invalid(OP, "missing MoE gate_up scratch buffers"))?;
     routed_table_direct_steps(
         cuda,
         OP,
         layout,
         &bufs.indices,
         &bufs.weights,
-        bufs.x_xq.i8_const(OP)?,
-        bufs.x_xs.f32_const(OP)?,
-        &mut bufs.act_xq,
-        &mut bufs.act_xs,
+        x_xq_ptr,
+        x_xs_ptr,
+        &mut gu.act_xq,
+        &mut gu.act_xs,
         out,
         n,
         top_k,
@@ -1484,6 +1524,7 @@ mod tests {
             )
             .expect("plan ptrs ref");
             let layout_ptrs = layout.as_ptrs(label).expect("layout ptrs");
+            let gu = bufs.gate_up_bufs(label).expect("gate_up bufs");
             let (down, gu_layout) = launch_table_grouped_gate_up(
                 &cuda,
                 label,
@@ -1491,7 +1532,7 @@ mod tests {
                 &ptrs,
                 bufs.x_xq.i8_const(label).expect("xq"),
                 bufs.x_xs.f32_const(label).expect("xs"),
-                bufs.gate_up.f32_ptr(label).expect("gu"),
+                gu.gate_up.f32_ptr(label).expect("gu"),
                 width,
                 grouped.num_tiles as i32,
                 experts as i32,
@@ -1504,9 +1545,9 @@ mod tests {
                 &cuda,
                 label,
                 down.wants_rht64,
-                bufs.gate_up.f32_const(label).expect("gu const"),
-                bufs.act_xq.i8_ptr(label).expect("act_xq"),
-                bufs.act_xs.f32_ptr(label).expect("act_xs"),
+                gu.gate_up.f32_const(label).expect("gu const"),
+                gu.act_xq.i8_ptr(label).expect("act_xq"),
+                gu.act_xs.f32_ptr(label).expect("act_xs"),
                 width as i32,
                 act_bpr as i32,
                 grouped.total_active as i32,
@@ -1519,8 +1560,8 @@ mod tests {
                 label,
                 down,
                 &ptrs,
-                bufs.act_xq.i8_const(label).expect("act_xq const"),
-                bufs.act_xs.f32_const(label).expect("act_xs const"),
+                gu.act_xq.i8_const(label).expect("act_xq const"),
+                gu.act_xs.f32_const(label).expect("act_xs const"),
                 bufs.expert_out.f32_ptr(label).expect("expert_out"),
                 hidden as i32,
                 grouped.num_tiles as i32,
@@ -1630,5 +1671,24 @@ mod tests {
             "hybrid ensure must reuse pooled buffers after gate_up_rows growth"
         );
         assert_eq!(reused_bufs.cap_tokens, 128);
+
+        // `ensure_gate_up_rows` releases the old buffers before allocating the
+        // new ones so growth never spikes to 2x VRAM; a failed growth leaves
+        // `gate_up` cleanly empty and `covers*` false.
+        assert!(
+            reused_bufs
+                .ensure_gate_up_rows(&cuda, usize::MAX / 512, 64)
+                .is_err(),
+            "impossible gate_up_rows growth must fail"
+        );
+        assert!(reused_bufs.gate_up.is_none());
+        assert_eq!(reused_bufs.gate_up_rows, 0);
+        assert!(!reused_bufs.covers(128, 128, 8, 64, 64));
+        assert!(!reused_bufs.covers_pooled(128, 128, 8, 64, 64));
+        reused_bufs
+            .ensure_gate_up_rows(&cuda, 128, 64)
+            .expect("reallocate gate_up after failed growth");
+        assert!(reused_bufs.gate_up.is_some());
+        assert_eq!(reused_bufs.gate_up_rows, 128);
     }
 }

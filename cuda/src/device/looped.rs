@@ -5249,12 +5249,117 @@ impl DeviceModel {
         // Step down by balanced chunk counts (`ceil(n / chunks)`) before
         // halving, so an 840-token prompt tries 420 -> 280 -> 210 rather than
         // dropping straight from 256 to 128 and doubling host-expert passes.
+        // Allocate any active sidecar batch taps inside the probe so both
+        // `ensure_pooled` and `ensure_prefill_headroom` account for them.
+        let mut batch = match self.probe_looped_prefill_batch(
+            n,
+            max_cap,
+            suppress_sidecar,
+            super::PREFILL_WORKSPACE_HEADROOM,
+        ) {
+            Ok(b) => b,
+            Err(error) => {
+                let reason = format!("looped batch scratch for {n} rows did not allocate: {error}");
+                return self.prefill_serial(tokens, None, reason, suppress_sidecar, compute_logits);
+            }
+        };
+        let chunk_rows = batch.cap;
+        let total_chunks = n.div_ceil(chunk_rows);
+        let start_pos = self.pos;
+        let run_result = (|| -> Result<Vec<f32>, DeviceError> {
+            if let Some(looped) = self.looped.as_deref_mut()
+                && looped.has_adaptive()
+            {
+                if start_pos == 0 {
+                    looped.reset_kv_valid(&self.cuda)?;
+                } else {
+                    looped.mark_kv_valid_range(&self.cuda, start_pos, n)?;
+                }
+            }
+            let mut logits = Vec::new();
+            for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
+                let is_last = chunk_idx + 1 == total_chunks;
+                let chunk_start = self.pos;
+                let mode = if is_last && compute_logits {
+                    LoopedLogitsMode::LastRow
+                } else {
+                    LoopedLogitsMode::None
+                };
+                let sidecar_slot =
+                    if !suppress_sidecar && let Some(cap) = self.sidecar_capture.as_mut() {
+                        cap.prepare_slot(
+                            &self.cuda,
+                            SidecarCaptureSlot::Batch,
+                            chunk.len(),
+                            self.dims.hidden,
+                        )?;
+                        Some(SidecarCaptureSlot::Batch)
+                    } else {
+                        None
+                    };
+                let (mut rows, _) = self.prefill_looped_chunk(
+                    chunk,
+                    &mut batch,
+                    LoopedBatchTarget::Prefill {
+                        start_pos: chunk_start,
+                    },
+                    mode,
+                    None,
+                    false,
+                    sidecar_slot,
+                )?;
+                self.inject_mtp_taps_if_active(chunk_start, chunk.len())?;
+                if let Some(slot) = sidecar_slot {
+                    self.commit_sidecar_taps(chunk_start, chunk.len(), slot, false)?;
+                }
+                if is_last {
+                    logits = rows.pop().unwrap_or_default();
+                }
+            }
+            Ok(logits)
+        })();
+        self.release_sidecar_batch_slot();
+        let logits = run_result?;
+        self.prefill_stats = PrefillStats {
+            batched: true,
+            prompt_tokens: n,
+            chunks: total_chunks,
+            chunk_rows,
+            fallback_reason: None,
+        };
+        Ok(logits)
+    }
+
+    fn probe_looped_prefill_batch(
+        &mut self,
+        n: usize,
+        max_cap: usize,
+        suppress_sidecar: bool,
+        min_free_headroom: usize,
+    ) -> Result<LoopedBatch, DeviceError> {
         let mut chunks_try = n.div_ceil(max_cap.max(1)).max(1);
         let mut cap = max_cap;
-        let mut batch = loop {
-            match LoopedBatch::new(&self.cuda, self, cap, true) {
-                Ok(b) => break b,
+        loop {
+            let attempt = self
+                .prepare_sidecar_batch_slot(suppress_sidecar, cap)
+                .and_then(|()| {
+                    let batch = LoopedBatch::new(&self.cuda, self, cap, true)?;
+                    let (free, _) = self.cuda.mem_info()?;
+                    if free < min_free_headroom {
+                        return Err(CudaError::invalid(
+                            "prefill batch",
+                            format!(
+                                "insufficient free VRAM after batch scratch ({free} B < {min_free_headroom} B)"
+                            ),
+                        )
+                        .into());
+                    }
+                    Ok(batch)
+                });
+            match attempt {
+                Ok(b) => return Ok(b),
                 Err(_) if cap > 2 => {
+                    self.release_sidecar_batch_slot();
                     chunks_try += 1;
                     let balanced = n.div_ceil(chunks_try).min(max_cap);
                     cap = if balanced < cap {
@@ -5264,78 +5369,11 @@ impl DeviceModel {
                     };
                 }
                 Err(error) => {
-                    let reason =
-                        format!("looped batch scratch for {n} rows did not allocate: {error}");
-                    return self.prefill_serial(
-                        tokens,
-                        None,
-                        reason,
-                        suppress_sidecar,
-                        compute_logits,
-                    );
+                    self.release_sidecar_batch_slot();
+                    return Err(error);
                 }
             }
-        };
-        let chunk_rows = batch.cap;
-        let total_chunks = n.div_ceil(chunk_rows);
-        let start_pos = self.pos;
-        if let Some(looped) = self.looped.as_deref_mut()
-            && looped.has_adaptive()
-        {
-            if start_pos == 0 {
-                looped.reset_kv_valid(&self.cuda)?;
-            } else {
-                looped.mark_kv_valid_range(&self.cuda, start_pos, n)?;
-            }
         }
-        let mut logits = Vec::new();
-        for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
-            let is_last = chunk_idx + 1 == total_chunks;
-            let chunk_start = self.pos;
-            let mode = if is_last && compute_logits {
-                LoopedLogitsMode::LastRow
-            } else {
-                LoopedLogitsMode::None
-            };
-            let sidecar_slot = if !suppress_sidecar && let Some(cap) = self.sidecar_capture.as_mut()
-            {
-                cap.prepare_slot(
-                    &self.cuda,
-                    SidecarCaptureSlot::Batch,
-                    chunk.len(),
-                    self.dims.hidden,
-                )?;
-                Some(SidecarCaptureSlot::Batch)
-            } else {
-                None
-            };
-            let (mut rows, _) = self.prefill_looped_chunk(
-                chunk,
-                &mut batch,
-                LoopedBatchTarget::Prefill {
-                    start_pos: chunk_start,
-                },
-                mode,
-                None,
-                false,
-                sidecar_slot,
-            )?;
-            self.inject_mtp_taps_if_active(chunk_start, chunk.len())?;
-            if let Some(slot) = sidecar_slot {
-                self.commit_sidecar_taps(chunk_start, chunk.len(), slot, false)?;
-            }
-            if is_last {
-                logits = rows.pop().unwrap_or_default();
-            }
-        }
-        self.prefill_stats = PrefillStats {
-            batched: true,
-            prompt_tokens: n,
-            chunks: total_chunks,
-            chunk_rows,
-            fallback_reason: None,
-        };
-        Ok(logits)
     }
 
     /// Runs a speculative verification batch of `tokens` (`1..=max_verify_batch`)
@@ -7742,5 +7780,190 @@ mod tests {
                 "logit mismatch at {i}: got={g} want={w}"
             );
         }
+    }
+
+    #[test]
+    fn prefill_looped_probing_prepares_and_releases_sidecar_batch_taps() {
+        use super::super::sidecar::{
+            DeviceSidecarDrafter, SampleCandidateFn, SidecarCapturedTaps, SidecarTapSpec,
+            SidecarTargetCtx,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingSidecar {
+            spec: SidecarTapSpec,
+            committed: Arc<AtomicUsize>,
+        }
+
+        impl DeviceSidecarDrafter for CountingSidecar {
+            fn kind_name(&self) -> &'static str {
+                "test"
+            }
+            fn block_size(&self) -> usize {
+                8
+            }
+            fn max_draft_tokens(&self) -> usize {
+                7
+            }
+            fn position(&self) -> usize {
+                self.committed.load(Ordering::Relaxed)
+            }
+            fn vram_bytes(&self) -> usize {
+                0
+            }
+            fn tap_spec(&self) -> &SidecarTapSpec {
+                &self.spec
+            }
+            fn on_target_commit(
+                &mut self,
+                _ctx: &SidecarTargetCtx<'_>,
+                taps: &SidecarCapturedTaps<'_>,
+            ) -> Result<(), DeviceError> {
+                assert_eq!(taps.hidden_taps.len(), self.spec.hidden_layers.len());
+                assert!(taps.final_hidden.is_some());
+                self.committed.fetch_add(taps.seq_len, Ordering::Relaxed);
+                Ok(())
+            }
+            fn on_verify_taps(
+                &mut self,
+                _ctx: &SidecarTargetCtx<'_>,
+                _taps: &SidecarCapturedTaps<'_>,
+            ) -> Result<(), DeviceError> {
+                Ok(())
+            }
+            fn on_commit_block(
+                &mut self,
+                _ctx: &SidecarTargetCtx<'_>,
+                _accepted_count: usize,
+            ) -> Result<(), DeviceError> {
+                Ok(())
+            }
+            fn draft_greedy(
+                &mut self,
+                _ctx: &SidecarTargetCtx<'_>,
+                _scratch: &mut super::super::Scratch,
+                _anchor: u32,
+                _n: usize,
+            ) -> Result<Vec<i32>, DeviceError> {
+                Ok(Vec::new())
+            }
+            fn draft_stochastic(
+                &mut self,
+                _ctx: &SidecarTargetCtx<'_>,
+                _scratch: &mut super::super::Scratch,
+                _anchor: u32,
+                _n: usize,
+                _sample_candidates: &mut SampleCandidateFn<'_>,
+            ) -> Result<Vec<i32>, DeviceError> {
+                Ok(Vec::new())
+            }
+            fn truncate(&mut self, _cuda: &Cuda, pos: usize) -> Result<(), DeviceError> {
+                self.committed.store(pos, Ordering::Relaxed);
+                Ok(())
+            }
+            fn reset(&mut self, _cuda: &Cuda) -> Result<(), DeviceError> {
+                self.committed.store(0, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let mut model = load_tiny_inkling(cuda);
+        let tap_spec = SidecarTapSpec {
+            hidden_layers: vec![0, 1],
+            aux_prev_layers: Vec::new(),
+            qsa_layers: Vec::new(),
+            gdn_layers: Vec::new(),
+            needs_final_hidden: true,
+        };
+        let committed = Arc::new(AtomicUsize::new(0));
+        let effective_layers = model.layers.len();
+        let capture = super::super::SidecarCapture::new(
+            &model.cuda,
+            tap_spec.clone(),
+            &model.layers,
+            effective_layers,
+            model.dims.hidden,
+        )
+        .expect("create sidecar capture");
+        model.sidecar = Some(Box::new(CountingSidecar {
+            spec: tap_spec,
+            committed: Arc::clone(&committed),
+        }));
+        model.sidecar_capture = Some(capture);
+
+        // Probing allocates `batch_taps` for the chosen `cap` BEFORE checking
+        // headroom so `batch_taps` VRAM is counted inside the probe loop.
+        let batch = model
+            .probe_looped_prefill_batch(16, 16, false, super::super::PREFILL_WORKSPACE_HEADROOM)
+            .expect("probe with sidecar capture");
+        assert_eq!(batch.cap, 16);
+        {
+            let sc = model.sidecar_capture.as_ref().expect("sidecar capture");
+            let taps = sc
+                .batch_taps
+                .as_ref()
+                .expect("batch_taps allocated inside probe loop");
+            assert_eq!(taps.rows_cap, 16);
+            assert!(taps.byte_len() > 0);
+        }
+        drop(batch);
+
+        // When headroom is insufficient, the probe steps down cleanly and
+        // releases `batch_taps` instead of leaking it into VRAM.
+        assert!(
+            model
+                .probe_looped_prefill_batch(16, 16, false, usize::MAX)
+                .is_err(),
+            "impossible headroom must fail probe"
+        );
+        assert!(
+            model
+                .sidecar_capture
+                .as_ref()
+                .expect("sidecar capture")
+                .batch_taps
+                .is_none(),
+            "failed probe must release sidecar batch_taps"
+        );
+
+        // End-to-end batched prefill commits all taps and releases `batch_taps`.
+        let tokens: Vec<u32> = (1..=12).collect();
+        let _ = model.prefill(&tokens).expect("prefill with sidecar taps");
+        assert!(model.prefill_stats.batched);
+        assert_eq!(committed.load(Ordering::Relaxed), tokens.len());
+        assert!(
+            model
+                .sidecar_capture
+                .as_ref()
+                .expect("sidecar capture")
+                .batch_taps
+                .is_none(),
+            "prefill_looped must release sidecar batch_taps after committing chunks"
+        );
+
+        // Serial fallback path also commits all taps and leaves `batch_taps` cleared.
+        model.reset().expect("reset");
+        model.inject_batch_alloc_failure = true;
+        let _ = model
+            .prefill(&tokens)
+            .expect("serial fallback with sidecar taps");
+        assert!(!model.prefill_stats.batched);
+        assert_eq!(committed.load(Ordering::Relaxed), tokens.len());
+        assert!(
+            model
+                .sidecar_capture
+                .as_ref()
+                .expect("sidecar capture")
+                .batch_taps
+                .is_none(),
+            "serial fallback must not retain sidecar batch_taps"
+        );
     }
 }
