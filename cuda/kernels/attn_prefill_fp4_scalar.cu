@@ -1,0 +1,10 @@
+#include "attn_prefill_common.cuh"
+
+int mantle_attn_prefill_fp4_scalar(
+    const float* q, const float* kNew, const float* vNew, const Fp4CacheReader& cache, float* out,
+    int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
+    float scale, float softcap, int window, const PrefillBias& bias, cudaStream_t stream)
+{
+    return dispatchPrefillScalar(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, group,
+                                 cacheLen, scale, softcap, window, bias, stream);
+}

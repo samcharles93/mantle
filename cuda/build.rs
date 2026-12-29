@@ -19,45 +19,80 @@ use std::process::Command;
 const PORTABLE_CUDA_ARCHES: &[u32] = &[75, 80, 86, 89, 90, 100, 120];
 
 /// The kernel set compiled from `kernels/`. All sources live in `kernels/`
-/// and are built directly into the crate.
+/// and are built directly into the crate. Ordered roughly heaviest-first for
+/// LPT scheduling across the parallel `nvcc` worker pool.
 const KERNELS: &[&str] = &[
+    "attn_prefill_fp4_scalar",
+    "attn_prefill_q8_scalar",
+    "quant_batch_aq4",
+    "quant_batch_k4",
+    "quant_batch_nq4",
+    "quant_batch_q4",
+    "attn_prefill_f16_scalar",
+    "quant_batch_tq",
+    "quant_batch_tc3",
+    "quant_batch_tc2",
+    "native_experts",
+    "streams",
+    "specache",
+    "deltanet_recurrent",
+    "attn_decode_general_hd64",
+    "quant_decode_table_mixed",
+    "attn_decode_general_hd128",
+    "attn_prefill_fp4_mma",
+    "attn_prefill_q8_mma",
+    "attn_prefill_f16_mma",
+    "attn_decode_q8_hd64",
+    "attn_decode_fp4_hd64",
+    "attn_decode_q8_sparse_hd64",
+    "attn_decode_f16_hd64",
+    "attn_decode_f16_sparse_hd64",
+    "quant_batch_cached_k6",
     "softmax",
+    "attn_decode_fp4_hd128",
+    "attn_decode_q8_sparse_hd128",
+    "attn_decode_q8_hd128",
+    "attn_decode_f16_sparse_hd128",
+    "attn_decode_f16_hd128",
+    "quant_decode_tq",
+    "quant_decode_tc3",
+    "quant_decode_k",
+    "quant_decode_tc2",
+    "quant_decode_nq4",
+    "quant_batch_q8table",
+    "quant_decode_q8",
+    "quant_decode",
+    "quant_batch",
+    "attn_prefill",
+    "attn_fused",
+    "block_residual",
+    "qsa",
+    "lm_head_screen",
+    "latent_loop",
+    "shortconv",
+    "decode_fused",
+    "moe_router",
+    "vision",
+    "sigma",
+    "aq4_decode",
     "fused_rmsnorm_matvec",
     "rmsnorm",
     "add_vectors",
-    "shortconv",
     "round_bf16",
     "scale_round_bf16",
     "strided_rows",
-    "attn_fused",
     "mamba_depthwise_conv",
     "mamba_activation",
     "mamba_ssm_scan",
     "mamba_dt",
     "rmsnorm_gated",
     "deltanet_l2norm",
-    "deltanet_recurrent",
-    "moe_router",
     "moe_accumulate",
-    "quant_batch",
-    "quant_decode",
-    "aq4_decode",
-    "native_experts",
-    "attn_prefill",
-    "vision",
     "audio",
-    "block_residual",
-    "decode_fused",
-    "streams",
-    "qsa",
     "small_bf16",
     "mtp",
-    "sigma",
-    "specache",
     "nvtx_shim",
     "memcpy_batch",
-    "lm_head_screen",
-    "latent_loop",
     "mistral5",
 ];
 
@@ -79,6 +114,10 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/kv_fp4.h");
     println!("cargo:rerun-if-changed=kernels/pdl.h");
     println!("cargo:rerun-if-changed=kernels/mma_utils.h");
+    println!("cargo:rerun-if-changed=kernels/quant_batch_common.cuh");
+    println!("cargo:rerun-if-changed=kernels/attn_prefill_common.cuh");
+    println!("cargo:rerun-if-changed=kernels/attn_decode_split.cuh");
+    println!("cargo:rerun-if-changed=kernels/quant_decode_common.cuh");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_LINEINFO");
@@ -103,7 +142,7 @@ fn main() {
             std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(4)
-                .min(8)
+                .min(16)
         });
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
