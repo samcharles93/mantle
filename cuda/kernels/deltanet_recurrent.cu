@@ -248,13 +248,13 @@ __global__ void deltanet_conv_silu_snap_gen_kernel(
     const float* kw = conv_w + c * (size_t)klen;
 
     for (int t = 0; t < n; ++t) {
-        float sum = 0.0f;
-        for (int j = 0; j < klen; ++j) {
-            const int s = t - (hist - j);
+        float sum = kw[hist] * in[(size_t)t * ch + c];
+        for (int k = 0; k < hist; ++k) {
+            const int s = t - hist + k;
             const float sample = (s >= 0)
                 ? in[(size_t)s * ch + c]
                 : state[(size_t)(hist + s) * ch + c];
-            sum += kw[j] * sample;
+            sum += kw[k] * sample;
         }
         out[(size_t)t * ch + c] = sum / (1.0f + __expf(-sum));
         if (hist > 0) {

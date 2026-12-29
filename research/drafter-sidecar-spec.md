@@ -301,10 +301,10 @@ All CUDA kernels build through `cuda/build.rs`'s `PORTABLE_CUDA_ARCHES = &[75, 8
 
 On hybrid GDN + QSA targets, eliminating `commit_block`'s target re-prefill comes before drafter speedups:
 
-| Mode | VRAM overhead (Qwen4: 30 GDN, `32` v-heads, `128x128`) | `commit_block(keep)` work | Default target |
+| Mode | VRAM overhead (Qwen4: 30 GDN, `32` v-heads, `128x128`, `cap = 8`) | `commit_block(keep)` work | Default target |
 | --- | ---: | --- | --- |
-| **Snapshot mode** (`intermediate_ssm[0..B]`) | `240 MiB` BF16 / `480 MiB` F32 + `~0.7 MiB` conv window | O(1) D2D copy of slot `keep - 1` into live state; zero replay | `>= 12 GiB` free VRAM (`sm_90`, `sm_100`, 3060 when budget allows) |
-| **Compact replay mode** (pre-block `S_0` + per-step `(q, k, v, a, b, conv)`) | `60 MiB` F32 / `30 MiB` BF16 (`S_0`) + `~1.5 MiB` step log | Re-run only `keep <= 7` lightweight GDN recurrence updates on GPU; zero attention, zero MoE, zero host CPU dispatch | Tight VRAM (RTX 3050 4 GiB) |
+| **Snapshot mode** (`intermediate_ssm[0..B]`) | `480 MiB` F32 (`240 MiB` BF16) + `~24.9 MiB` conv/tail snapshots | O(1) D2D copy of slot `keep - 1` into live state; zero replay | `>= 12 GiB` free VRAM (`sm_90`, `sm_100`, 3060 when budget allows) |
+| **Compact replay mode** (pre-block `S_0` + per-step `(qkv, a, b, ngram, qk)`) | `60 MiB` F32 (`30 MiB` BF16) `S_0` + `~3.1 MiB` conv/tail + `~8.0 MiB` F32 step log | Re-run only `keep <= 7` lightweight GDN/n-gram/QSA updates on GPU; zero attention, zero MoE, zero host CPU dispatch | Tight VRAM (RTX 3050 4 GiB) |
 
 In both modes:
 - QSA layers snapshot only `qsa_tail` (`ratio * head_dim` floats per QSA layer) and rewind `pos = start + keep`. KV rows written past `start + keep` are overwritten by the next step.

@@ -453,7 +453,6 @@ impl NextnMtpStatic {
             res_hc: self.res_hc,
             host_e_row: vec![0.0; self.hidden],
             verify_h_buf: None,
-            verify_argmax_buf: None,
             saved_qsa_tail_dev: None,
             pos: 0,
             has_last_h: false,
@@ -485,7 +484,6 @@ pub(super) struct DeviceNextnMtp {
     res_hc: DeviceBuffer,
     host_e_row: Vec<f32>,
     verify_h_buf: Option<DeviceBuffer>,
-    verify_argmax_buf: Option<DeviceBuffer>,
     saved_qsa_tail_dev: Option<DeviceBuffer>,
     pub(super) pos: usize,
     has_last_h: bool,
@@ -602,24 +600,6 @@ impl DeviceNextnMtp {
             self.verify_h_buf = Some(cuda.alloc_f32(cap)?);
         }
         Ok(self.verify_h_buf.as_mut().expect("verify_h_buf allocated"))
-    }
-
-    pub(super) fn ensure_verify_argmax_buf(
-        &mut self,
-        cuda: &Cuda,
-        rows: usize,
-    ) -> Result<&mut DeviceBuffer, DeviceError> {
-        if self
-            .verify_argmax_buf
-            .as_ref()
-            .is_none_or(|b| b.len() < rows)
-        {
-            self.verify_argmax_buf = Some(cuda.alloc_i32(rows.max(4))?);
-        }
-        Ok(self
-            .verify_argmax_buf
-            .as_mut()
-            .expect("verify_argmax_buf allocated"))
     }
 
     /// Snapshots the QSA tail asynchronously on-device so multi-token draft

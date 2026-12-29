@@ -1103,8 +1103,7 @@ impl DeviceModel {
             });
         }
         let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
 
         if taps.is_none() && self.can_graph_whole_token(pos) {
             let include_embed = self.resident_embedding.is_some() && self.per_layer.is_none();
@@ -1696,8 +1695,7 @@ impl DeviceModel {
     ) -> Result<bool, DeviceError> {
         let pos = self.pos;
         let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
 
         let DeviceModel {
             graphs,

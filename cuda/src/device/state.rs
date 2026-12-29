@@ -6,6 +6,7 @@ use crate::{excise_kv_f16, excise_kv_q8};
 pub(super) const MAX_DEVICE_CHECKPOINTS: usize = 2;
 
 pub(super) struct VerifyDeviceState {
+    pub(super) valid: bool,
     pub(super) pos: usize,
     pub(super) rope_delta: isize,
     pub(super) multimodal_prefill_end: usize,
@@ -847,9 +848,7 @@ impl DeviceModel {
         self.rope_delta = 0;
         self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
-        self.verify_block = None;
-        self.verify_device_state = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         self.last_verify_rollback_mode = VerifyRollbackMode::None;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
@@ -1051,6 +1050,7 @@ impl DeviceModel {
                 }
             }
             self.verify_device_state = Some(VerifyDeviceState {
+                valid: false,
                 pos: self.pos,
                 rope_delta: self.rope_delta,
                 multimodal_prefill_end: self.multimodal_prefill_end,
@@ -1069,6 +1069,7 @@ impl DeviceModel {
             .verify_device_state
             .as_mut()
             .expect("verify_device_state initialized");
+        state.valid = false;
         state.pos = self.pos;
         state.rope_delta = self.rope_delta;
         state.multimodal_prefill_end = self.multimodal_prefill_end;
@@ -1138,7 +1139,20 @@ impl DeviceModel {
                 super::looped::copy_d2d(&self.cuda, dst, 0, tail, 0, tail.len())?;
             }
         }
+        state.valid = true;
         Ok(())
+    }
+
+    pub(super) fn disarm_verify_device_state(&mut self) {
+        if let Some(state) = &mut self.verify_device_state {
+            state.valid = false;
+        }
+    }
+
+    pub(super) fn clear_pending_verify(&mut self) {
+        self.verify_block = None;
+        self.disarm_verify_device_state();
+        self.disarm_hybrid_rollback();
     }
 
     /// Restores recurrent, ngram, and QSA-tail state from the device-resident
@@ -1151,10 +1165,18 @@ impl DeviceModel {
         &mut self,
         specache_rewind_pos: Option<usize>,
     ) -> Result<usize, DeviceError> {
-        let state = self
+        let mut state = self
             .verify_device_state
             .take()
             .ok_or_else(|| shape("restore_verify_device_state", "no saved verify state"))?;
+        if !state.valid {
+            self.verify_device_state = Some(state);
+            return Err(shape(
+                "restore_verify_device_state",
+                "no saved verify state",
+            ));
+        }
+        state.valid = false;
         let res = (|| -> Result<usize, DeviceError> {
             for (i, src) in &state.short_conv {
                 if let Some(conv) = &self.layers[*i].short_conv {
@@ -1341,8 +1363,7 @@ impl DeviceModel {
         &mut self,
         ckpt: &DeviceCheckpoint,
     ) -> Result<usize, DeviceError> {
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         for (i, state) in &ckpt.short_conv {
             if let Some(conv) = &mut self.layers[*i].short_conv {
                 conv.state.upload_bytes_at(&self.cuda, 0, state)?;
@@ -1413,8 +1434,7 @@ impl DeviceModel {
     /// them would let a later rewind, once a ring cache has wrapped, restore
     /// ring KV from that continuation instead of the current one.
     pub(super) fn rewind_kv_only(&mut self, pos: usize) {
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         if let Some(sc) = self.specache.as_deref_mut()
             && let Err(err) = rewind_specache_layers(&self.cuda, &mut self.kv, sc, pos)
         {
@@ -1590,9 +1610,7 @@ impl DeviceModel {
         }
         self.pos -= delta;
         self.checkpoints.clear();
-        self.verify_block = None;
-        self.verify_device_state = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         self.graphs.invalidate_state_graphs();
         Ok(delta)
     }

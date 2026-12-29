@@ -181,9 +181,10 @@ fn first_ffn_weight(layer: &DeviceLayer) -> Option<&Resident> {
 /// and `BN=32` MMA handle any `n >= 2` far faster than the f32-activation path).
 pub(super) const QUANT_MMA_MIN_ROWS: usize = 2;
 
-/// Extra free-VRAM cushion kept when `VerifyRollbackPolicy::Auto` decides
-/// whether to allocate per-row snapshot buffers over compact replay.
-const AUTO_SNAPSHOT_MARGIN: usize = 64 << 20;
+/// Extra free-VRAM cushion kept beyond `PREFILL_WORKSPACE_HEADROOM` when
+/// `VerifyRollbackPolicy::Auto` chooses per-row snapshot buffers over compact
+/// replay.
+const AUTO_SNAPSHOT_MARGIN: usize = super::FIT_HEADROOM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HybridRollbackKind {
@@ -242,6 +243,7 @@ pub(super) struct QsaRollback {
 /// single-session verify scratch into parked or batched sequences.
 pub(super) struct HybridRollbackState {
     pub(super) kind: HybridRollbackKind,
+    pub(super) armed: bool,
     pub(super) delta_net: Vec<DeltaNetRollback>,
     pub(super) ngram: Vec<NgramRollback>,
     pub(super) qsa: Vec<QsaRollback>,
@@ -272,8 +274,7 @@ impl DeviceSequenceState {
             ));
         }
         let mut seq = Self::new(model)?;
-        model.verify_block = None;
-        model.disarm_hybrid_rollback();
+        model.clear_pending_verify();
         model.swap_sequence_state(&mut seq);
         seq.pos = model.pos;
         model.graphs.invalidate_state_graphs();
@@ -417,8 +418,7 @@ impl DeviceModel {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
         }
         let _stage = StageGuard::new(&self.cuda, Stage::Prefill, n);
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         if let Some(sc) = self.specache.as_deref_mut() {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
@@ -469,9 +469,17 @@ impl DeviceModel {
         // finds it in a few steps; at the tensor-core GEMM's 16-row minimum a
         // batch has nothing left to win over the token-by-token path.
         let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap).max(1);
+        let mut evicted_verify = false;
         let mut batch = loop {
             match Batch::new(&self.cuda, self, rows, false) {
                 Ok(batch) => break batch,
+                Err(_)
+                    if !evicted_verify
+                        && !self.inject_batch_alloc_failure
+                        && self.evict_idle_verify_buffers() =>
+                {
+                    evicted_verify = true;
+                }
                 Err(_) if rows > QUANT_MMA_MIN_ROWS => rows = (rows / 2).max(QUANT_MMA_MIN_ROWS),
                 Err(error) => {
                     if positions_3d.is_some() {
@@ -835,6 +843,7 @@ impl DeviceModel {
             seq.ensure_clean(&self.cuda)?;
         }
 
+        self.clear_pending_verify();
         if self.looped.is_some() {
             return self.step_batch_looped(seqs, tokens);
         }
@@ -879,11 +888,13 @@ impl DeviceModel {
     /// Continuous decode and block verification share the same growing scratch.
     fn take_decode_batch(&mut self, n: usize) -> Result<DecodeBatchCache, DeviceError> {
         if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
+            self.batch_decode = None;
             let cap = n.next_power_of_two().max(4);
             self.batch_decode = Some(DecodeBatchCache {
                 cap,
                 batch: Batch::new(&self.cuda, self, cap, true)?,
                 logits: self.cuda.alloc_f32(cap * self.output.rows)?,
+                argmax: self.cuda.alloc_i32(cap)?,
                 host_logits: Vec::new(),
             });
         }
@@ -954,8 +965,7 @@ impl DeviceModel {
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
         }
-        self.verify_block = None;
-        self.disarm_hybrid_rollback();
+        self.clear_pending_verify();
         if let Some(sc) = self.specache.as_deref_mut() {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
@@ -1035,7 +1045,11 @@ impl DeviceModel {
             if let Some(out) = logits_out {
                 *out = self.decode_head_all(&mut cache)?;
             } else if let Some(out) = argmax_out {
-                *out = self.decode_head_all_argmax(&mut cache.batch, &mut cache.logits)?;
+                *out = self.decode_head_all_argmax(
+                    &mut cache.batch,
+                    &mut cache.logits,
+                    &mut cache.argmax,
+                )?;
             }
             self.last_verify_rollback_mode = rollback_mode;
             Ok(VerifyBlock {
@@ -1049,7 +1063,7 @@ impl DeviceModel {
         })();
         self.batch_decode = Some(cache);
         if run_res.is_err() {
-            self.disarm_hybrid_rollback();
+            self.clear_pending_verify();
         }
         let block = run_res?;
         self.pos = start + n;
@@ -1078,6 +1092,7 @@ impl DeviceModel {
             ));
         }
         if keep == len {
+            self.disarm_verify_device_state();
             if block.hybrid_mode.is_some() {
                 self.disarm_hybrid_rollback();
             }
@@ -1090,6 +1105,7 @@ impl DeviceModel {
         if let Some(kind) = block.hybrid_mode {
             let check = self.check_hybrid_rollback_recorded(len, kind);
             if let Err(err) = check {
+                self.disarm_verify_device_state();
                 self.disarm_hybrid_rollback();
                 return Err(err);
             }
@@ -1110,6 +1126,7 @@ impl DeviceModel {
                     }
                 }
             };
+            self.disarm_verify_device_state();
             self.disarm_hybrid_rollback();
             res?;
         } else if block.device_state_checkpoint {
@@ -1277,7 +1294,7 @@ impl DeviceModel {
         }
     }
 
-    fn arm_hybrid_rollback(
+    pub(super) fn arm_hybrid_rollback(
         &mut self,
         n: usize,
         cap: usize,
@@ -1387,6 +1404,7 @@ impl DeviceModel {
                 super::ensure_prefill_headroom(&self.cuda)?;
                 Ok(HybridRollbackState {
                     kind,
+                    armed: false,
                     delta_net,
                     ngram: ngram_list,
                     qsa: qsa_list,
@@ -1404,6 +1422,7 @@ impl DeviceModel {
             .hybrid_rollback
             .as_mut()
             .expect("hybrid_rollback allocated");
+        hr.armed = true;
         for rb in &mut hr.delta_net {
             rb.rows = 0;
             rb.armed = true;
@@ -1421,6 +1440,7 @@ impl DeviceModel {
 
     pub(super) fn disarm_hybrid_rollback(&mut self) {
         if let Some(hr) = &mut self.hybrid_rollback {
+            hr.armed = false;
             for rb in &mut hr.delta_net {
                 rb.rows = 0;
                 rb.armed = false;
@@ -1434,6 +1454,21 @@ impl DeviceModel {
                 rb.armed = false;
             }
         }
+    }
+
+    /// Frees cached decode and verify scratch (`batch_decode`,
+    /// `verify_device_state`, `hybrid_rollback`, and `ring_saved`) when a
+    /// batched prompt prefill needs their VRAM headroom.
+    pub(super) fn evict_idle_verify_buffers(&mut self) -> bool {
+        let had_any = self.batch_decode.is_some()
+            || self.verify_device_state.is_some()
+            || self.hybrid_rollback.is_some()
+            || !self.ring_saved.is_empty();
+        self.batch_decode = None;
+        self.verify_device_state = None;
+        self.hybrid_rollback = None;
+        self.ring_saved.clear();
+        had_any
     }
 
     fn check_hybrid_rollback_recorded(
@@ -1504,8 +1539,10 @@ impl DeviceModel {
             ..
         } = self;
         let vds = verify_device_state
-            .as_ref()
+            .as_mut()
+            .filter(|s| s.valid)
             .ok_or_else(|| shape("commit_block", "missing saved verify metadata"))?;
+        vds.valid = false;
         let hr = hybrid_rollback
             .as_ref()
             .ok_or_else(|| shape("commit_block", "missing hybrid snapshot state"))?;
@@ -3037,9 +3074,10 @@ impl DeviceModel {
                                     eps,
                                 )?;
                             } else {
-                                let ngram_rb = hybrid_rollback.as_mut().and_then(|hr| {
-                                    hr.ngram.iter_mut().find(|rb| rb.layer == index)
-                                });
+                                let ngram_rb = hybrid_rollback
+                                    .as_mut()
+                                    .filter(|hr| hr.armed)
+                                    .and_then(|hr| hr.ngram.get_mut(ngram_slot));
                                 run_ngram_embed_batch(
                                     &gemm,
                                     &mut batch.gemm,
@@ -3127,7 +3165,8 @@ impl DeviceModel {
                     );
                     let dn_rb = hybrid_rollback
                         .as_mut()
-                        .and_then(|hr| hr.delta_net.iter_mut().find(|rb| rb.layer == index));
+                        .filter(|hr| hr.armed)
+                        .and_then(|hr| hr.delta_net.get_mut(dn_slot));
                     run_delta_net_batch(&gemm, batch, dn, dn_slot, eps, target.reborrow(), dn_rb)?;
                     dn_slot += 1;
                 } else {
@@ -3162,6 +3201,7 @@ impl DeviceModel {
                             ranges,
                             qsa_rollback: hybrid_rollback
                                 .as_mut()
+                                .filter(|hr| hr.armed)
                                 .and_then(|hr| hr.qsa.iter_mut().find(|rb| rb.layer == index)),
                         },
                     )?;
@@ -3515,6 +3555,7 @@ impl DeviceModel {
         &mut self,
         batch: &mut Batch,
         logits_buf: &mut DeviceBuffer,
+        out_idx: &mut DeviceBuffer,
     ) -> Result<Vec<i32>, DeviceError> {
         if batch.n <= 4 && self.int8_decode == Int8Decode::Fast && self.lm_head_screen.is_some() {
             let (n, keep_vocab, _) = self.decode_head_prepare_all(batch)?;
@@ -3528,14 +3569,9 @@ impl DeviceModel {
                 lm_head_multiplier,
                 final_logit_softcap,
                 int8_decode,
-                nextn_mtp,
                 ..
             } = self;
             let screen = lm_head_screen.as_ref().expect("checked above");
-            let nextn = nextn_mtp
-                .as_deref_mut()
-                .ok_or_else(|| shape("nextn_mtp", "argmax batch head requires nextn_mtp"))?;
-            let out_idx = nextn.ensure_verify_argmax_buf(cuda, n)?;
             for r in 0..n {
                 super::looped::copy_d2d(cuda, &scratch.norm, 0, &batch.normed, r * hidden, hidden)?;
                 let screened = super::run_lm_head(
@@ -3564,11 +3600,6 @@ impl DeviceModel {
             return Ok(host);
         }
         let (n, keep_vocab, vocab_padded) = self.decode_head_project_all(batch, logits_buf)?;
-        let nextn = self
-            .nextn_mtp
-            .as_deref_mut()
-            .ok_or_else(|| shape("nextn_mtp", "argmax batch head requires nextn_mtp"))?;
-        let out_idx = nextn.ensure_verify_argmax_buf(&self.cuda, n)?;
         crate::argmax_rows_into(&self.cuda, logits_buf, n, keep_vocab, vocab_padded, out_idx)?;
         let mut host = vec![0i32; n];
         out_idx.download_i32_prefix(&self.cuda, &mut host)?;
@@ -3857,6 +3888,7 @@ pub(super) struct DecodeBatchCache {
     cap: usize,
     batch: Batch,
     logits: DeviceBuffer,
+    argmax: DeviceBuffer,
     /// Grows only when the caller requests logits rather than device argmax.
     host_logits: Vec<f32>,
 }
