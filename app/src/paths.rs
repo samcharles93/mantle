@@ -305,8 +305,21 @@ fn resolve_unnamed(
     pick_variant(variants, lookup, Some(chooser), &variants[0].family)
 }
 
-/// Sorted `.mcf` files directly in `dir`.
+/// Maximum directory depth below `models_dir` scanned for `.mcf` files
+/// (`0` scans only `models_dir`; `3` covers nested family/variant/shard trees).
+pub const MAX_DISCOVER_DEPTH: usize = 3;
+
+/// Sorted `.mcf` files under `dir`, recursing up to [`MAX_DISCOVER_DEPTH`]
+/// subdirectory levels without following directory symlinks.
+///
+/// Discovered paths keep their containing directory so callers can locate
+/// companion split shards and external projector files beside the container.
 pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    discover_mcf_models_within(dir, MAX_DISCOVER_DEPTH)
+}
+
+/// Sorted `.mcf` files under `dir` within `max_depth` subdirectory levels.
+pub fn discover_mcf_models_within(dir: &Path, max_depth: usize) -> Result<Vec<PathBuf>, String> {
     if dir.as_os_str().is_empty() {
         return Err("models directory is empty".into());
     }
@@ -315,23 +328,52 @@ pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
         return Err(format!("models path is not a directory: {}", dir.display()));
     }
     let mut models = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("{e}"))? {
-        let entry = entry.map_err(|e| format!("{e}"))?;
-        if entry.file_type().map_err(|e| format!("{e}"))?.is_dir() {
+    collect_mcf_models(dir, 0, max_depth, &mut models)?;
+    models.sort();
+    Ok(models)
+}
+
+fn collect_mcf_models(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    models: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if depth == 0 => return Err(format!("{err}")),
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if depth == 0 => return Err(format!("{err}")),
+            Err(_) => continue,
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if depth < max_depth {
+                collect_mcf_models(&path, depth + 1, max_depth, models)?;
+            }
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.to_lowercase().ends_with(".mcf") {
+        if ft.is_symlink() && !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.to_ascii_lowercase().ends_with(".mcf") {
             if let Some((_, shard_idx, _)) = mcf::parse_split_shard_name(&name)
                 && shard_idx > 0
             {
                 continue;
             }
-            models.push(entry.path());
+            models.push(path);
         }
     }
-    models.sort();
-    Ok(models)
+    Ok(())
 }
 
 /// A model size in binary units.
@@ -604,5 +646,52 @@ mod tests {
             .collect();
         assert_eq!(found, ["a.MCF", "b.mcf"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discovery_recurses_within_depth_limits_and_skips_dir_symlinks() {
+        let root = std::env::temp_dir().join(format!("mantle-paths-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d1 = root.join("lvl1");
+        let d2 = d1.join("lvl2");
+        let d3 = d2.join("lvl3");
+        let d4 = d3.join("lvl4");
+        std::fs::create_dir_all(&d4).expect("mkdir");
+        std::fs::write(root.join("top.mcf"), b"0").expect("write");
+        std::fs::write(d1.join("one.mcf"), b"1").expect("write");
+        std::fs::write(d2.join("two.mcf"), b"2").expect("write");
+        std::fs::write(d3.join("three.mcf"), b"3").expect("write");
+        std::fs::write(d4.join("too-deep.mcf"), b"4").expect("write");
+        std::fs::write(d1.join("sharded-00001-of-00002.mcf"), b"s1").expect("write");
+        std::fs::write(d1.join("sharded-00002-of-00002.mcf"), b"s2").expect("write");
+        std::fs::create_dir_all(d1.join("dir.mcf")).expect("mkdir .mcf dir");
+
+        let external = root.join("external_hidden");
+        std::fs::create_dir_all(&external).expect("mkdir external");
+        std::fs::write(external.join("outside.mcf"), b"ext").expect("write");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, root.join("symlinked_dir")).expect("symlink");
+
+        let found: Vec<String> = discover_mcf_models(&root)
+            .expect("discover")
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "lvl1/one.mcf",
+                "lvl1/sharded-00001-of-00002.mcf",
+                "lvl1/lvl2/two.mcf",
+                "lvl1/lvl2/lvl3/three.mcf",
+                "top.mcf",
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }
