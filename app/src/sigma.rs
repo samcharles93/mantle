@@ -1162,6 +1162,10 @@ impl Turns for SigmaDriver {
     fn prefill_fallback(&self) -> Option<String> {
         None
     }
+
+    fn batches_reasoning_output(&self) -> bool {
+        true
+    }
 }
 
 impl SigmaDriver {

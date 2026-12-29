@@ -675,8 +675,24 @@ fn converse_loaded(
                     show_header = true;
                 }
                 Command::System(text) => {
+                    let prev_system_count = messages
+                        .iter()
+                        .filter(|m| m.role.eq_ignore_ascii_case("system"))
+                        .count();
+                    let unchanged = match text {
+                        None => prev_system_count == 0,
+                        Some(next) => {
+                            prev_system_count == 1
+                                && messages.first().is_some_and(|m| {
+                                    m.role.eq_ignore_ascii_case("system") && m.text() == Some(next)
+                                })
+                        }
+                    };
                     messages.retain(|m| !m.role.eq_ignore_ascii_case("system"));
                     add_system(&mut messages, text);
+                    if !unchanged && let Some(loaded) = loaded.as_mut() {
+                        loaded.turns.reset();
+                    }
                     style::notice(match text {
                         Some(_) => "system message set",
                         None => "system message cleared",

@@ -131,7 +131,7 @@ pub(crate) fn run_turn(
             stats_mode,
             cancel,
             budgets,
-            |summary| crate::keys::released(|| style::confirm_tool_checked(summary)),
+            |summary| crate::keys::released(|| style::confirm_tool_checked(summary, cancel)),
         )
     })
 }
@@ -434,6 +434,7 @@ fn run_interactive_confirm(
         ConfirmOutcome::Yes => PromptStep::Result(agent.execute_tool(name, args)),
         ConfirmOutcome::No => PromptStep::Result(ToolResult::err("declined by user")),
         ConfirmOutcome::Eof => PromptStep::Eof,
+        ConfirmOutcome::Cancelled => PromptStep::Cancelled,
     }
 }
 
@@ -1885,6 +1886,36 @@ pub(crate) mod tests {
         .err()
         .expect("EOF should abort with error");
         assert!(err.to_string().contains("EOF"), "{err}");
+        assert_eq!(log.lock().expect("lock").prompts.len(), 1);
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user"], "dangling tool_calls rolled back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_cancelled_stops_turn_and_rolls_back_tool_call() {
+        let dir = temp_workspace("confirm_cancel");
+        let (mut loaded, log) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>",
+            "Should never reach round 2.",
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, true);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("List files", &MediaInput::default())];
+        let outcome = run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Cancelled,
+        )
+        .expect("cancel should return cleanly");
+        assert_eq!(outcome.stop_reason, "cancelled");
         assert_eq!(log.lock().expect("lock").prompts.len(), 1);
         let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user"], "dangling tool_calls rolled back");

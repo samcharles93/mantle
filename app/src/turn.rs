@@ -6,9 +6,9 @@
 //! last one, when the model can rewind.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use mantle_app::stops::stop_tokens_for_resolved;
 use mantle_decoding::gen_config::GenDefaults;
@@ -305,6 +305,12 @@ pub(crate) trait Turns {
         Err("session does not support decision slot forward".into())
     }
     fn prefill_fallback(&self) -> Option<String>;
+    /// True when the driver emits reasoning tokens in delayed synchronous
+    /// batches (block diffusion) so the thinking timer anchors to turn start
+    /// instead of the first streamed token callback.
+    fn batches_reasoning_output(&self) -> bool {
+        false
+    }
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
     }
@@ -339,6 +345,94 @@ impl<M: Backend> Live<M> {
     }
 }
 
+/// Longest common prefix length between `cached` and `prompt`, capped at
+/// `prompt.len() - 1` because the final prompt token is always evaluated.
+fn prefill_cached_prefix(cached: &[i32], prompt: &[i32]) -> usize {
+    let max_reuse = prompt.len().saturating_sub(1);
+    cached
+        .iter()
+        .zip(prompt.iter().take(max_reuse))
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// Shows an erasable live prefill indicator on interactive stderr after a short
+/// grace delay so fast prefills never flicker, and clears it immediately when
+/// the first generated token arrives or when the turn exits.
+struct PrefillTicker {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    shown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrefillTicker {
+    fn start(to_prefill: usize, cached: usize) -> Option<Self> {
+        if !style::is_interactive() || to_prefill <= 1 {
+            return None;
+        }
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let shown = Arc::new(AtomicBool::new(false));
+        let thread_state = Arc::clone(&state);
+        let thread_shown = Arc::clone(&shown);
+        let started = Instant::now();
+        let label = if cached > 0 {
+            format!(
+                "  prefilling {} tok ({} cached)…",
+                crate::human::count(to_prefill),
+                crate::human::count(cached)
+            )
+        } else {
+            format!("  prefilling {} tok…", crate::human::count(to_prefill))
+        };
+        let handle = std::thread::Builder::new()
+            .name("prefill-ticker".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let tick = Duration::from_millis(250);
+                while !*guard {
+                    let (g, _) = cvar
+                        .wait_timeout(guard, tick)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if *guard {
+                        break;
+                    }
+                    let secs = started.elapsed().as_secs_f64();
+                    style::progress_line(&format!("{label} {}", crate::human::duration(secs)));
+                    thread_shown.store(true, Ordering::Relaxed);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            state,
+            shown,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_one();
+        }
+        let _ = handle.join();
+        if self.shown.load(Ordering::Relaxed) {
+            style::clear_progress_line();
+        }
+    }
+}
+
+impl Drop for PrefillTicker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl<M: Backend> Turns for Live<M> {
     fn turn(
         &mut self,
@@ -366,9 +460,23 @@ impl<M: Backend> Turns for Live<M> {
             input(&ids);
             let prompt_len = ids.len();
             let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
-            let result =
-                self.session
-                    .generate_tokens(prompt, &ids, steps, Some(cancel), Some(stream))?;
+            let cached = prefill_cached_prefix(self.session.context(), &ids);
+            let to_prefill = prompt_len.saturating_sub(cached).max(1);
+            let mut ticker = PrefillTicker::start(to_prefill, cached);
+            let mut on_token = |text: &str| {
+                if let Some(t) = ticker.as_mut() {
+                    t.stop();
+                }
+                stream(text);
+            };
+            let result = self.session.generate_tokens(
+                prompt,
+                &ids,
+                steps,
+                Some(cancel),
+                Some(&mut on_token),
+            )?;
+            drop(ticker);
             return Ok(Ran {
                 result,
                 prompt_len,
@@ -394,13 +502,21 @@ impl<M: Backend> Turns for Live<M> {
         let prompt_len = expanded.tokens.len();
         let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
         self.session.reset();
+        let mut ticker = PrefillTicker::start(prompt_len, 0);
+        let mut on_token = |text: &str| {
+            if let Some(t) = ticker.as_mut() {
+                t.stop();
+            }
+            stream(text);
+        };
         let result = self.session.generate_with_expanded(
             prompt,
             &expanded,
             steps,
             Some(cancel),
-            Some(stream),
+            Some(&mut on_token),
         )?;
+        drop(ticker);
         Ok(Ran {
             result,
             prompt_len,
@@ -1092,7 +1208,9 @@ pub(crate) fn stream_turn(
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
-    output.note_generation_start(started);
+    if loaded.turns.batches_reasoning_output() {
+        output.note_generation_start(started);
+    }
     let mut run = |stream: &mut dyn FnMut(&str)| {
         loaded.turns.turn_with_input(
             &rendered.text,
@@ -1471,5 +1589,14 @@ pub(crate) mod tests {
             "override load should retarget to <|eot_id|> (3) instead of embedded <|im_end|> (2): {:?}",
             loaded_override.stop_tokens
         );
+    }
+
+    #[test]
+    fn prefill_cached_prefix_keeps_last_token_for_logits() {
+        assert_eq!(prefill_cached_prefix(&[], &[1, 2, 3]), 0);
+        assert_eq!(prefill_cached_prefix(&[1, 2, 9], &[1, 2, 3]), 2);
+        assert_eq!(prefill_cached_prefix(&[1, 2, 3], &[1, 2, 3]), 2);
+        assert_eq!(prefill_cached_prefix(&[1, 2, 3, 4], &[1, 2, 3]), 2);
+        assert_eq!(prefill_cached_prefix(&[1], &[1]), 0);
     }
 }

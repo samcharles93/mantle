@@ -456,6 +456,11 @@ fn stderr_interactive() -> bool {
     std::io::stderr().is_terminal() && !term_dumb()
 }
 
+/// True when stderr is an interactive terminal and `--quiet` is not set.
+pub fn is_interactive() -> bool {
+    !quiet() && stderr_interactive()
+}
+
 /// Writes an erasable single-line status update on an interactive stderr TTY
 /// (`\r\x1b[2K...`), doing nothing under `--quiet` or when stderr is not a TTY.
 pub fn progress_line(text: &str) {
@@ -531,6 +536,7 @@ pub enum ConfirmOutcome {
     Yes,
     No,
     Eof,
+    Cancelled,
 }
 
 fn format_confirm_prompt(summary: &str, is_tty: bool) -> String {
@@ -538,6 +544,14 @@ fn format_confirm_prompt(summary: &str, is_tty: bool) -> String {
         format!("  ⚙ {summary} — run? [y/N] ")
     } else {
         format!("tool: {summary} — run? [y/N] ")
+    }
+}
+
+fn parse_confirm_line(line: &str) -> ConfirmOutcome {
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        ConfirmOutcome::Yes
+    } else {
+        ConfirmOutcome::No
     }
 }
 
@@ -553,13 +567,7 @@ fn confirm_tool_with_io(
     let mut line = String::new();
     let outcome = match reader.read_line(&mut line) {
         Ok(0) | Err(_) => ConfirmOutcome::Eof,
-        Ok(_) => {
-            if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                ConfirmOutcome::Yes
-            } else {
-                ConfirmOutcome::No
-            }
-        }
+        Ok(_) => parse_confirm_line(&line),
     };
     if outcome == ConfirmOutcome::Eof {
         let _ = writeln!(writer);
@@ -568,20 +576,113 @@ fn confirm_tool_with_io(
     outcome
 }
 
+/// Polls `fd` for a confirmation line while watching `cancel`, so Ctrl-C
+/// interrupts immediately even when `ctrlc` installs SIGINT with `SA_RESTART`.
+#[cfg(unix)]
+fn confirm_tool_tty_fd(
+    summary: &str,
+    is_tty: bool,
+    fd: std::os::fd::RawFd,
+    cancel: &AtomicBool,
+    writer: &mut dyn Write,
+) -> ConfirmOutcome {
+    if cancel.load(Ordering::SeqCst) {
+        return ConfirmOutcome::Cancelled;
+    }
+    let prompt = format_confirm_prompt(summary, is_tty);
+    let _ = write!(writer, "{prompt}");
+    let _ = writer.flush();
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = writeln!(writer);
+            let _ = writer.flush();
+            return ConfirmOutcome::Cancelled;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = writeln!(writer);
+            let _ = writer.flush();
+            return ConfirmOutcome::Eof;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = writeln!(writer);
+            let _ = writer.flush();
+            return ConfirmOutcome::Cancelled;
+        }
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = writeln!(writer);
+            let _ = writer.flush();
+            return ConfirmOutcome::Eof;
+        }
+        if n == 0 {
+            if buf.is_empty() {
+                let _ = writeln!(writer);
+                let _ = writer.flush();
+                return ConfirmOutcome::Eof;
+            }
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+        if buf.contains(&b'\n') {
+            break;
+        }
+    }
+    parse_confirm_line(&String::from_utf8_lossy(&buf))
+}
+
 /// Prompts on stderr to confirm running a tool call (`--confirm`),
-/// distinguishing an explicit decline from EOF / Ctrl-D.
-pub fn confirm_tool_checked(summary: &str) -> ConfirmOutcome {
+/// distinguishing an explicit decline, EOF / Ctrl-D, and Ctrl-C cancellation.
+pub fn confirm_tool_checked(summary: &str, cancel: &AtomicBool) -> ConfirmOutcome {
+    if cancel.load(Ordering::SeqCst) {
+        return ConfirmOutcome::Cancelled;
+    }
     let mut stderr = std::io::stderr();
     let is_tty = stderr.is_terminal();
-    match std::fs::File::open("/dev/tty") {
-        Ok(tty) => {
-            let mut reader = std::io::BufReader::new(tty);
-            confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(tty) = std::fs::File::open("/dev/tty") {
+            return confirm_tool_tty_fd(summary, is_tty, tty.as_raw_fd(), cancel, &mut stderr);
         }
-        Err(_) => {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return confirm_tool_tty_fd(summary, is_tty, stdin.as_raw_fd(), cancel, &mut stderr);
+        }
+        let mut reader = stdin.lock();
+        confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::File::open("/dev/tty") {
+            Ok(tty) => {
+                let mut reader = std::io::BufReader::new(tty);
+                confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+            }
+            Err(_) => {
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+            }
         }
     }
 }
@@ -1085,5 +1186,63 @@ mod tests {
             block.contains("ns") || block.contains("µs") || block.contains("ms"),
             "thinking after answer content must measure from when it opened: {block:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_tool_tty_fd_interrupts_on_cancel() {
+        use std::sync::Arc;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+
+        // Pre-cancelled flag returns immediately without printing the prompt.
+        let preset = AtomicBool::new(true);
+        let mut out = Vec::new();
+        assert_eq!(
+            confirm_tool_tty_fd("bash ls", false, rfd, &preset, &mut out),
+            ConfirmOutcome::Cancelled
+        );
+        assert!(out.is_empty(), "pre-cancelled prompt must not write");
+
+        // Waiting on an idle pipe exits promptly when cancel flips true.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let outcome = confirm_tool_tty_fd("bash ls", false, rfd, &cancel, &mut out);
+        handle.join().expect("trigger thread");
+        assert_eq!(outcome, ConfirmOutcome::Cancelled);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(String::from_utf8(out).unwrap().ends_with('\n'));
+
+        // Normal "y\n" input still confirms.
+        let fresh = AtomicBool::new(false);
+        let msg = b"y\n";
+        assert_eq!(
+            unsafe { libc::write(wfd, msg.as_ptr().cast(), msg.len()) },
+            msg.len() as isize
+        );
+        let mut yes_out = Vec::new();
+        assert_eq!(
+            confirm_tool_tty_fd("bash ls", false, rfd, &fresh, &mut yes_out),
+            ConfirmOutcome::Yes
+        );
+
+        // Closing the write end reports EOF.
+        unsafe { libc::close(wfd) };
+        let mut eof_out = Vec::new();
+        assert_eq!(
+            confirm_tool_tty_fd("bash ls", false, rfd, &fresh, &mut eof_out),
+            ConfirmOutcome::Eof
+        );
+        unsafe { libc::close(rfd) };
     }
 }
