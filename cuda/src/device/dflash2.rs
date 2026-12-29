@@ -53,8 +53,8 @@ const DFLASH2_GRAPH_CAP: usize = 16;
 
 /// Profiler operation attributed to every DFlash 2 GEMM, attention, conv,
 /// screened-head, and selector span so sidecar drafting stays separate from
-/// target-model buckets once `Op::SidecarDraft` lands in `profile/table.rs`.
-const DFLASH2_PROFILE_OP: Op = Op::QkvProj;
+/// target-model buckets.
+const DFLASH2_PROFILE_OP: Op = Op::SidecarDraft;
 
 /// Device-resident weights for one DFlash 2 transformer + conv layer.
 struct DeviceDFlash2Layer {

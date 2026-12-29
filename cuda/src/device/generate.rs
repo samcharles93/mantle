@@ -454,6 +454,16 @@ impl Model for DeviceModel {
         DeviceModel::prefill(self, &tokens).map_err(|e: DeviceError| e.to_string())
     }
 
+    fn prefill_no_logits(&mut self, ids: &[i32]) -> Result<(), String> {
+        self.take_reset_error()?;
+        let tokens = ids
+            .iter()
+            .map(|&id| token_id(id))
+            .collect::<Result<Vec<u32>, String>>()?;
+        self.prefill_no_logits_impl(&tokens)
+            .map_err(|e: DeviceError| e.to_string())
+    }
+
     fn prefill_embeds(
         &mut self,
         ids: &[i32],

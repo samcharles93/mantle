@@ -594,7 +594,6 @@ impl DeviceModel {
 
     /// Prefill `tokens` without computing or returning final-token logits,
     /// while still capturing and committing active sidecar and MTP taps.
-    #[allow(dead_code)]
     pub(super) fn prefill_no_logits_impl(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
         self.prefill_rows_mrope(tokens, None, None, false, false)
             .map(|_| ())
