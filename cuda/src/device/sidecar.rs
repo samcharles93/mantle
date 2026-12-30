@@ -39,7 +39,7 @@ pub(super) struct SidecarTapSpec {
 #[allow(dead_code)]
 pub(super) struct TargetGdnView<'a> {
     pub(super) layer: usize,
-    /// Recurrent state `[v_heads, v_head_dim, k_head_dim]` F32 at `start_pos`.
+    /// Recurrent state `[v_heads, k_head_dim, v_head_dim]` F32 at `start_pos`.
     pub(super) rec_state: &'a DeviceBuffer,
     /// Last 3 same-sequence mixer inputs `[3, hidden]` F32 ending before `start_pos`.
     pub(super) boundary_x: &'a DeviceBuffer,

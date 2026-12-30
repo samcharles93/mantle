@@ -1653,6 +1653,10 @@ pub(super) fn resolve_auto_qsa_specache_with(
     }
     if !auto_enabled
         || options.kv_type == DeviceKvType::Fp4
+        // Skip auto-QSA SpeCache whenever a sidecar drafter reserves VRAM,
+        // because `DeviceOptions` does not distinguish DSpine2 (which reads
+        // dense target KV caches directly) from DFlash2.
+        || options.sidecar_vram_reserve > 0
         || is_looped
         || is_latent_loop
         || placement != MoePlacement::Auto
@@ -2239,6 +2243,23 @@ pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
     })
 }
 
+fn validate_dspine2_target_kv(
+    specache_enabled: bool,
+    kv_type: DeviceKvType,
+) -> Result<(), DeviceError> {
+    if specache_enabled {
+        return Err(unsupported(
+            "DSpine2 cannot attach when SpeCache is enabled on the target model; it reads dense F16 or Q8 target KV caches directly",
+        ));
+    }
+    if !matches!(kv_type, DeviceKvType::F16 | DeviceKvType::Q8) {
+        return Err(unsupported(format!(
+            "DSpine2 requires an F16 or Q8 target KV cache; got {kv_type:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl DeviceModel {
     /// Validate and attach a DFlash 2 or DSpine2 sidecar drafter to this loaded target model.
     pub fn attach_sidecar(
@@ -2308,6 +2329,7 @@ impl DeviceModel {
                 Box::new(dev)
             }
             SidecarConfig::DSpine2(cfg) => {
+                validate_dspine2_target_kv(self.specache_enabled, self.kv_type)?;
                 let weights =
                     mantle_engine::dspine2::load_dspine2_weights(&draft_file, cfg, &load_opts)?;
                 let dev = dspine2::DeviceDSpine2::load(&self.cuda, &self.blas, cfg, &weights)?;
@@ -2346,5 +2368,193 @@ impl DeviceModel {
             self.residency.free_after = free_after;
         }
         Ok(arch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn qsa_long_ctx_instance() -> Instance {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+        let opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: KvDtype::F16,
+            ..LoadOptions::default()
+        };
+        let mut instance = loader::load_model(&path, 131_072, &opts).expect("load tiny inkling");
+        instance.config.loop_layer_start = 0;
+        instance.config.loop_layer_end = 0;
+        instance.max_context = 131_072;
+        let hidden = instance.config.embedding_length;
+        for (idx, layer) in instance.layers.iter_mut().enumerate() {
+            if let Some(moe) = &mut layer.moe
+                && let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts
+            {
+                let experts = stacked.experts;
+                let width = stacked.intermediate;
+                let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
+                    &vec![0.1f32; experts * 2 * width * hidden],
+                    experts * 2 * width,
+                    hidden,
+                    32,
+                )
+                .expect("encode gu");
+                let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
+                    &vec![0.1f32; experts * hidden * width],
+                    experts * hidden,
+                    width,
+                    32,
+                )
+                .expect("encode dn");
+                stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
+                    mantle_engine::model::Mat::from_owned_raw(
+                        experts * 2 * width,
+                        hidden,
+                        gu_dt,
+                        gu_raw,
+                    )
+                    .expect("gu"),
+                );
+                stacked.down = mantle_engine::runtime::StackedMat::Quant(
+                    mantle_engine::model::Mat::from_owned_raw(
+                        experts * hidden,
+                        width,
+                        dn_dt,
+                        dn_raw,
+                    )
+                    .expect("dn"),
+                );
+            }
+            layer.attn_window = 0;
+            layer.is_recurrent = false;
+            layer.shared_kv_source = None;
+            layer.head_kv = 4;
+            layer.head_dim = 128;
+            let qk_mat = mantle_engine::model::Mat::from_owned(
+                5 * 64,
+                hidden,
+                ModelDType::F32,
+                vec![0u8; 5 * 64 * hidden * 4],
+            )
+            .expect("qk_proj mat");
+            layer.qsa_indexer = Some(Box::new(mantle_engine::runtime::QsaIndexer {
+                qk_proj: Weight::Dense {
+                    name: format!("blk.{idx}.qsa.qk"),
+                    mat: qk_mat,
+                },
+                q_norm: mantle_engine::runtime::LoadedVec {
+                    name: format!("blk.{idx}.qsa.q_norm"),
+                    dtype: mcf::DType::F32,
+                    values: vec![1.0; 64],
+                },
+                k_norm: mantle_engine::runtime::LoadedVec {
+                    name: format!("blk.{idx}.qsa.k_norm"),
+                    dtype: mcf::DType::F32,
+                    values: vec![1.0; 64],
+                },
+                heads: 4,
+                head_dim: 64,
+                compress_ratio: 16,
+                budget: 2048,
+                tail: Vec::new(),
+                blocks: Vec::new(),
+                selected: None,
+                selection: Vec::new(),
+            }));
+        }
+        instance
+    }
+
+    #[test]
+    fn resolve_auto_qsa_specache_skips_when_sidecar_reserves_vram() {
+        let instance = qsa_long_ctx_instance();
+        let tight_budget = 64 << 20;
+        let base_opts = DeviceOptions {
+            max_context: 131_072,
+            kv_type: DeviceKvType::Q8,
+            moe_placement: Some(MoePlacement::Auto),
+            ..DeviceOptions::default()
+        };
+        assert!(
+            resolve_auto_qsa_specache_with(
+                &instance,
+                &base_opts,
+                MoePlacement::Auto,
+                1,
+                false,
+                false,
+                tight_budget,
+                true,
+            )
+            .expect("auto without sidecar")
+            .is_some(),
+            "auto-QSA SpeCache should engage when no sidecar reserve is set"
+        );
+
+        let sidecar_opts = DeviceOptions {
+            sidecar_vram_reserve: 256 << 20,
+            ..base_opts
+        };
+        assert!(
+            resolve_auto_qsa_specache_with(
+                &instance,
+                &sidecar_opts,
+                MoePlacement::Auto,
+                1,
+                false,
+                false,
+                tight_budget,
+                true,
+            )
+            .expect("auto with sidecar")
+            .is_none(),
+            "auto-QSA SpeCache must be skipped when sidecar_vram_reserve > 0"
+        );
+
+        // Explicit SpeCache still passes through so attach_sidecar enforces
+        // architecture-specific checks.
+        let explicit = DeviceSpecacheOptions::default();
+        let explicit_opts = DeviceOptions {
+            specache: Some(explicit),
+            sidecar_vram_reserve: 256 << 20,
+            ..base_opts
+        };
+        assert_eq!(
+            resolve_auto_qsa_specache_with(
+                &instance,
+                &explicit_opts,
+                MoePlacement::Auto,
+                1,
+                false,
+                false,
+                tight_budget,
+                true,
+            )
+            .expect("explicit specache"),
+            Some(explicit)
+        );
+    }
+
+    #[test]
+    fn validate_dspine2_target_kv_rejects_specache_and_fp4() {
+        assert!(validate_dspine2_target_kv(false, DeviceKvType::F16).is_ok());
+        assert!(validate_dspine2_target_kv(false, DeviceKvType::Q8).is_ok());
+        assert!(matches!(
+            validate_dspine2_target_kv(true, DeviceKvType::F16),
+            Err(DeviceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_dspine2_target_kv(true, DeviceKvType::Q8),
+            Err(DeviceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_dspine2_target_kv(false, DeviceKvType::Fp4),
+            Err(DeviceError::Unsupported(_))
+        ));
     }
 }

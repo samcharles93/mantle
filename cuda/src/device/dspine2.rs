@@ -415,7 +415,7 @@ fn prefix_kv_view(kv: &DeviceKv) -> Result<SigmaPrefixKv<'_>, DeviceError> {
             cache_len: kv.cache_len,
         }),
         _ => Err(unsupported(
-            "DSpine2 QSA reader supports F16 or Q8 target KV caches",
+            "DSpine2 QSA reader requires a dense F16 or Q8 target KV cache (not FP4 or SpeCache)",
         )),
     }
 }
@@ -1795,7 +1795,7 @@ impl DeviceDSpine2 {
                     ),
                     _ => {
                         return Err(unsupported(
-                            "DSpine2 QSA reader supports F16 or Q8 target KV caches",
+                            "DSpine2 QSA reader requires a dense F16 or Q8 target KV cache (not FP4 or SpeCache)",
                         ));
                     }
                 }
