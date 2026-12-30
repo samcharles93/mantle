@@ -8,6 +8,37 @@ description: Measure a performance change on Mantle (or any CPU benchmark on thi
 One i5-12500H, 12 physical cores, 16 logical, DDR4, no AVX-512, thermally unstable
 and shared with the user's other work. A single run of anything is not evidence.
 
+## Smoke-test model preference
+
+For chat/reasoning smoke checks, prefer `gemma-4` E2B/E4B, `gemma-3n` or
+`gemma-3-1b`. `gemma-3-270m` targets function calling and isn't a good general
+test. This preference guides smoke-test selection and makes no support-matrix
+claim.
+
+## Identify the binary and worktree
+
+`/work/apps/mantle` is a shared checkout. Concurrent sessions can rebuild its
+`target/` directory and replace one backend's binary with another's. A path alone
+doesn't identify the measured binary.
+
+1. Build and measure in a clean `/work/worktrees/<name>` worktree at a recorded
+   commit. Require an empty `git status --short` before building.
+2. Record the commit, exact binary path, binary `SHA-256` digest, and enabled
+   backend features with every result. A source commit doesn't identify a binary
+   built from uncommitted changes.
+3. Use the binary produced by the matching root `justfile` recipe:
+
+   | Recipe | Binary |
+   | --- | --- |
+   | `just build` | `target/release/mantle` (CPU) |
+   | `just build-cuda` | `target/release/mantle-cuda` |
+   | `just build-vulkan` | `target/release/mantle-vulkan` |
+
+4. Record `sha256sum <binary>` after the build and again after the measurement
+   block if other sessions can access the worktree. An installed
+   `~/.local/bin/mantle` is usable only when you record its hash and build
+   features too.
+
 ## Before measuring
 
 1. `cat /proc/loadavg` and take the first field. **Under 3 or do not measure.**

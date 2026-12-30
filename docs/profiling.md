@@ -151,10 +151,12 @@ the event records on a stream that launches thousands of small kernels. The
 table is a profile of the run it measured, so the decode rows are a little
 longer than an unprofiled run would show.
 
-`--profile` replays no CUDA graphs, because a replayed FFN is one launch and
-its operations would not show. Graph replay changes Granite k4 decode by less
-than 1 percent, but a model that gains more from it will read slower here than
-it runs.
+`--profile` turns off CUDA graph replay because a replayed `FFN` is one launch
+and its operations would not show. The loader in `cuda/src/device/load.rs` also
+disables graph replay when engine phase profiling is active. Every per-operation
+share and `untimed gap` percentage measured with profiling comes from graph-off
+mode. Graph-off mode can inflate launch overheads relative to normal decode, so
+don't compare profile tok/s with benchmark throughput.
 
 `MANTLE_PROFILE=1` is a different, older tool: it synchronises at both ends of
 each decode phase and prints a coarser table. Use `--profile` instead.

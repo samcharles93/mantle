@@ -817,6 +817,35 @@ mechanism exists. A `default` profile that carried a `factor` now rotates
 unscaled instead of linearly. Gemma 3 270M and every other local model keep
 bit-identical frequencies.
 
+## ADR-030: Inkling quantisation keeps the trained precision reference
+
+Status: proposed (2026-12-30)
+
+Context: the Inkling-2-Mini checkpoint publishes F32 control tensors, NVFP4
+routed experts in layers 0-19 and MXFP8 routed experts in layers 20-23. A uniform
+quantisation method would discard that trained precision map. Current pack keeps
+native expert formats by default. The `--dequant-experts` option is debugging-only.
+Current role policy in `model/src/roles.rs` marks float-read controls
+`MandatoryKeep`, routers and control gates `DefaultKeep`, and routed experts
+`Quantizable`.
+
+Decision:
+
+1. Use the trained precision map and exact native decode as the reference. Don't
+   pack through `--dequant-experts` or apply one uniform method to every tensor.
+2. Keep `MandatoryKeep` control tensors at their trained format. Routers and
+   control gates stay at their trained format under default policy. An explicit
+   override is a measured candidate, not a new default.
+3. Native NVFP4 and MXFP8 experts remain the reference for any reduction.
+   Current code permits explicit rank-3 re-quantisation with stacked methods,
+   so this decision doesn't prohibit it. A reduction requires measured search
+   against the exact native decode, with no default MXFP8 demotion.
+
+Consequences: `mantle probe` and `mantle allocate` are the measurement path for
+candidate reductions. Record the input container, binary identity, source
+commit, and evaluation conditions with each result. Results without that context
+don't justify changing these defaults.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

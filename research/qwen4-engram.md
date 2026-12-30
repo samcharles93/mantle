@@ -170,6 +170,12 @@ claim holds only with a short context.
 This is the seam that decides whether parity is reachable, and the first answer
 was wrong. Reviewing the layouts corrected it twice.
 
+**Layout decision:** Keep Structure-of-Arrays (SoA) as Mantle's universal MCF
+weight layout. Don't add plain row-AoS or format-wide AoSoA dtypes. Leave linear,
+MoE and lookup weights SoA. Plain row-AoS either drops 64-byte alignment on row
+starts or inflates narrow lookup tables when padded. `RowByteLayout` in
+`engine/src/model.rs` exposes the resulting SoA planes directly.
+
 **Mantle's K and UQ families are not a problem at 128 wide.** The superblock is
 indexed per row rather than flattened over the matrix: `super_blocks_per_row =
 blocks_per_row.div_ceil(8)` (`mcf/src/quant_payload.rs:101`,

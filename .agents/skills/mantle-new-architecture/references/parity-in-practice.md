@@ -1,12 +1,15 @@
 # Parity in practice
 
-Mantle's contract with the Go reference is bit identity. Its contract with
-transformers is floating-point agreement; how close depends on the reference's dtype,
-and picking the wrong dtype wastes days.
+Mantle is its own float oracle for recorded self-baselines (ADR-025). New
+architectures gate against their upstream HF or reference implementation. The
+required floating-point agreement depends on the reference's dtype, and picking
+the wrong dtype wastes days.
 
 ## The dtype rule
 
-**Generate the reference in float32.** A bf16 reference is not a reference.
+**Generate the reference in float32 for numeric gates.** A bf16 reference is not
+a numeric reference. ADR-026 allows a narrow bf16 integration gate only when f32
+weights are unavailable, such as MiniCPM5; that exception is scoped below.
 
 Measured on LFM2.5-8B-A1B (bf16 checkpoint, 24 layers, 22 routed blocks), HF
 bfloat16 against Mantle f32, same weights, same prompt:
@@ -25,10 +28,22 @@ layer (~0.4% relative), the model amplifies a perturbation by roughly 1.2x per l
 and by layer 18 that noise is half a logit. In f32 the same comparison is 1.1e-5 at
 worst and the final logits agree to 5.7e-5.
 
-The consequence for gates: a bf16 reference cannot support a top-k ranking assertion,
-and its greedy tokens will diverge from a correct f32 engine eventually. Use f32 for
-the numeric gate and, if you want to say something about bf16, measure it separately
-and report it as a fact about bf16 (the worked example does).
+A bf16 reference cannot support the f32 numeric gates below: it cannot support a
+top-k ranking assertion, and its greedy tokens will diverge from a correct f32
+engine eventually. Use f32 for the numeric gate. If you measure bf16 separately,
+report it as a fact about bf16, or use ADR-026's narrow integration exception
+rather than weakening the numeric gate.
+
+## Token IDs are the comparison input
+
+`MCF` and HF tokenizers can produce different token IDs for identical text. For
+HF `NLL` and logit gates, score HF on the token IDs Mantle produced. Pass those
+IDs literally, including the same `BOS` decision. Never score HF's own
+tokenisation of the same text.
+
+`hf_dump_reference.py --ids` sends the supplied IDs directly to the model and
+doesn't add `BOS`. Include `BOS` in the list only when the Mantle trace contains
+it.
 
 ## Tolerances
 
@@ -36,7 +51,9 @@ and report it as a fact about bf16 (the worked example does).
 | --- | --- | --- | --- |
 | tiny f32 fixture (hidden 64, 4 layers) | 1e-5, observed 3e-8 | 1e-5, observed 1.5e-7 | exact |
 | real checkpoint, HF f32 | 1.1e-5 worst of 24 layers | 1e-3, observed 3.5e-5 | exact for the 16 steps run |
-| Go binary, same model (the bit-identity contract) | bit identical | bit identical | exact |
+
+For recorded Mantle self-baselines, follow ADR-025 and the fixture's own hash and
+token contract. The Go tree and Go comparisons are gone; don't use them as a gate.
 
 Anything above 1e-5 on a tiny f32 fixture is a bug, not a tolerance. On a real
 checkpoint, a per-layer diff that grows smoothly is accumulation; a diff that steps
@@ -53,23 +70,25 @@ This is how you localise a divergence in ten minutes instead of a day.
        --out /work/agent-scratch/<task>/trace.json
    ```
 
-   `--no-template` matters: with the chat template the tokenizer injects ids you did
-   not choose, and the HF side has to use the same ones. Check `token_ids` in the dump.
+   `--no-template` matters: with the chat template the tokenizer injects token IDs
+   you didn't choose, and the HF side has to use the same ones. Check `token_ids`
+   in the dump.
 
-2. Dump the reference for the same ids:
+2. Set `MANTLE_TOKEN_IDS` to the comma-separated `token_ids` array from step 1,
+   then dump the HF reference for those exact IDs:
 
    ```sh
-   /work/models/ref-venv/bin/python scripts/hf_dump_reference.py <hf-model-dir> \
-       --prompt "The capital of France is" --out /work/agent-scratch/<task>/ref.json
+   /work/models/ref-venv/bin/python .agents/skills/mantle-new-architecture/scripts/hf_dump_reference.py <hf-model-dir> \
+       --ids "$MANTLE_TOKEN_IDS" --out /work/agent-scratch/<task>/ref.json
    ```
 
-   Both sides print their ids. If they differ, stop; you are comparing different
-   prompts.
+   Both sides print their token IDs. If they differ, stop. You are comparing
+   different inputs.
 
 3. Diff:
 
    ```sh
-   /work/models/ref-venv/bin/python scripts/compare_trace.py \
+   /work/models/ref-venv/bin/python .agents/skills/mantle-new-architecture/scripts/compare_trace.py \
        /work/agent-scratch/<task>/trace.json /work/agent-scratch/<task>/ref.json
    ```
 
@@ -103,8 +122,9 @@ Three traps in this comparison:
 
 ## Greedy gates
 
-`scripts/hf_greedy_fixture.py` writes the fixture; `assets/real_parity_gate_template.rs`
-is the test. Assert three things, in increasing strength:
+For an f32 numeric reference, `scripts/hf_greedy_fixture.py` writes the fixture
+and `assets/real_parity_gate_template.rs` is the test. Assert three things, in
+increasing strength:
 
 1. every greedy id matches;
 2. the top eight of every step are in the same order (a cheap way to catch a model
@@ -112,9 +132,21 @@ is the test. Assert three things, in increasing strength:
 3. those logits agree within a tolerance you set from the measurement, not from hope
    (LFM2-MoE: 1e-3 against an observed 3.5e-5).
 
-Before trusting a greedy gate, check the top-1 margin in the fixture. A step where
-top-1 and top-2 are 0.01 logits apart is a coin flip between two implementations, no
-matter how correct both are. If the margin is thin, change the prompt.
+Before trusting an f32 greedy gate, check the top-1 margin in the fixture. A step
+where top-1 and top-2 are 0.01 logits apart is a coin flip between two
+implementations, no matter how correct both are. If the margin is thin, change
+the prompt.
+
+ADR-026's bf16 integration exception uses different rules. Compare each layer's
+last-position residual relative to that layer's own L2 norm against the fixture's
+bound. Compare a token only when the measured logit drift is below the reference's
+top-1 margin, report every
+ungated step, and assert a gated-count floor so the prompt cannot compare nothing.
+Don't require top-eight ordering at every step. MiniCPM5 currently gates twelve
+of sixteen steps; use the fixture's asserted floor rather than copying that count
+to another checkpoint. Routing and scale mechanisms still need the f32 tiny
+fixture and `ops` tests, and a future checkpoint with an f32 reference must use
+f32.
 
 ## Determinism and repeatability
 

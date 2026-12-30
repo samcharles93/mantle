@@ -18,7 +18,7 @@ This file is guidance, not law. If a rule gets in the way or conflicts with a re
 
 ## Architecture & Code Rules
 
-- **Crate boundaries:** Keep shared crates generic; isolate model-specific logic in that model's module. Extend the shared spec, config, loader, and `Layer` rather than forking them. Derive shapes, head counts, layer types, and epsilons from loaded config/containers—never restate them.
+- **Crate boundaries:** Keep shared crates generic; isolate model-specific logic in that model's module. Extend the shared spec, config, loader, and `Layer` rather than forking them. Derive shapes, head counts, layer types, and epsilons from loaded config/containers; never restate them.
 - **Determinism:** Never let hash-map iteration order affect output; sort where relevant.
 - **Dependencies:** Prefer `std`. Add external crates when appropriate with a one-sentence justification in the commit or PR.
 - **`unsafe` & SIMD:** Localise `unsafe`, validate bounds before building views, and keep lifetimes explicit (especially `mmap` slices). **x86 AVX-VNNI must use `{vex}` inline `asm!`, never EVEX intrinsics** (`_mm256_dpbusd_epi32` / `_mm256_dpwssd_epi32` emit `0x62` and `SIGILL` on Alder Lake; enforced by `quant::tests::vnni_256_instructions_use_vex_encoding`).
@@ -26,10 +26,23 @@ This file is guidance, not law. If a rule gets in the way or conflicts with a re
 
 ## Testing & Benchmarking
 
-- **Production paths only:** Core kernels require tests; hot kernels need low-allocation benchmarks. Exercise real production paths—no test-only `pub` entry points or reference copies.
+- **Production paths only:** Core kernels require tests; hot kernels need low-allocation benchmarks. Exercise real production paths; no test-only `pub` entry points or reference copies.
 - **Signal & coverage:** Prefer full-output checks over piecemeal field checks. Print wrong-input/wrong-form error beside numerical residuals. Add crafted unit tests for active branches left flat by checkpoints (e.g., identity scales, unclipped activations).
 - **Environment isolation:** `just` loads `.env`; scrub `MANTLE_*` env vars inside tests (see `app/tests/config_cmd.rs`).
 - **Kernel perf diffs:** For decode or prefill kernel changes, run `mantle trace` or `mantle bench` at the parent commit and yours, and diff with `scripts/compare_cuda_traces.sh`.
+- **CUDA decode-attention prologues:** keep device-derived position and
+  `sparse-QSA` selection-length calculations in sync between
+  [`attention_decode_partial_kernel`](cuda/kernels/softmax.cu) and
+  [`attention_decode_split_kernel`](cuda/kernels/attn_decode_split.cuh). Both
+  graph-replay prologues derive selection length as
+  `sel_len_base + (raw_pos + 1) % sel_mod` from the device position. Update both
+  when either changes. [`selected_pos_graph_mode_tracks_device_position`](cuda/src/attn.rs#L4550)
+  covers `head_dim` 16 with F16 on the partial path, and `head_dim` 64 with F16
+  and Q8 on the split path.
+- **Turn-end stop tokens:** a chat-template marker that closes both a reasoning
+  block and the final content must not become a stop token.
+  [`stop_tokens_for_rejects_a_reasoning_boundary_marker`](app/src/stops.rs#L196)
+  is the regression test for that case.
 
 ## Verification & Merge Gate
 
@@ -42,7 +55,7 @@ Always build and gate in `/work/worktrees/<name>` (`git worktree add /work/workt
 | `just check-cuda` | Device tier: `cuda/` tests and `clippy` | GPU |
 | `just test-full` | Model-corpus tier (`mantle-engine --features full-parity`) | `/work/models` |
 
-- **Gates before claims:** Never report a pass you did not run and wait to finish. Run full `just check` once when workspace code changes (single-crate `wt-check` misses callers). Skip full workspace re-runs on identical fast-forward trees or isolated non-workspace edits (`cuda/`, `docs/`, `AGENTS.md`)—run only matching checks (e.g., `just check-cuda`, `cargo fmt --manifest-path cuda/Cargo.toml --check`, `just check-dupes`).
+- **Gates before claims:** Never report a pass you did not run and wait to finish. Run full `just check` once when workspace code changes (single-crate `wt-check` misses callers). Skip full workspace re-runs on identical fast-forward trees or isolated non-workspace edits (`cuda/`, `docs/`, `AGENTS.md`); run only matching checks (e.g., `just check-cuda`, `cargo fmt --manifest-path cuda/Cargo.toml --check`, `just check-dupes`).
 - **Structural scripts (part of `just check`):**
   - `scripts/check_layering.py`: enforces the crate DAG (`mcf`/`audio`/`model`/`testkit` leaves -> `kernels`/`tokenizer`/`ops` -> `decoding` -> `engine` -> `app` and non-workspace `cuda`; blocks `mantle-gemm`/`mantle-attn` resurrection).
   - `scripts/dupcheck.py`: token-normalised Rust/CUDA duplicate body check; record intentional copies with a reason in `scripts/dupcheck-allow.txt`.
