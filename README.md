@@ -170,12 +170,13 @@ mantle quantize "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" ./LFM3-1.7B.k6.mcf --method k
 
 ### Explicit 3-step pipeline (reusable captures, `--score kl`, Stage-2 refinement)
 
-Use the engine tools (`probe`, `allocate`, `quantize`) when you want reusable row captures, `--score kl`, or Stage-2 joint-KL swaps:
+Use the engine tools (`probe`, `allocate`, `quantize`) when you want reusable row captures, `--score kl`, or Stage-2 joint-KL swaps. For large MoE models where you already know the target stack precision (`tc2-64` or `tc3-128`), you can capture calibration once with `probe --capture-only` and run `quantize` directly with `--calibration`, `--importance`, `--pin`, and `--keep` to skip scoring:
 
 ```sh
 mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
     --corpus mixed --tokens 4096 --chunk 256 --rows 128 \
     --methods tc2-64,tc3-64,nq4-32,nq4-64,k6,q8 \
+    --expert-calibration auto --probe-experts 16 \
     --importance-out ./cal/importance.safetensors \
     --calibration-out ./cal/cal.safetensors \
     --capture-out ./cal/rows.safetensors \
@@ -190,23 +191,18 @@ mantle quantize "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" ./LFM3-1.7B.mixed.mcf \
     --calibration ./cal/cal.safetensors --damp 0.3 --act-order
 ```
 
-`probe`, `compare`, and `allocate --refine-backend` default `--backend` to `auto`, using CUDA when built with CUDA and falling back to CPU otherwise (pass `--backend cpu` or `--backend cuda` to override). On CUDA, `probe` keeps routed experts on the CPU by default and copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
+`probe`, `quantize`, `compare`, and `allocate --refine-backend` default `--backend` to `auto`, using CUDA when built with CUDA and falling back to CPU otherwise (pass `--backend cpu` or `--backend cuda` to override). On CUDA builds, `quantize` and `probe` also run `tc2-*` and `tc3-*` trellis encoding on CUDA in bounded VRAM scratch tiles (falling back to CPU when `--act-order` is set or calibrated column widths are not multiples of `64`). For forward captures on CUDA, `probe` keeps routed experts on the CPU by default and copies selected projection inputs back in batches of up to 256 tokens without clearing context; only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
 
-With output scoring, `probe` saves requested importance and calibration files
-before scoring starts. Add `--capture-out rows.safetensors` to save sampled
-inputs, expert call counts and importance too. Add `--capture-only` and omit
-`--out` to stop there. To restart scoring or change methods without another
-forward pass, use the same source MCF:
+With output scoring, `probe` saves requested importance and calibration files before scoring starts. Pass `--capture-only` with `--calibration-out`, `--importance-out`, and/or `--capture-out` to stop after capture without writing a probe table (`--capture-out` is only required when saving sampled rows for `--capture-in` replay). To restart scoring or change methods without another forward pass, pass the same source MCF:
 
 ```sh
 mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
     --capture-in rows.safetensors --methods tc3-64,nq4-32,nq4-64,k6,q8 --out rescored.json
 ```
 
-Replay runs on the CPU and starts scoring from the first tensor. It doesn't
-need the text, tokenizer or CUDA. Pass `--calibration` or `--importance`
-explicitly to score with external statistics. Neither file alone contains
-the sampled rows. Treat the row file as sensitive as the original text.
+Replay starts scoring from the first tensor without loading the text or tokeniser; `tc2`/`tc3` stacked candidates still use CUDA under `--backend auto|cuda` on CUDA builds, while all other scoring runs on CPU. Pass `--calibration` or `--importance` explicitly to score with external statistics. Neither file alone contains the sampled rows. Treat the row file as sensitive as the original text.
+
+For rank-3 stacked MoE tensors, `--probe-experts <N>` (default `16`, `0` = all active experts) limits decoding and scoring to the `N` highest-call active experts per stack while still reporting exact full-stack byte sizes. Native stacked containers (`MXFP4`, `NVFP4`, `MXFP8`) decode one expert slice at a time during probing and quantisation without materialising full `f32` stacks. See [docs/quantization.md](docs/quantization.md) for standalone capture, `--expert-calibration auto`, and large-MoE examples.
 
 For floating-point stacked experts, `--capture-precision q8` (on CUDA) converts
 as many complete expert layers as fit in free VRAM after reserving space for
@@ -281,6 +277,7 @@ mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 ## Documentation & models
 
 - [Configuration reference (`docs/configuration.md`)](docs/configuration.md) — `config.yaml`, `MANTLE_*` environment variables, and built-in runtime defaults (including `CPU_SPEC_DRAFT_WIDTH`)
+- [Quantisation & calibration (`docs/quantization.md`)](docs/quantization.md) — standalone `--capture-only`, bounded MoE probing, and CUDA `tc2`/`tc3` encoding
 - [Architecture capability matrix](docs/architecture-matrix.md) — supported specs across CPU/CUDA prefill, continuous batching, CUDA graphs, and MTP
 - [Model Container Format (`model-container-file.md`)](model-container-file.md) — binary layout, sections, alignment, and security invariants
 - [Profiling (`docs/profiling.md`)](docs/profiling.md) — `--profile`, `nsys`, `ncu`, and llama.cpp comparisons
