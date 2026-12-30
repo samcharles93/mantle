@@ -80,6 +80,7 @@ mod budget;
 mod cost;
 mod decode;
 mod dflash2;
+mod dspark;
 mod dspine2;
 mod engram_cache;
 mod generate;
@@ -1443,7 +1444,7 @@ impl DeviceModel {
         self.layers.iter().any(|layer| layer.ngram_embed.is_some())
     }
 
-    /// True when a sidecar speculative drafter (`DFlash 2` or `DSpine2`) is attached.
+    /// True when a sidecar speculative drafter (`DFlash 2`, `DSpine2`, or `DSpark`) is attached.
     pub fn has_sidecar(&self) -> bool {
         self.sidecar.is_some()
     }

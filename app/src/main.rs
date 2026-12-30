@@ -667,38 +667,38 @@ impl DraftModelKind {
         }
     }
 
-    pub(crate) fn required_backend(self) -> &'static str {
+    pub(crate) fn supported_backends(self) -> &'static [&'static str] {
         match self {
-            Self::DSpark => "cpu",
-            Self::Sidecar(_) => "cuda",
+            Self::DSpark => &["cpu", "cuda"],
+            Self::Sidecar(_) => &["cuda"],
+        }
+    }
+
+    pub(crate) fn preferred_backend(self) -> &'static str {
+        match self {
+            Self::DSpark | Self::Sidecar(_) => "cuda",
         }
     }
 
     pub(crate) fn cpu_only_reason(self) -> Option<&'static str> {
-        match self {
-            Self::DSpark => Some(
-                "DSpark (--draft-model / draft_model) runs on the CPU backend only (use --backend cpu / backend: cpu)",
-            ),
-            Self::Sidecar(_) => None,
-        }
+        None
     }
 
     fn incompatible_backend_error(self, backend: &str, context: &str) -> String {
         let kind = self.label();
-        let required = self.required_backend();
         match self {
             Self::DSpark => format!(
-                "{context}: {kind} (--draft-model / draft_model) runs on the CPU backend only (got backend: {backend}; use backend: {required})"
+                "{context}: {kind} (--draft-model / draft_model) supports cpu or cuda only (got backend: {backend}; use backend: cpu or backend: cuda)"
             ),
             Self::Sidecar(_) => format!(
-                "{context}: {kind} (--draft-model / draft_model) requires CUDA (got backend: {backend}; use backend: {required})"
+                "{context}: {kind} (--draft-model / draft_model) requires CUDA (got backend: {backend}; use backend: cuda)"
             ),
         }
     }
 
     /// Resolves the backend for `context`. When `inherited` is true and an
     /// inherited global backend conflicts with this drafter's requirement,
-    /// defers to the required backend and returns a notice to emit at startup.
+    /// defers to the preferred supported backend and returns a notice.
     pub(crate) fn resolve_backend(
         self,
         backend: &str,
@@ -706,15 +706,17 @@ impl DraftModelKind {
         inherited: bool,
     ) -> Result<(String, Option<String>), String> {
         let norm = backend.trim().to_ascii_lowercase();
-        let required = self.required_backend();
-        if norm == "auto" || norm == required {
+        let supported = self.supported_backends();
+        if norm == "auto" || supported.contains(&norm.as_str()) {
             return Ok((norm, None));
         }
+        let target = self.preferred_backend();
         if inherited {
+            let allowed = supported.join(" or ");
             return Ok((
-                required.to_string(),
+                target.to_string(),
                 Some(format!(
-                    "{context}: {} drafter requires backend {required}; overriding inherited backend {norm} with {required}",
+                    "{context}: {} drafter supports {allowed}; overriding inherited backend {norm} with {target}",
                     self.label()
                 )),
             ));
@@ -752,8 +754,7 @@ fn legacy_draft_model_kind(file: &File) -> Result<Option<DraftModelKind>, String
     Ok(is_dspark.then_some(DraftModelKind::DSpark))
 }
 
-/// Reads the draft MCF `MODEL_INFO` to distinguish CPU-only DSpark models from
-/// CUDA sidecars.
+/// Reads the draft MCF `MODEL_INFO` to distinguish DSpark models from sidecars.
 pub(crate) fn inspect_draft_model_kind(path: &Path) -> Result<DraftModelKind, String> {
     let file =
         File::open(path).map_err(|err| format!("open draft model {}: {err}", path.display()))?;
@@ -791,15 +792,22 @@ pub(crate) fn inspect_draft_model_kind(path: &Path) -> Result<DraftModelKind, St
 const DFLASH2_VRAM_HEADROOM: usize = 176 << 20;
 #[cfg(any(feature = "cuda", test))]
 const DSPINE2_VRAM_HEADROOM: usize = 112 << 20;
+#[cfg(any(feature = "cuda", test))]
+const DSPARK_VRAM_HEADROOM: usize = 64 << 20;
+#[cfg(any(feature = "cuda", test))]
+const DSPARK_DEFAULT_RESERVE_CONTEXT: usize = 4096;
+#[cfg(any(feature = "cuda", test))]
+const DSPARK_MAX_RESERVE_CONTEXT: usize = 16_384;
 
-/// Estimates device VRAM needed for a sidecar drafter (`DFlash2` / `DSpine2`)
-/// from its tensor index, SWA KV / bridge tables, logits/verify buffers, and
-/// runtime headroom. Returns `Ok(None)` when `draft_path` is not a sidecar
+/// Estimates device VRAM needed for a draft model (`DFlash2`, `DSpine2`, or
+/// `DSpark`) from its tensor index, bounded KV/logits buffers, and runtime
+/// headroom. Returns `Ok(None)` when `draft_path` is not a recognised draft
 /// container.
 #[cfg(any(feature = "cuda", test))]
 fn estimate_sidecar_vram_reserve(
     draft_path: &Path,
     include_dflash_codebooks: bool,
+    target_max_context: Option<usize>,
 ) -> Result<Option<usize>, String> {
     let file = File::open(draft_path)
         .map_err(|err| format!("open draft model {}: {err}", draft_path.display()))?;
@@ -810,7 +818,35 @@ fn estimate_sidecar_vram_reserve(
         return Ok(None);
     };
     let Some(sidecar_cfg) = mantle_engine::parse_sidecar_config(&hf_bytes)? else {
-        return Ok(None);
+        let Ok(cfg) = mantle_engine::dspark::parse_dspark_config(&hf_bytes) else {
+            return Ok(None);
+        };
+        let weight_bytes = dspark_tensor_vram_bytes(&file)?;
+        let layers = usize::try_from(cfg.num_hidden_layers.max(0)).unwrap_or(0);
+        // Bound DSpark KV reservation to the target request context rather than
+        // `cfg.max_position_embeddings` (which can be 131k on full-attention drafts).
+        let reserve_ctx = target_max_context
+            .filter(|&c| c > 0)
+            .unwrap_or(DSPARK_DEFAULT_RESERVE_CONTEXT)
+            .min(DSPARK_MAX_RESERVE_CONTEXT);
+        let kv_heads = usize::try_from(cfg.num_key_value_heads.max(0)).unwrap_or(0);
+        let hd = usize::try_from(cfg.head_dim.max(0)).unwrap_or(0);
+        let kv_bytes = layers
+            .saturating_mul(reserve_ctx)
+            .saturating_mul(2)
+            .saturating_mul(kv_heads)
+            .saturating_mul(hd)
+            .saturating_mul(2);
+        let block_size = usize::try_from(cfg.block_size.max(0)).unwrap_or(0);
+        let max_draft = block_size.saturating_sub(1);
+        let vocab = usize::try_from(cfg.vocab_size.max(0)).unwrap_or(0);
+        let logits_bytes = max_draft.saturating_mul(vocab).saturating_mul(4);
+        return Ok(Some(
+            weight_bytes
+                .saturating_add(kv_bytes)
+                .saturating_add(logits_bytes)
+                .saturating_add(DSPARK_VRAM_HEADROOM),
+        ));
     };
     let weight_bytes =
         sidecar_tensor_vram_bytes(&file, sidecar_cfg.arch(), include_dflash_codebooks)?;
@@ -864,6 +900,35 @@ fn estimate_sidecar_vram_reserve(
         }
     };
     Ok(Some(weight_bytes.saturating_add(extra_bytes)))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn dspark_tensor_vram_bytes(file: &File) -> Result<usize, String> {
+    if let Some(idx_bytes) = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)
+        .map_err(|err| format!("read draft tensor index: {err}"))?
+    {
+        let index = mcf::TensorIndex::parse(&idx_bytes)
+            .map_err(|err| format!("parse draft tensor index: {err}"))?;
+        let mut total = 0usize;
+        for i in 0..index.count() {
+            let name = index
+                .name(i)
+                .map_err(|err| format!("read draft tensor name: {err}"))?;
+            // Confidence-head tensors stay unloaded until adaptive truncation lands.
+            if name.starts_with("confidence_head.") {
+                continue;
+            }
+            let entry = index
+                .entry(i)
+                .map_err(|err| format!("read draft tensor entry: {err}"))?;
+            total = total.saturating_add(usize::try_from(entry.data_size).unwrap_or(usize::MAX));
+        }
+        return Ok(total);
+    }
+    Ok(file
+        .section(SectionType::TENSOR_DATA)
+        .map_or(0, |s| usize::try_from(s.size).unwrap_or(usize::MAX)))
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1285,7 +1350,7 @@ pub(crate) struct BackendRequest<'a> {
     /// Hybrid verify-block rollback policy.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) draft_verify_rollback: DraftVerifyRollbackArg,
-    /// Optional draft MCF path (DSpark on CPU, DFlash2/DSpine2 sidecar on CUDA).
+    /// Optional draft MCF path (DSpark on CPU or CUDA; DFlash2/DSpine2 sidecar on CUDA).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) draft_model: Option<&'a Path>,
     /// Draft tokens per speculative round (0 uses the drafter default).
@@ -2129,28 +2194,13 @@ fn load_engine(
     if req.fp4_kv && matches!(backend.as_str(), "cpu" | "vulkan") {
         return Err(format!("--cache-type fp4 is only supported on CUDA, not {backend}").into());
     }
-    let forced_backend = draft_kind.map(DraftModelKind::required_backend);
-    let force_cpu = forced_backend == Some("cpu");
-    let force_cuda = forced_backend == Some("cuda");
-    if backend == "auto"
-        && force_cpu
-        && let Some(kind) = draft_kind
-    {
-        style::notice(&format!(
-            "backend auto: using CPU ({} --draft-model runs on the CPU backend only)",
-            kind.label()
-        ));
-    }
-    let try_cuda = if force_cpu {
-        false
-    } else {
-        match backend.as_str() {
-            "cpu" | "vulkan" => false,
-            "cuda" => true,
-            _ => force_cuda || req.cpu_only.is_none(),
-        }
+    let force_cuda = matches!(draft_kind, Some(DraftModelKind::Sidecar(_)));
+    let try_cuda = match backend.as_str() {
+        "cpu" | "vulkan" => false,
+        "cuda" => true,
+        _ => force_cuda || req.cpu_only.is_none(),
     };
-    let try_vulkan = if force_cpu || force_cuda {
+    let try_vulkan = if draft_kind.is_some() {
         false
     } else {
         match backend.as_str() {
@@ -2317,12 +2367,17 @@ fn load_cuda(
 ) -> Result<Engine, CudaLoadError> {
     use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms, MoePlacement};
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+    let draft_kind = req
+        .draft_model
+        .map(inspect_draft_model_kind)
+        .transpose()
+        .map_err(|err| CudaLoadError::Load(err.into()))?;
     let sidecar_vram_reserve = if let Some(draft_path) = req.draft_model {
         let include_codebooks = matches!(
             req.draft_codebook_placement,
             DraftCodebookPlacementArg::Device
         );
-        match estimate_sidecar_vram_reserve(draft_path, include_codebooks) {
+        match estimate_sidecar_vram_reserve(draft_path, include_codebooks, req.max_context) {
             Ok(Some(reserve)) => reserve,
             Ok(None) => 0,
             Err(err) => return Err(CudaLoadError::Load(err.into())),
@@ -2390,17 +2445,23 @@ fn load_cuda(
                     })?;
                 let target_hf_cfg = mantle_engine::load_hf_config_bytes(&hf_bytes)
                     .map_err(|err| CudaLoadError::Load(Box::new(err)))?;
-                device
-                    .attach_sidecar(
-                        draft_path,
-                        &target_hf_cfg,
-                        req.draft_codebook_placement.to_device_placement(),
-                    )
-                    .map_err(|err| match err {
-                        DeviceError::Unsupported(reason) => CudaLoadError::Unsupported(reason),
-                        DeviceError::Load(e) => CudaLoadError::Load(Box::new(e)),
-                        other => CudaLoadError::Failed(Box::new(other)),
-                    })?;
+                let attach_res = match draft_kind {
+                    Some(DraftModelKind::DSpark) => {
+                        device.attach_dspark(draft_path, &target_hf_cfg)
+                    }
+                    _ => device
+                        .attach_sidecar(
+                            draft_path,
+                            &target_hf_cfg,
+                            req.draft_codebook_placement.to_device_placement(),
+                        )
+                        .map(|_| ()),
+                };
+                attach_res.map_err(|err| match err {
+                    DeviceError::Unsupported(reason) => CudaLoadError::Unsupported(reason),
+                    DeviceError::Load(e) => CudaLoadError::Load(Box::new(e)),
+                    other => CudaLoadError::Failed(Box::new(other)),
+                })?;
                 if req.draft_tokens > 0 {
                     device
                         .set_sidecar_draft_tokens(Some(req.draft_tokens))
@@ -3145,20 +3206,27 @@ mod tests {
     }
 
     #[test]
-    fn draft_model_refuses_an_explicit_cuda_backend_for_dspark_only() {
+    fn draft_model_rejects_vulkan_for_dspark_and_cpu_for_dflash2() {
+        unsafe {
+            std::env::remove_var("MANTLE_BACKEND");
+            std::env::remove_var("MANTLE_DRAFT_MODEL");
+        }
         let dspark = write_stub_mcf(
             "dspark_stub.mcf",
             br#"{"architectures":["Qwen3DSparkModel"]}"#,
         );
         let dspark_str = dspark.to_str().expect("utf8 path");
-        let args = run_args(&["--backend", "cuda", "--draft-model", dspark_str]);
         let load_opts = LoadOptions::default();
         let paths = TokenizerPaths::default();
         let container = dummy_container();
-        let error = load_engine(&bench_request(&args, &paths), &container, &load_opts)
+
+        assert_eq!(cpu_only(Some(dspark.as_path())), Ok(None));
+        let vulkan_args = run_args(&["--backend", "vulkan", "--draft-model", dspark_str]);
+        let error = load_engine(&bench_request(&vulkan_args, &paths), &container, &load_opts)
             .err()
-            .expect("must refuse DSpark on CUDA");
-        assert!(error.to_string().contains("CPU backend only"), "{error}");
+            .expect("must refuse DSpark on Vulkan");
+        assert!(error.to_string().contains("DSpark"), "{error}");
+        assert!(error.to_string().contains("cpu or cuda only"), "{error}");
 
         let dflash = write_stub_mcf(
             "dflash2_stub.mcf",
@@ -3229,24 +3297,35 @@ mod tests {
     fn draft_model_kind_resolve_backend_handles_inherited_and_explicit_conflicts() {
         let dspark = DraftModelKind::DSpark;
         assert_eq!(dspark.label(), "DSpark");
-        assert_eq!(dspark.required_backend(), "cpu");
-        let (backend, notice) = dspark.resolve_backend("cuda", "models.ds", true).unwrap();
-        assert_eq!(backend, "cpu");
+        assert_eq!(dspark.supported_backends(), &["cpu", "cuda"]);
+        assert_eq!(
+            dspark.resolve_backend("cpu", "models.ds", false),
+            Ok(("cpu".into(), None))
+        );
+        assert_eq!(
+            dspark.resolve_backend("cuda", "models.ds", false),
+            Ok(("cuda".into(), None))
+        );
+        assert_eq!(
+            dspark.resolve_backend("auto", "models.ds", false),
+            Ok(("auto".into(), None))
+        );
+        let (backend, notice) = dspark.resolve_backend("vulkan", "models.ds", true).unwrap();
+        assert_eq!(backend, "cuda");
         assert!(
             notice
                 .unwrap()
-                .contains("overriding inherited backend cuda")
+                .contains("overriding inherited backend vulkan")
         );
         let err = dspark
-            .resolve_backend("cuda", "models.ds", false)
+            .resolve_backend("vulkan", "models.ds", false)
             .unwrap_err();
         assert!(err.contains("DSpark"), "{err}");
-        assert!(err.contains("CPU backend only"), "{err}");
-        assert!(err.contains("backend: cpu"), "{err}");
+        assert!(err.contains("cpu or cuda only"), "{err}");
 
         let dflash = DraftModelKind::Sidecar(mantle_engine::SidecarArch::DFlash2);
         assert_eq!(dflash.label(), "DFlash2");
-        assert_eq!(dflash.required_backend(), "cuda");
+        assert_eq!(dflash.supported_backends(), &["cuda"]);
         let (backend, notice) = dflash.resolve_backend("cpu", "models.df", true).unwrap();
         assert_eq!(backend, "cuda");
         assert!(notice.unwrap().contains("overriding inherited backend cpu"));
@@ -3323,14 +3402,14 @@ mod tests {
         let dflash_kv = 5 * 2048 * 2 * 2 * 128 * 2;
         let dflash_logits = (2 * 7 + 8) * 201024 * 4;
         assert_eq!(
-            estimate_sidecar_vram_reserve(&dflash, false),
+            estimate_sidecar_vram_reserve(&dflash, false, None),
             Ok(Some(
                 1_048_576 + dflash_kv + dflash_logits + DFLASH2_VRAM_HEADROOM
             ))
         );
         let codebook_bf16 = 2 * 1000 * 64 * 2;
         assert_eq!(
-            estimate_sidecar_vram_reserve(&dflash, true),
+            estimate_sidecar_vram_reserve(&dflash, true, None),
             Ok(Some(
                 1_048_576 + codebook_bf16 + dflash_kv + dflash_logits + DFLASH2_VRAM_HEADROOM
             ))
@@ -3343,7 +3422,7 @@ mod tests {
         );
         let dflash_noswa_kv = 5 * 4096 * 2 * 2 * 128 * 2;
         assert_eq!(
-            estimate_sidecar_vram_reserve(&dflash_no_swa, false),
+            estimate_sidecar_vram_reserve(&dflash_no_swa, false, None),
             Ok(Some(1_048_576 + dflash_noswa_kv + DFLASH2_VRAM_HEADROOM))
         );
 
@@ -3362,15 +3441,48 @@ mod tests {
         );
         let dspine_emb_core = 8192 * 2048 * 2;
         assert_eq!(
-            estimate_sidecar_vram_reserve(&dspine, false),
+            estimate_sidecar_vram_reserve(&dspine, false, None),
             Ok(Some(524_288 + dspine_emb_core + DSPINE2_VRAM_HEADROOM))
         );
 
-        let dspark = write_stub_mcf(
+        let dspark_records = vec![
+            mcf::TensorIndexRecord {
+                name: "fc.weight".to_string(),
+                dtype: mcf::DType::BF16,
+                shape: vec![2048, 10240],
+                shard_index: 0,
+                data_off: 0,
+                data_size: 1_048_576,
+            },
+            mcf::TensorIndexRecord {
+                name: "confidence_head.proj.weight".to_string(),
+                dtype: mcf::DType::BF16,
+                shape: vec![1, 2304],
+                shard_index: 0,
+                data_off: 1_048_576,
+                data_size: 4_608,
+            },
+        ];
+        let dspark = write_indexed_mcf(
             "dspark_res.mcf",
-            br#"{"architectures":["Qwen3DSparkModel"]}"#,
+            br#"{"architectures":["Qwen3DSparkModel"],"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"vocab_size":130560,"block_size":7,"mask_token_id":75982,"target_layer_ids":[1,10,20,30,39],"markov_rank":256,"max_position_embeddings":131072}"#,
+            &dspark_records,
         );
-        assert_eq!(estimate_sidecar_vram_reserve(&dspark, false), Ok(None));
+        let dspark_kv_4k = 5 * 4096 * 2 * 2 * 128 * 2;
+        let dspark_logits = 6 * 130_560 * 4;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dspark, false, None),
+            Ok(Some(
+                1_048_576 + dspark_kv_4k + dspark_logits + DSPARK_VRAM_HEADROOM
+            ))
+        );
+        let dspark_kv_8k = 5 * 8192 * 2 * 2 * 128 * 2;
+        assert_eq!(
+            estimate_sidecar_vram_reserve(&dspark, false, Some(8192)),
+            Ok(Some(
+                1_048_576 + dspark_kv_8k + dspark_logits + DSPARK_VRAM_HEADROOM
+            ))
+        );
     }
 
     fn bench_request<'a>(args: &'a RunArgs, paths: &'a TokenizerPaths) -> BackendRequest<'a> {
@@ -3412,7 +3524,11 @@ mod tests {
     }
 
     #[test]
-    fn only_draft_model_requires_the_cpu_backend() {
+    fn no_draft_model_forces_the_cpu_backend() {
+        unsafe {
+            std::env::remove_var("MANTLE_BACKEND");
+            std::env::remove_var("MANTLE_DRAFT_MODEL");
+        }
         let audio = run_args(&["--backend", "cuda", "--audio", "a.wav"]);
         assert_eq!(cpu_only(audio.draft_model.as_deref()), Ok(None));
         let image = run_args(&["--backend", "cuda", "--image", "a.png"]);
@@ -3429,20 +3545,17 @@ mod tests {
         );
         let dspark_str = dspark.to_str().expect("utf8 path");
         let draft = run_args(&["--backend", "cuda", "--draft-model", dspark_str]);
-        assert!(
-            cpu_only(draft.draft_model.as_deref())
-                .unwrap()
-                .is_some_and(|s| s.contains("CPU backend only"))
-        );
+        assert_eq!(cpu_only(draft.draft_model.as_deref()), Ok(None));
+        let vulkan_draft = run_args(&["--backend", "vulkan", "--draft-model", dspark_str]);
         let container = dummy_container();
         let error = load_engine(
-            &bench_request(&draft, &TokenizerPaths::default()),
+            &bench_request(&vulkan_draft, &TokenizerPaths::default()),
             &container,
             &LoadOptions::default(),
         )
         .err()
-        .expect("must refuse");
-        assert!(error.to_string().contains("CPU backend only"), "{error}");
+        .expect("must refuse DSpark on Vulkan");
+        assert!(error.to_string().contains("cpu or cuda only"), "{error}");
         assert!(error.to_string().contains("DSpark"), "{error}");
     }
 

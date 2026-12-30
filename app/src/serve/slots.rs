@@ -4401,7 +4401,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn serve_load_opts_draft_model_rejects_explicit_cuda_backend() {
+    fn serve_load_opts_draft_model_rejects_explicit_vulkan_backend() {
+        unsafe {
+            std::env::remove_var("MANTLE_BACKEND");
+            std::env::remove_var("MANTLE_DRAFT_MODEL");
+        }
         let dir = std::env::temp_dir().join(format!("mantle-slots-draft-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let draft = dir.join("dspark.mcf");
@@ -4416,13 +4420,13 @@ pub(crate) mod tests {
         std::fs::write(&draft, w.into_inner().into_inner()).expect("write");
 
         let mut opts = stub_opts();
-        opts.backend = "cuda".to_string();
+        opts.backend = "vulkan".to_string();
         opts.draft_model = Some(draft);
         let err = match turn::load_for_serve(&tiny_path(), &opts) {
-            Ok(_) => panic!("DSpark draft-model with cuda backend must fail"),
+            Ok(_) => panic!("DSpark draft-model with vulkan backend must fail"),
             Err(err) => err,
         };
-        assert!(err.to_string().contains("CPU backend only"), "{err}");
+        assert!(err.to_string().contains("cpu or cuda only"), "{err}");
     }
 
     #[test]

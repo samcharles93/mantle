@@ -54,8 +54,8 @@ models:
 | `max_context` | Context length cap in tokens. |
 | `loops` | Recurrent loop passes (`>= 1`). |
 | `mtp` / `mtp_steps` | Enable integrated MTP and optional draft steps per round (`>= 1`). Cannot be combined with `draft_model` or `lookup`. |
-| `draft_model` | External DSpark (CPU) or sidecar DFlash2/DSpine2 (CUDA) `.mcf`. Relative paths resolve under `models_dir`, then the config file's directory. Validated at `mantle serve` startup even under `backend: auto`. |
-| `draft_tokens` / `draft_confidence` | Draft block length (`0` uses the drafter default) and DSpark confidence threshold (`[0, 1]`). |
+| `draft_model` | External DSpark (CPU or CUDA) or sidecar DFlash2/DSpine2 (CUDA) `.mcf`. Relative paths resolve under `models_dir`, then the config file's directory. Validated at `mantle serve` startup even under `backend: auto`. |
+| `draft_tokens` / `draft_confidence` | Draft block length (`0` uses the drafter default) and CPU DSpark confidence threshold (`[0, 1]`). On CUDA, DSpark currently runs greedy, fixed-length, non-adaptive drafting. |
 | `draft_verify_rollback` | Hybrid CUDA verify-block rollback mode: `auto`, `snapshot`, or `replay`. |
 | `lookup` / `lookup_index` | Prompt-lookup draft width (`0` disables) and optional workspace directory to index. Cannot be combined with `mtp` or `draft_model`. |
 | `specache` | `true`/`false`, or a map `{ enabled, top_k, hot_cache_slots, bits }` (`bits` is `1` or `2`). |
@@ -75,7 +75,7 @@ models:
 | `MANTLE_LOOPS` | `--loops` | model default | Recurrent loop passes for `mantle serve` on variable-loop models such as Dory2.0 (ignored on non-looped and fixed-depth models, clamped to each model's max). |
 | `MANTLE_VERIFY` | `--verify` | `off` | Integrity verification mode on load. |
 | `MANTLE_VERIFY_KEY` | `--verify-key` | unset | Public key path for mandatory signature verification. |
-| `MANTLE_DRAFT_MODEL` | `--draft-model` | unset | External DSpark (CPU) or sidecar DFlash2/DSpine2 (CUDA) draft `.mcf` for speculative decoding. |
+| `MANTLE_DRAFT_MODEL` | `--draft-model` | unset | External DSpark (CPU or CUDA) or sidecar DFlash2/DSpine2 (CUDA) draft `.mcf` for speculative decoding. |
 | `MANTLE_MTP` | `--mtp` | off | Opt-in to integrated MTP drafter weights (never inferred from container). |
 | `MANTLE_MTP_STEPS` | `--mtp-steps` | drafter config | MTP draft tokens proposed per round. |
 | `MANTLE_SPECACHE` | `--specache` | off | Enable SpeCache tiered KV offloading on CUDA. |

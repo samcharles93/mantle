@@ -2261,13 +2261,7 @@ fn validate_dspine2_target_kv(
 }
 
 impl DeviceModel {
-    /// Validate and attach a DFlash 2 or DSpine2 sidecar drafter to this loaded target model.
-    pub fn attach_sidecar(
-        &mut self,
-        draft_path: &Path,
-        target_hf_cfg: &HFConfig,
-        placement: DraftCodebookPlacement,
-    ) -> Result<SidecarArch, DeviceError> {
+    fn ensure_sidecar_attachable(&self) -> Result<(), DeviceError> {
         if self.sidecar.is_some() {
             return Err(unsupported("a sidecar draft model is already attached"));
         }
@@ -2281,6 +2275,54 @@ impl DeviceModel {
                 "sidecar draft models must be attached at position 0",
             ));
         }
+        Ok(())
+    }
+
+    fn install_sidecar(
+        &mut self,
+        drafter: Box<dyn sidecar::DeviceSidecarDrafter>,
+    ) -> Result<(), DeviceError> {
+        if self
+            .looped
+            .as_deref()
+            .is_some_and(looped::DeviceLooped::has_adaptive)
+        {
+            return Err(unsupported(
+                "sidecar draft models cannot be attached with adaptive looping",
+            ));
+        }
+        let tap_spec = drafter.tap_spec().clone();
+        let effective_target_layers = self
+            .looped
+            .as_deref()
+            .map_or(self.layers.len(), |l| l.total_visits(self.layers.len()));
+        let capture = SidecarCapture::new(
+            &self.cuda,
+            tap_spec,
+            &self.layers,
+            effective_target_layers,
+            self.dims.hidden,
+        )?;
+        let block_size = drafter.block_size();
+        if let Some(looped) = self.looped.as_deref_mut() {
+            looped.prepare_verify(&self.cuda, &self.layers, block_size, self.dims.vocab)?;
+        }
+        self.sidecar = Some(drafter);
+        self.sidecar_capture = Some(capture);
+        if let Ok((free_after, _)) = self.cuda.mem_info() {
+            self.residency.free_after = free_after;
+        }
+        Ok(())
+    }
+
+    /// Validate and attach a DFlash 2 or DSpine2 sidecar drafter to this loaded target model.
+    pub fn attach_sidecar(
+        &mut self,
+        draft_path: &Path,
+        target_hf_cfg: &HFConfig,
+        placement: DraftCodebookPlacement,
+    ) -> Result<SidecarArch, DeviceError> {
+        self.ensure_sidecar_attachable()?;
 
         let draft_file = ModelFile::map(draft_path).map_err(LoadError::from)?;
         let hf_bytes = draft_file
@@ -2337,37 +2379,78 @@ impl DeviceModel {
             }
         };
 
-        if self
-            .looped
-            .as_deref()
-            .is_some_and(looped::DeviceLooped::has_adaptive)
-        {
+        self.install_sidecar(drafter)?;
+        Ok(arch)
+    }
+
+    /// Validate and attach a DSpark draft model to this loaded target model.
+    pub fn attach_dspark(
+        &mut self,
+        draft_path: &Path,
+        target_hf_cfg: &HFConfig,
+    ) -> Result<(), DeviceError> {
+        self.ensure_sidecar_attachable()?;
+        if self.has_non_kv_state() {
             return Err(unsupported(
-                "sidecar draft models cannot be attached with adaptive looping",
+                "dspark: target model keeps state outside the KV cache; speculative rollback is unsupported",
             ));
         }
-        let tap_spec = drafter.tap_spec().clone();
-        let effective_target_layers = self
-            .looped
-            .as_deref()
-            .map_or(self.layers.len(), |l| l.total_visits(self.layers.len()));
-        let capture = SidecarCapture::new(
-            &self.cuda,
-            tap_spec,
-            &self.layers,
-            effective_target_layers,
+
+        let draft_file = ModelFile::map(draft_path).map_err(LoadError::from)?;
+        let hf_bytes = draft_file
+            .section_bytes(mcf::SectionType::HF_CONFIG_JSON)
+            .ok_or_else(|| {
+                LoadError::Unsupported(format!(
+                    "{}: missing HF_CONFIG_JSON section for DSpark draft model",
+                    draft_path.display()
+                ))
+            })?;
+        let cfg = mantle_engine::dspark::parse_dspark_config(hf_bytes)
+            .map_err(|err| unsupported(err.to_string()))?;
+        let target_vocab = self.output_vocab_len();
+        if self.embedding.rows() != target_vocab
+            || self.embedding.cols() != self.dims.hidden
+            || self.output.cols != self.dims.hidden
+        {
+            return Err(unsupported(format!(
+                "dspark: target embedding/output shapes [{}, {}] / [{}, {}] do not match vocab {target_vocab} x {}",
+                self.embedding.rows(),
+                self.embedding.cols(),
+                self.output.rows,
+                self.output.cols,
+                self.dims.hidden
+            )));
+        }
+        mantle_engine::dspark::validate_dspark_target_hf_config(
+            &cfg,
+            target_hf_cfg,
+            self.layers.len(),
             self.dims.hidden,
+            target_vocab,
+            self.rms_epsilon,
+        )
+        .map_err(|err| unsupported(err.to_string()))?;
+
+        let load_opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: match self.kv_type {
+                DeviceKvType::F16 => KvDtype::F16,
+                DeviceKvType::Q8 | DeviceKvType::Fp4 => KvDtype::Q8,
+            },
+            disable_swa: false,
+            load_mtp: false,
+        };
+        let weights = mantle_engine::dspark::load_dspark_weights(&draft_file, &cfg, &load_opts)
+            .map_err(|err| unsupported(err.to_string()))?;
+        let dev = dspark::DeviceDSpark::load(
+            &self.cuda,
+            &cfg,
+            &weights,
+            self.dims.max_context,
+            self.kv_type,
         )?;
-        let block_size = drafter.block_size();
-        if let Some(looped) = self.looped.as_deref_mut() {
-            looped.prepare_verify(&self.cuda, &self.layers, block_size, self.dims.vocab)?;
-        }
-        self.sidecar = Some(drafter);
-        self.sidecar_capture = Some(capture);
-        if let Ok((free_after, _)) = self.cuda.mem_info() {
-            self.residency.free_after = free_after;
-        }
-        Ok(arch)
+        self.install_sidecar(Box::new(dev))
     }
 }
 

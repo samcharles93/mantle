@@ -1468,6 +1468,281 @@ fn expect_len(vector: &LoadedVec, want: usize) -> Result<(), DSparkError> {
     Ok(())
 }
 
+/// Device-uploadable weights for one Qwen3 DSpark draft decoder layer.
+pub struct DSparkLayerWeights {
+    pub index: usize,
+    pub input_layernorm: LoadedVec,
+    pub post_attention_layernorm: LoadedVec,
+    pub q_proj: Weight,
+    pub k_proj: Weight,
+    pub v_proj: Weight,
+    pub o_proj: Weight,
+    pub q_norm: LoadedVec,
+    pub k_norm: LoadedVec,
+    pub gate_proj: Weight,
+    pub up_proj: Weight,
+    pub down_proj: Weight,
+}
+
+/// Raw DSpark weights loaded directly from the draft MCF container for
+/// non-CPU backends. Confidence-head tensors are intentionally omitted until
+/// adaptive truncation is wired.
+pub struct DSparkWeights {
+    pub fc: Weight,
+    pub hidden_norm: LoadedVec,
+    pub norm: LoadedVec,
+    pub markov_w1: Weight,
+    pub markov_w2: Weight,
+    pub layers: Vec<DSparkLayerWeights>,
+}
+
+fn load_norm_candidate(
+    draft_model: &ModelFile,
+    primary: &str,
+    fallback: &str,
+    want: usize,
+) -> Result<LoadedVec, DSparkError> {
+    let name = if draft_model.tensor(primary).is_some() {
+        primary
+    } else {
+        fallback
+    };
+    let vec = loader::load_vec(draft_model, name)?;
+    expect_len(&vec, want)?;
+    Ok(vec)
+}
+
+/// Loads and validates DSpark weights (projector, Qwen3 decoder layers, final
+/// norm, and Markov head) without constructing a CPU [`ForwardModel`].
+pub fn load_dspark_weights(
+    draft_model: &ModelFile,
+    config: &DSparkConfig,
+    opts: &LoadOptions,
+) -> Result<DSparkWeights, DSparkError> {
+    let hidden = config.hidden_size as usize;
+    let intermediate = config.intermediate_size as usize;
+    let num_layers = config.num_hidden_layers as usize;
+    let heads = config.num_attention_heads as usize;
+    let kv_heads = config.num_key_value_heads as usize;
+    let head_dim = config.head_dim as usize;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let vocab = config.vocab_size as usize;
+    let rank = config.markov_rank as usize;
+    let taps = config.target_layer_ids.len();
+
+    let fc = loader::load_mat(draft_model, "fc.weight", false, opts)?;
+    expect_shape(&fc, hidden, taps * hidden)?;
+    let hidden_norm = loader::load_vec(draft_model, "hidden_norm.weight")?;
+    expect_len(&hidden_norm, hidden)?;
+    let norm = loader::load_vec(draft_model, "norm.weight")?;
+    expect_len(&norm, hidden)?;
+    let markov_w1 = loader::load_mat(draft_model, "markov_head.markov_w1.weight", false, opts)?;
+    expect_shape(&markov_w1, vocab, rank)?;
+    let markov_w2 = loader::load_mat(draft_model, "markov_head.markov_w2.weight", false, opts)?;
+    expect_shape(&markov_w2, vocab, rank)?;
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for index in 0..num_layers {
+        let prefix = format!("layers.{index}");
+        for bias_suffix in ["q_proj.bias", "k_proj.bias", "v_proj.bias"] {
+            let bias_name = format!("{prefix}.self_attn.{bias_suffix}");
+            if draft_model.tensor(&bias_name).is_some() {
+                return Err(DSparkError::State(format!(
+                    "dspark: attention bias tensor {bias_name} is not supported on this backend"
+                )));
+            }
+        }
+        let input_layernorm =
+            loader::load_vec(draft_model, &format!("{prefix}.input_layernorm.weight"))?;
+        expect_len(&input_layernorm, hidden)?;
+        let post_attention_layernorm = loader::load_vec(
+            draft_model,
+            &format!("{prefix}.post_attention_layernorm.weight"),
+        )?;
+        expect_len(&post_attention_layernorm, hidden)?;
+
+        let q_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.self_attn.q_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&q_proj, q_dim, hidden)?;
+        let k_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.self_attn.k_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&k_proj, kv_dim, hidden)?;
+        let v_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.self_attn.v_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&v_proj, kv_dim, hidden)?;
+        let o_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&o_proj, hidden, q_dim)?;
+
+        let q_norm = load_norm_candidate(
+            draft_model,
+            &format!("{prefix}.self_attn.q_norm.weight"),
+            &format!("{prefix}.self_attn.q_layernorm.weight"),
+            head_dim,
+        )?;
+        let k_norm = load_norm_candidate(
+            draft_model,
+            &format!("{prefix}.self_attn.k_norm.weight"),
+            &format!("{prefix}.self_attn.k_layernorm.weight"),
+            head_dim,
+        )?;
+
+        let gate_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.mlp.gate_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&gate_proj, intermediate, hidden)?;
+        let up_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.mlp.up_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&up_proj, intermediate, hidden)?;
+        let down_proj = loader::load_mat(
+            draft_model,
+            &format!("{prefix}.mlp.down_proj.weight"),
+            false,
+            opts,
+        )?;
+        expect_shape(&down_proj, hidden, intermediate)?;
+
+        layers.push(DSparkLayerWeights {
+            index,
+            input_layernorm,
+            post_attention_layernorm,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            gate_proj,
+            up_proj,
+            down_proj,
+        });
+    }
+
+    Ok(DSparkWeights {
+        fc,
+        hidden_norm,
+        norm,
+        markov_w1,
+        markov_w2,
+        layers,
+    })
+}
+
+/// Validates a DSpark draft config against a loaded target's HF config and
+/// runtime dimensions.
+pub fn validate_dspark_target_hf_config(
+    config: &DSparkConfig,
+    target_hf_cfg: &mantle_model::HFConfig,
+    target_layers: usize,
+    target_hidden: usize,
+    target_vocab: usize,
+    target_rms_eps: f32,
+) -> Result<(), DSparkError> {
+    if config.block_size < 2 {
+        return Err(config_error(format!(
+            "block_size {} is below the minimum 2",
+            config.block_size
+        )));
+    }
+    let hidden = config.hidden_size as usize;
+    let vocab = config.vocab_size as usize;
+    if target_hidden != hidden {
+        return Err(DSparkError::State(format!(
+            "dspark: target hidden {target_hidden} != draft hidden {hidden}"
+        )));
+    }
+    if target_hf_cfg.hidden_size > 0 && target_hf_cfg.hidden_size != config.hidden_size {
+        return Err(DSparkError::State(format!(
+            "dspark: target config hidden_size {} != draft hidden_size {}",
+            target_hf_cfg.hidden_size, config.hidden_size
+        )));
+    }
+    if target_vocab != vocab {
+        return Err(DSparkError::State(format!(
+            "dspark: target vocab {target_vocab} != draft vocab {vocab}"
+        )));
+    }
+    if target_hf_cfg.vocab_size > 0 && target_hf_cfg.vocab_size != config.vocab_size {
+        return Err(DSparkError::State(format!(
+            "dspark: target config vocab_size {} != draft vocab_size {}",
+            target_hf_cfg.vocab_size, config.vocab_size
+        )));
+    }
+    if config.num_target_layers != 0 && config.num_target_layers as usize != target_layers {
+        return Err(DSparkError::State(format!(
+            "dspark: draft trained for {} target layers, target has {target_layers}",
+            config.num_target_layers
+        )));
+    }
+    for &layer_id in &config.target_layer_ids {
+        let Ok(idx) = usize::try_from(layer_id) else {
+            return Err(config_error(format!("negative target_layer_id {layer_id}")));
+        };
+        if idx >= target_layers {
+            return Err(DSparkError::State(format!(
+                "dspark: target_layer_id {layer_id} out of range for {target_layers} target layers"
+            )));
+        }
+    }
+    let draft_eps = config.rms_norm_eps as f32;
+    if (target_rms_eps - draft_eps).abs() > 1e-7 {
+        return Err(DSparkError::State(format!(
+            "dspark: target rms_norm_eps {target_rms_eps} != draft rms_norm_eps {draft_eps}"
+        )));
+    }
+    if let Some(rp) = &target_hf_cfg.rope_parameters
+        && !rp.rope_type.is_empty()
+        && rp.rope_type != "default"
+    {
+        return Err(DSparkError::State(format!(
+            "dspark: target rope_type {:?} is not supported",
+            rp.rope_type
+        )));
+    }
+    let target_rope_theta = if target_hf_cfg.rope_theta > 0.0 {
+        target_hf_cfg.rope_theta
+    } else {
+        target_hf_cfg
+            .rope_parameters
+            .as_ref()
+            .map_or(0.0, |p| p.rope_theta)
+    };
+    if target_rope_theta > 0.0
+        && (target_rope_theta - config.rope_parameters.rope_theta).abs()
+            > 1e-5 * config.rope_parameters.rope_theta.max(1.0)
+    {
+        return Err(DSparkError::State(format!(
+            "dspark: target rope_theta {target_rope_theta} != draft rope_theta {}",
+            config.rope_parameters.rope_theta
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that the target model's dimensions and layer count match the draft.
 fn check_target(config: &DSparkConfig, target: &Instance) -> Result<(), DSparkError> {
     let hidden = config.hidden_size as usize;

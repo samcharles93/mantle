@@ -1,7 +1,220 @@
 //! Shared interface between [`DeviceModel`] and sidecar speculative drafters
-//! (`DFlash 2` and `DSpine2`).
+//! (`DFlash 2`, `DSpine2`, and `DSpark`).
+
+use std::collections::HashSet;
 
 use super::*;
+use crate::{DType, rmsnorm_rows, scale_f32_in_place_n, store_kv_f16_rows, store_kv_q8_rows};
+
+/// Adds `buf`'s VRAM size to `total` if its device address has not been counted yet.
+pub(super) fn account_buf(buf: &DeviceBuffer, addrs: &mut HashSet<usize>, total: &mut usize) {
+    if addrs.insert(buf.address()) {
+        *total = total.saturating_add(buf.byte_len());
+    }
+}
+
+/// Adds `res`'s backing buffers to `total`, deduplicating shared addresses.
+pub(super) fn account_resident(res: &Resident, addrs: &mut HashSet<usize>, total: &mut usize) {
+    account_buf(&res.buffers.primary, addrs, total);
+    if let Some(scales) = &res.buffers.scales {
+        account_buf(scales, addrs, total);
+    }
+    if let Some(sub) = &res.buffers.sub_scales {
+        account_buf(sub, addrs, total);
+    }
+}
+
+/// Adds every buffer backing `kv` to `total`, deduplicating shared addresses.
+pub(super) fn collect_kv_vram(
+    kv: &[DeviceKvStorage],
+    addrs: &mut HashSet<usize>,
+    total: &mut usize,
+) {
+    for storage in kv {
+        match storage {
+            DeviceKvStorage::F16 { k, v } => {
+                account_buf(k, addrs, total);
+                account_buf(v, addrs, total);
+            }
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            }
+            | DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => {
+                account_buf(k, addrs, total);
+                account_buf(k_scales, addrs, total);
+                account_buf(v, addrs, total);
+                account_buf(v_scales, addrs, total);
+            }
+            DeviceKvStorage::Specache(_) => {}
+        }
+    }
+}
+
+/// Validates and gathers references to `target_layer_ids` hidden tap buffers.
+pub(super) fn collect_hidden_tap_refs<'a>(
+    label: &str,
+    target_layer_ids: &[usize],
+    hidden: usize,
+    taps: &'a SidecarCapturedTaps<'_>,
+    target_hidden: usize,
+) -> Result<Vec<&'a DeviceBuffer>, DeviceError> {
+    if target_hidden != hidden {
+        return Err(shape(
+            label,
+            format!("target_hidden {target_hidden} does not match drafter hidden {hidden}"),
+        ));
+    }
+    let need = taps
+        .seq_len
+        .checked_mul(target_hidden)
+        .ok_or_else(|| shape(label, "tap element count overflows usize"))?;
+    let mut out = Vec::with_capacity(target_layer_ids.len());
+    for &layer_id in target_layer_ids {
+        let buf = taps
+            .hidden_taps
+            .iter()
+            .find(|(id, _)| *id == layer_id)
+            .map(|(_, buf)| buf)
+            .ok_or_else(|| {
+                shape(
+                    label,
+                    format!("missing target hidden tap for layer {layer_id}"),
+                )
+            })?;
+        if buf.dtype() != DType::F32 || buf.len() < need {
+            return Err(shape(
+                label,
+                format!(
+                    "layer {layer_id} tap has {:?} len {}, need F32 len >= {need}",
+                    buf.dtype(),
+                    buf.len()
+                ),
+            ));
+        }
+        out.push(buf);
+    }
+    Ok(out)
+}
+
+/// Loads one token embedding row into `out_row`, applying `ctx.embedding_norm`,
+/// `emb_scale`, and `ctx.mu_p_scale` identically to the target model.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_target_token_row(
+    ctx: &SidecarTargetCtx<'_>,
+    embed_tokens: Option<&Weight>,
+    token: u32,
+    emb_scale: f32,
+    hidden: usize,
+    tmp_row: &mut DeviceBuffer,
+    out_row: &mut DeviceBuffer,
+    host_row: &mut Vec<f32>,
+) -> Result<(), DeviceError> {
+    let scale = emb_scale * ctx.mu_p_scale;
+    if embed_tokens.is_none()
+        && let Some(enorm) = ctx.embedding_norm
+    {
+        if let Some(table) = ctx.resident_embedding {
+            gather_embedding_row(ctx.cuda, table, token as usize, tmp_row, 1.0, 1.0)?;
+        } else {
+            host_embedding_row(ctx.embedding, token, host_row)?;
+            tmp_row.upload_f32_at(ctx.cuda, 0, host_row)?;
+        }
+        rmsnorm_rows(
+            ctx.cuda,
+            out_row,
+            tmp_row,
+            enorm,
+            ctx.rms_epsilon,
+            hidden,
+            1,
+        )?;
+        if scale != 1.0 {
+            scale_f32_in_place_n(ctx.cuda, out_row, scale, hidden)?;
+        }
+        return Ok(());
+    }
+    if embed_tokens.is_none()
+        && let Some(table) = ctx.resident_embedding
+    {
+        gather_embedding_row(
+            ctx.cuda,
+            table,
+            token as usize,
+            out_row,
+            emb_scale,
+            ctx.mu_p_scale,
+        )?;
+        return Ok(());
+    }
+    let table = embed_tokens.unwrap_or(ctx.embedding);
+    host_embedding_row(table, token, host_row)?;
+    if scale != 1.0 {
+        for v in host_row.iter_mut() {
+            *v *= scale;
+        }
+    }
+    out_row.upload_f32_at(ctx.cuda, 0, host_row)?;
+    Ok(())
+}
+
+/// Writes `chunk_len` normalised K and raw V rows into an F16 or Q8 KV cache.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_kv_rows(
+    cuda: &Cuda,
+    label: &str,
+    storage: &mut DeviceKvStorage,
+    k_norm: &DeviceBuffer,
+    v: &DeviceBuffer,
+    start_pos: usize,
+    chunk_len: usize,
+    kv_dim: usize,
+    cache_len: usize,
+) -> Result<(), DeviceError> {
+    match storage {
+        DeviceKvStorage::F16 { k, v: cv } => {
+            store_kv_f16_rows(
+                cuda, k, cv, k_norm, v, start_pos, 0, chunk_len, kv_dim, cache_len,
+            )?;
+        }
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v: cv,
+            v_scales,
+            blocks_per_row,
+        } => {
+            store_kv_q8_rows(
+                cuda,
+                k,
+                k_scales,
+                cv,
+                v_scales,
+                k_norm,
+                v,
+                start_pos,
+                0,
+                chunk_len,
+                kv_dim,
+                *blocks_per_row,
+                cache_len,
+            )?;
+        }
+        DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
+            return Err(unsupported(format!("{label} draft KV supports F16 and Q8")));
+        }
+    }
+    Ok(())
+}
 
 /// Where DFlash 2's large `[vocab, selector_rank]` selector codebooks live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,10 +319,10 @@ pub(super) enum SidecarCheckpoint {
     },
 }
 
-/// Contract implemented by DFlash 2 and DSpine2 sidecar drafters on CUDA.
+/// Contract implemented by DFlash 2, DSpine2, and DSpark sidecar drafters on CUDA.
 #[allow(dead_code)]
 pub(super) trait DeviceSidecarDrafter {
-    /// Human-readable kind tag (`"dflash2"` / `"dspine2"`).
+    /// Human-readable kind tag (`"dflash2"` / `"dspine2"` / `"dspark"`).
     fn kind_name(&self) -> &'static str;
 
     /// Block size of the drafter (`8`).

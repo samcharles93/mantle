@@ -2793,6 +2793,10 @@ mod tests {
         assert!((draft_args.draft_confidence - 0.4).abs() < 1e-9);
         validate_args(&draft_args).expect("--draft-model with auto backend is valid");
 
+        unsafe {
+            std::env::remove_var("MANTLE_BACKEND");
+            std::env::remove_var("MANTLE_DRAFT_MODEL");
+        }
         let parsed = crate::Cli::try_parse_from([
             "mantle",
             "serve",
@@ -2805,8 +2809,22 @@ mod tests {
         let Some(crate::Commands::Serve(cuda_draft)) = parsed.command else {
             panic!("expected serve command");
         };
-        let err = validate_args(&cuda_draft).expect_err("DSpark draft-model on cuda must fail");
-        assert!(err.contains("CPU backend only"), "{err}");
+        validate_args(&cuda_draft).expect("DSpark draft-model on cuda must pass validation");
+
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--backend",
+            "vulkan",
+            "--draft-model",
+            dspark_str,
+        ])
+        .expect("parse --backend vulkan --draft-model");
+        let Some(crate::Commands::Serve(vulkan_draft)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&vulkan_draft).expect_err("DSpark draft-model on vulkan must fail");
+        assert!(err.contains("cpu or cuda only"), "{err}");
 
         let dflash = write_stub("dflash2.mcf", br#"{"architectures":["DFlash2DraftModel"]}"#);
         let dflash_str = dflash.to_str().expect("utf8");
@@ -3776,7 +3794,7 @@ models:
             sigma: crate::sigma::Request::default(),
         };
 
-        // Inherited global backend: cuda defers to cpu for DSpark.
+        // Inherited global backend: cuda stays allowed for DSpark, vulkan defers to cuda.
         let cfg: config::Config = serde_yaml_ng::from_str(
             r#"
 models:
@@ -3794,16 +3812,27 @@ models:
             Some(&models_dir),
             None,
         )
-        .expect("inherited cuda must defer to cpu for DSpark");
-        assert_eq!(opts["dspark-inherited"].backend, "cpu");
+        .expect("inherited cuda is valid for DSpark");
+        assert_eq!(opts["dspark-inherited"].backend, "cuda");
 
-        // Explicit profile backend: cuda rejects DSpark loudly.
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let (opts, _) = build_model_profiles(
+            &cfg,
+            &make_opts("vulkan"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect("inherited vulkan must defer to cuda for DSpark");
+        assert_eq!(opts["dspark-inherited"].backend, "cuda");
+
+        // Explicit profile backend: vulkan rejects DSpark loudly.
         let cfg: config::Config = serde_yaml_ng::from_str(
             r#"
 models:
   dspark-explicit:
     model: base
-    backend: cuda
+    backend: vulkan
     draft_model: drafters/dspark.mcf
 "#,
         )
@@ -3816,11 +3845,11 @@ models:
             Some(&models_dir),
             None,
         )
-        .expect_err("explicit cuda must reject DSpark");
+        .expect_err("explicit vulkan must reject DSpark");
         assert!(err.contains("models.dspark-explicit"), "{err}");
         assert!(err.contains("DSpark"), "{err}");
-        assert!(err.contains("CPU backend only"), "{err}");
-        assert!(err.contains("backend: cpu"), "{err}");
+        assert!(err.contains("cpu or cuda only"), "{err}");
+        assert!(err.contains("backend: cuda"), "{err}");
 
         // Inherited global backend: cpu defers to cuda for DFlash2.
         let cfg: config::Config = serde_yaml_ng::from_str(

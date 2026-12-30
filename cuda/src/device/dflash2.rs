@@ -19,25 +19,25 @@ use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};
 use super::sidecar::{
     DeviceSidecarDrafter, DraftCodebookPlacement, SidecarCapturedTaps, SidecarCheckpoint,
-    SidecarTapSpec, SidecarTargetCtx,
+    SidecarTapSpec, SidecarTargetCtx, account_buf, account_resident, collect_hidden_tap_refs,
+    collect_kv_vram, load_target_token_row, store_kv_rows,
 };
 use super::{
     BoundedGraphs, DeviceError, DeviceKvType, MmaTerms, Resident, ResidentLayout, TableFormat,
-    WeightCache, branch_scale, gather_embedding_row, graphs_env_enabled, host_embedding_row,
-    require_device_embedding, require_device_weight, shape, unsupported, upload_values,
-    upload_weight,
+    WeightCache, branch_scale, graphs_env_enabled, host_embedding_row, require_device_embedding,
+    require_device_weight, shape, unsupported, upload_values, upload_weight,
 };
 use crate::graph::capture_graph;
 use crate::profile::{Cost, Op, span};
 use crate::sigma::sigma_block_attention_ext_clamped;
 use crate::{
-    Blas, Cuda, CudaError, DFLASH_TOPK_MAX_K, DFLASH_TOPK_MAX_ROWS, DType, DeviceBuffer,
-    DflashSuccessor, GatherWeight, LM_HEAD_SCREEN_BATCH_MAX_ROWS, LM_HEAD_SCREEN_BATCH_MAX_TOPK,
-    LmHeadScreen, PinnedBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n,
-    apply_rope_rows, apply_rope_rows_dev, argmax_into_n, batch_topk_logits, copy_strided_rows,
+    Blas, Cuda, CudaError, DFLASH_TOPK_MAX_K, DFLASH_TOPK_MAX_ROWS, DeviceBuffer, DflashSuccessor,
+    GatherWeight, LM_HEAD_SCREEN_BATCH_MAX_ROWS, LM_HEAD_SCREEN_BATCH_MAX_TOPK, LmHeadScreen,
+    PinnedBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n, apply_rope_rows,
+    apply_rope_rows_dev, argmax_into_n, batch_topk_logits, copy_strided_rows,
     dflash_candidate_score, gather_codebook_rows_bf16, grouped_dynamic_conv2, lm_head_gather_dot,
     lm_head_screen_supported_cols, logit_softcap_n, quant_decode_quantize_x_batch, rmsnorm_rows,
-    scale_f32_in_place_n, silu_mul_n, store_kv_f16_rows, store_kv_q8_rows,
+    scale_f32_in_place_n, silu_mul_n,
 };
 
 /// Maximum target tap rows projected per chunk during `on_target_commit` so
@@ -138,22 +138,6 @@ impl DeviceDFlash2Layer {
         ] {
             account_resident(res, addrs, total);
         }
-    }
-}
-
-fn account_buf(buf: &DeviceBuffer, addrs: &mut HashSet<usize>, total: &mut usize) {
-    if addrs.insert(buf.address()) {
-        *total = total.saturating_add(buf.byte_len());
-    }
-}
-
-fn account_resident(res: &Resident, addrs: &mut HashSet<usize>, total: &mut usize) {
-    account_buf(&res.buffers.primary, addrs, total);
-    if let Some(scales) = &res.buffers.scales {
-        account_buf(scales, addrs, total);
-    }
-    if let Some(sub) = &res.buffers.sub_scales {
-        account_buf(sub, addrs, total);
     }
 }
 
@@ -571,37 +555,6 @@ fn dot_host_bf16_row(mat: &Mat, row: usize, q_vec: &[f32], name: &str) -> Result
     Ok(acc)
 }
 
-fn collect_kv_vram(kv: &[DeviceKvStorage], addrs: &mut HashSet<usize>, total: &mut usize) {
-    for storage in kv {
-        match storage {
-            DeviceKvStorage::F16 { k, v } => {
-                account_buf(k, addrs, total);
-                account_buf(v, addrs, total);
-            }
-            DeviceKvStorage::Q8 {
-                k,
-                k_scales,
-                v,
-                v_scales,
-                ..
-            }
-            | DeviceKvStorage::Fp4 {
-                k,
-                k_scales,
-                v,
-                v_scales,
-                ..
-            } => {
-                account_buf(k, addrs, total);
-                account_buf(k_scales, addrs, total);
-                account_buf(v, addrs, total);
-                account_buf(v_scales, addrs, total);
-            }
-            DeviceKvStorage::Specache(_) => {}
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct DFlash2GraphKey {
     b: usize,
@@ -968,45 +921,13 @@ impl DeviceDFlash2 {
         taps: &'a SidecarCapturedTaps<'_>,
         target_hidden: usize,
     ) -> Result<Vec<&'a DeviceBuffer>, DeviceError> {
-        if target_hidden != self.hidden {
-            return Err(shape(
-                "dflash2.taps",
-                format!(
-                    "target_hidden {target_hidden} does not match drafter hidden {}",
-                    self.hidden
-                ),
-            ));
-        }
-        let need = taps
-            .seq_len
-            .checked_mul(target_hidden)
-            .ok_or_else(|| shape("dflash2.taps", "tap element count overflows usize"))?;
-        let mut out = Vec::with_capacity(self.target_layer_ids.len());
-        for &layer_id in &self.target_layer_ids {
-            let buf = taps
-                .hidden_taps
-                .iter()
-                .find(|(id, _)| *id == layer_id)
-                .map(|(_, buf)| buf)
-                .ok_or_else(|| {
-                    shape(
-                        "dflash2.taps",
-                        format!("missing target hidden tap for layer {layer_id}"),
-                    )
-                })?;
-            if buf.dtype() != DType::F32 || buf.len() < need {
-                return Err(shape(
-                    "dflash2.taps",
-                    format!(
-                        "layer {layer_id} tap has {:?} len {}, need F32 len >= {need}",
-                        buf.dtype(),
-                        buf.len()
-                    ),
-                ));
-            }
-            out.push(buf);
-        }
-        Ok(out)
+        collect_hidden_tap_refs(
+            "dflash2.taps",
+            &self.target_layer_ids,
+            self.hidden,
+            taps,
+            target_hidden,
+        )
     }
 
     fn commit_tap_buffers(
@@ -1127,48 +1048,17 @@ impl DeviceDFlash2 {
                         chunk_len,
                     )?;
 
-                    match &mut self.kv[layer_idx] {
-                        DeviceKvStorage::F16 { k, v } => {
-                            store_kv_f16_rows(
-                                ctx.cuda,
-                                k,
-                                v,
-                                &self.scratch.k_ctx_norm,
-                                &self.scratch.v_ctx,
-                                chunk_pos,
-                                0,
-                                chunk_len,
-                                self.kv_dim,
-                                self.cache_len,
-                            )?;
-                        }
-                        DeviceKvStorage::Q8 {
-                            k,
-                            k_scales,
-                            v,
-                            v_scales,
-                            blocks_per_row,
-                        } => {
-                            store_kv_q8_rows(
-                                ctx.cuda,
-                                k,
-                                k_scales,
-                                v,
-                                v_scales,
-                                &self.scratch.k_ctx_norm,
-                                &self.scratch.v_ctx,
-                                chunk_pos,
-                                0,
-                                chunk_len,
-                                self.kv_dim,
-                                *blocks_per_row,
-                                self.cache_len,
-                            )?;
-                        }
-                        DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
-                            return Err(unsupported("DFlash2 draft KV supports F16 and Q8"));
-                        }
-                    }
+                    store_kv_rows(
+                        ctx.cuda,
+                        "DFlash2",
+                        &mut self.kv[layer_idx],
+                        &self.scratch.k_ctx_norm,
+                        &self.scratch.v_ctx,
+                        chunk_pos,
+                        chunk_len,
+                        self.kv_dim,
+                        self.cache_len,
+                    )?;
                 }
             }
 
@@ -1190,63 +1080,16 @@ impl DeviceDFlash2 {
         token: u32,
         emb_scale: f32,
     ) -> Result<(), DeviceError> {
-        let scale = emb_scale * ctx.mu_p_scale;
-        if self.embed_tokens.is_none()
-            && let Some(enorm) = ctx.embedding_norm
-        {
-            if let Some(table) = ctx.resident_embedding {
-                gather_embedding_row(
-                    ctx.cuda,
-                    table,
-                    token as usize,
-                    &mut self.scratch.h_row0_tmp,
-                    1.0,
-                    1.0,
-                )?;
-            } else {
-                host_embedding_row(ctx.embedding, token, &mut self.host_embed_row)?;
-                self.scratch
-                    .h_row0_tmp
-                    .upload_f32_at(ctx.cuda, 0, &self.host_embed_row)?;
-            }
-            rmsnorm_rows(
-                ctx.cuda,
-                &mut self.scratch.h_row0,
-                &self.scratch.h_row0_tmp,
-                enorm,
-                ctx.rms_epsilon,
-                self.hidden,
-                1,
-            )?;
-            if scale != 1.0 {
-                scale_f32_in_place_n(ctx.cuda, &mut self.scratch.h_row0, scale, self.hidden)?;
-            }
-            return Ok(());
-        }
-        if self.embed_tokens.is_none()
-            && let Some(table) = ctx.resident_embedding
-        {
-            gather_embedding_row(
-                ctx.cuda,
-                table,
-                token as usize,
-                &mut self.scratch.h_row0,
-                emb_scale,
-                ctx.mu_p_scale,
-            )?;
-            return Ok(());
-        }
-        let table = self.embed_tokens.as_ref().unwrap_or(ctx.embedding);
-        host_embedding_row(table, token, &mut self.host_embed_row)?;
-        if scale != 1.0 {
-            for v in &mut self.host_embed_row {
-                *v *= scale;
-            }
-        }
-        self.scratch
-            .h_row0
-            .upload_f32_at(ctx.cuda, 0, &self.host_embed_row)?;
-        Ok(())
+        load_target_token_row(
+            ctx,
+            self.embed_tokens.as_ref(),
+            token,
+            emb_scale,
+            self.hidden,
+            &mut self.scratch.h_row0_tmp,
+            &mut self.scratch.h_row0,
+            &mut self.host_embed_row,
+        )
     }
 
     fn run_block_layers(
