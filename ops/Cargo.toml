@@ -1,9 +1,9 @@
 [package]
 name = "mantle-ops"
 description = "Elementwise and reduction ops"
-version = "1.7.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
 jpeg-decoder = { version = "0.3", default-features = false }

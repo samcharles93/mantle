@@ -483,7 +483,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let provenance = Provenance {
         source_repo: opts.source_repo.clone(),
         source_revision: opts.source_rev.clone(),
-        tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+        tool: Some(format!("mantle {}", mantle_app::VERSION)),
         operation: Some("pack".to_string()),
         quant_method: None,
         chat_template_sha256,

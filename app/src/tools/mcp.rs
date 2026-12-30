@@ -377,7 +377,7 @@ impl McpClient {
             "capabilities": {},
             "clientInfo": {
                 "name": "mantle",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::VERSION,
             }
         });
         let _resp = send_request(

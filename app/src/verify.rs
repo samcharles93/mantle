@@ -390,7 +390,7 @@ pub fn run_sign(mut args: SignArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(Provenance {
             source_repo: args.source_repo,
             source_revision: args.source_rev,
-            tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+            tool: Some(format!("mantle {}", mantle_app::VERSION)),
             operation: Some("sign".to_string()),
             ..Provenance::default()
         })

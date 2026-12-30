@@ -73,13 +73,15 @@ and `mantle config set`:
 | `MANTLE_AUTO_QSA_SPECACHE` | `1` (enabled) | Set to `0`/`false` to disable automatic SpeCache tiering for long-context QSA KV. |
 | `MANTLE_ENGRAM_VRAM_MB` | auto | VRAM budget in MiB for n-gram PLE row caching (`0`/`false`/`off` disables). When unset, auto-sizes up to 64 MiB leaving 512 MiB free (8 MiB compact tier at 192–512 MiB free, 4 MiB minimal tier at 96–192 MiB free). |
 
-### Build-time variables (`cuda/build.rs`)
+### Build-time variables (`app/build.rs`, `cuda/build.rs`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `MANTLE_VERSION` | `v<commit-count>` (`dev` if shallow/untagged) | Overrides the version string embedded by `app/build.rs` (shown by `mantle --version`, `mantle version`, `mantle compare`, and MCF provenance). |
+| `MANTLE_COMMIT` | short git SHA | Optional commit hash override shown by `mantle version` and `mantle compare`. |
+| `MANTLE_BUILD_TIME` | unset | Optional build timestamp shown by `mantle version`. |
 | `MANTLE_CUDA_ARCH` | detected / default | Target SM architecture(s) or `all` for multi-architecture fatbins. |
 | `MANTLE_CUDA_HOST_COMPILER` | auto | Explicit host C++ compiler (`g++-N`) passed to `nvcc`. |
-| `MANTLE_COMMIT` / `MANTLE_BUILD_TIME` | unset | Optional build metadata shown by `mantle show` and `mantle compare`. |
 
 ### Test corpus variables
 

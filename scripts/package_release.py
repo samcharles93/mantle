@@ -2,7 +2,7 @@
 """Build, verify, and archive release binaries for Mantle.
 
 Subcommands:
-  verify-tag  Check that a release tag matches the workspace and CUDA crate versions.
+  verify-tag  Check that a `vN` release tag matches HEAD's git commit count.
   package     Build `mantle` with the `dist` profile, bundle CUDA libs when requested,
               verify runtime linkage and `--version`, and write a `.tar.gz` or `.zip`.
   checksums   Generate a deterministic `SHA256SUMS` manifest for archives in a directory.
@@ -11,6 +11,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import os
 import re
@@ -26,52 +27,60 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CUDA_BUNDLE_PREFIXES = ("libcudart.so.", "libcublas.so.", "libcublasLt.so.")
 CUDA_LINK_FLAGS = "-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/lib"
+TAG_RE = re.compile(r"^v([1-9][0-9]*)(-[0-9A-Za-z.-]+)?$")
 
 
-def read_manifest_version(manifest: Path, section: str) -> str:
-    text = manifest.read_text(encoding="utf-8")
-    in_section = False
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("["):
-            in_section = line == f"[{section}]"
-            continue
-        if in_section:
-            match = re.match(r'^version\s*=\s*"([^"]+)"$', line)
-            if match:
-                return match.group(1)
-    raise SystemExit(f"could not find version under [{section}] in {manifest}")
+def parse_release_tag(tag: str) -> tuple[int, str | None]:
+    match = TAG_RE.fullmatch(tag)
+    if not match:
+        raise ValueError(
+            f"invalid release tag {tag!r}: expected vN or vN-prerelease (for example v1232)"
+        )
+    return int(match.group(1)), match.group(2)
 
 
-def workspace_version() -> str:
-    return read_manifest_version(ROOT / "Cargo.toml", "workspace.package")
+def git_commit_count() -> int:
+    shallow = run_checked(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        capture=True,
+    ).stdout.strip()
+    if shallow == "true":
+        raise SystemExit(
+            "cannot verify commit count in a shallow clone; fetch full history first"
+        )
+    out = run_checked(["git", "rev-list", "--count", "HEAD"], capture=True).stdout.strip()
+    return int(out)
+
+
+def git_short_commit() -> str | None:
+    result = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    commit = result.stdout.strip()
+    return commit or None
 
 
 def cmd_verify_tag(args: argparse.Namespace) -> int:
     tag = args.tag.strip()
-    if not tag.startswith("v") or len(tag) < 2:
-        print(f"release tag must start with 'v' (got {tag!r})", file=sys.stderr)
+    try:
+        expected_count, _ = parse_release_tag(tag)
+    except ValueError as err:
+        print(err, file=sys.stderr)
         return 1
-    expected = tag[1:]
-    ws_ver = workspace_version()
-    cuda_ver = read_manifest_version(ROOT / "cuda" / "Cargo.toml", "package")
-    if ws_ver != expected:
+    actual_count = git_commit_count()
+    if actual_count != expected_count:
         print(
-            f"tag {tag} expects Cargo.toml [workspace.package] version = {expected!r}, "
-            f"found {ws_ver!r}",
+            f"tag {tag} expects HEAD commit count {expected_count}, "
+            f"found {actual_count}",
             file=sys.stderr,
         )
         return 1
-    if cuda_ver != expected:
-        print(
-            f"tag {tag} expects cuda/Cargo.toml [package] version = {expected!r}, "
-            f"found {cuda_ver!r}",
-            file=sys.stderr,
-        )
-        return 1
-    print(f"tag {tag} matches Cargo.toml and cuda/Cargo.toml ({ws_ver})")
+    print(f"tag {tag} matches HEAD commit count ({actual_count})")
     return 0
 
 
@@ -224,14 +233,15 @@ def verify_linux_cuda_bundle(stage_dir: Path, bundled_sonames: list[str]) -> Non
             )
 
 
-def verify_staged_binary(stage_dir: Path, exe_name: str, expected_version: str) -> None:
+def verify_staged_binary(stage_dir: Path, exe_name: str, expected_tag: str) -> None:
     clean_env = os.environ.copy()
     clean_env.pop("LD_LIBRARY_PATH", None)
     result = run_checked([str(stage_dir / exe_name), "--version"], env=clean_env, capture=True)
     version_out = result.stdout.strip()
-    if expected_version not in version_out:
+    expected_output = f"mantle {expected_tag}"
+    if version_out != expected_output:
         raise SystemExit(
-            f"`{exe_name} --version` printed {version_out!r}, expected {expected_version!r}"
+            f"`{exe_name} --version` printed {version_out!r}, expected {expected_output!r}"
         )
     print(f"verified: {version_out}")
 
@@ -263,11 +273,10 @@ def cmd_package(args: argparse.Namespace) -> int:
     if variant == "cuda" and "linux" not in target:
         raise SystemExit(f"CUDA release packaging is only supported for Linux targets (got {target})")
 
-    expected_version = workspace_version()
-    if tag.startswith("v") and tag[1:] != expected_version:
-        raise SystemExit(
-            f"tag {tag} does not match workspace version {expected_version}"
-        )
+    try:
+        parse_release_tag(tag)
+    except ValueError as err:
+        raise SystemExit(str(err)) from err
 
     if not args.skip_build:
         cmd = [
@@ -282,6 +291,13 @@ def cmd_package(args: argparse.Namespace) -> int:
             target,
         ]
         env = os.environ.copy()
+        env["MANTLE_VERSION"] = tag
+        if commit := git_short_commit():
+            env.setdefault("MANTLE_COMMIT", commit)
+        env.setdefault(
+            "MANTLE_BUILD_TIME",
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
         if variant == "cuda":
             cmd.extend(["--features", "cuda"])
             env["MANTLE_CUDA_ARCH"] = args.cuda_arch
@@ -320,7 +336,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             bundled = bundle_cuda_libs(bin_path, stage_dir)
             verify_linux_cuda_bundle(stage_dir, bundled)
 
-        verify_staged_binary(stage_dir, exe_name, expected_version)
+        verify_staged_binary(stage_dir, exe_name, tag)
 
         if is_windows:
             write_zip(stage_dir, archive_path)
@@ -362,12 +378,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_verify = sub.add_parser("verify-tag", help="check tag matches Cargo.toml versions")
-    p_verify.add_argument("--tag", required=True, help="release tag (e.g. v1.3.0)")
+    p_verify = sub.add_parser("verify-tag", help="check tag matches HEAD commit count")
+    p_verify.add_argument("--tag", required=True, help="release tag (e.g. v1232)")
     p_verify.set_defaults(func=cmd_verify_tag)
 
     p_pkg = sub.add_parser("package", help="build, verify, and archive a release binary")
-    p_pkg.add_argument("--tag", required=True, help="release tag (e.g. v1.3.0)")
+    p_pkg.add_argument("--tag", required=True, help="release tag (e.g. v1232)")
     p_pkg.add_argument("--target", required=True, help="Rust target triple")
     p_pkg.add_argument("--variant", choices=("cpu", "cuda"), default="cpu")
     p_pkg.add_argument("--out-dir", default="dist", help="output directory for the archive")

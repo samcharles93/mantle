@@ -1,9 +1,9 @@
 [package]
 name = "mantle-model"
 description = "Mantle HF config parsing, architecture specs and load-time RoPE tables"
-version = "1.7.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
 
 [features]

@@ -1565,7 +1565,10 @@ fn help_hides_engine_tools_until_all_help_is_requested() {
     assert!(!text.contains("Rank-3 expert stacks are coded without it"));
     let version = run_mantle(&["-v"], &[]);
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("mantle"));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("mantle {}", mantle_app::VERSION)
+    );
 }
 
 #[test]

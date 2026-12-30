@@ -956,8 +956,8 @@ fn ref_cache_path(
     // manifest left in place after a weight edit, cannot identify the model.
     let key = serde_json::to_vec(&(
         REF_CACHE_MAGIC,
-        env!("CARGO_PKG_VERSION"),
-        option_env!("MANTLE_COMMIT"),
+        mantle_app::VERSION,
+        mantle_app::COMMIT,
         std::env::consts::ARCH,
         backend,
         format!("{:?}", load_options()),

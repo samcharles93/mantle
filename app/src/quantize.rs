@@ -2570,7 +2570,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
         source_revision: prior_provenance
             .as_ref()
             .and_then(|p| p.source_revision.clone()),
-        tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+        tool: Some(format!("mantle {}", mantle_app::VERSION)),
         operation: Some("quantize".to_string()),
         quant_method: Some(opts.provenance_method.clone()),
         chat_template_sha256,

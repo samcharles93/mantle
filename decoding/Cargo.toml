@@ -1,9 +1,9 @@
 [package]
 name = "mantle-decoding"
 description = "Token sampler and reasoning splitter"
-version = "1.7.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 
 [dependencies]

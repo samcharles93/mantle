@@ -74,7 +74,7 @@ Run `mantle --help --all` (or `--help-all`) to show hidden engine tools and expe
 #[derive(Parser, Debug)]
 #[command(
     name = "mantle",
-    version,
+    version = mantle_app::VERSION,
     disable_version_flag = true,
     about = "Run language models from MCF files",
     after_help = ENGINE_TOOLS
@@ -3794,6 +3794,10 @@ for line in sys.stdin:
         for flag in ["-v", "--version"] {
             let err = Cli::try_parse_from(["mantle", flag]).expect_err("version exits");
             assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(
+                err.to_string().trim(),
+                format!("mantle {}", mantle_app::VERSION)
+            );
         }
         let err = Cli::try_parse_from(["mantle", "-V"]).expect_err("-V removed");
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);

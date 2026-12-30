@@ -1,9 +1,9 @@
 [package]
 name = "mantle-audio"
 description = "LFM3-Omni audio front end: WAV, FFT, STFT and Slaney mel"
-version = "1.7.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 # Runtime dependencies: none. The DSP is hand-written.
 [dependencies]

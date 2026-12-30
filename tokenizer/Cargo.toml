@@ -1,9 +1,9 @@
 [package]
 name = "mantle-tokenizer"
 description = "BPE tokenizer for Mantle"
-version = "1.7.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [features]
 # Model-corpus tokenizer parity tests (needs /work/models).

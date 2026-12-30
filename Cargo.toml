@@ -4,7 +4,8 @@ exclude = ["cuda", "vulkan"]
 members = ["app", "audio", "decoding", "engine", "kernels", "mcf", "model", "ops", "testkit", "tokenizer"]
 
 [workspace.package]
-version = "1.7.0"
+# Release versions are commit-count tags (vN) stamped by app/build.rs; Cargo manifests stay at 0.0.0.
+version = "0.0.0"
 edition = "2024"
 license = "MIT"
 

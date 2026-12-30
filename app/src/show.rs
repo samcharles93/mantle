@@ -177,8 +177,8 @@ fn render_families(
 
 /// `mantle version`.
 pub fn run_version() {
-    println!("version:    {}", env!("CARGO_PKG_VERSION"));
-    if let Some(commit) = option_env!("MANTLE_COMMIT").filter(|c| !c.is_empty()) {
+    println!("version:    {}", mantle_app::VERSION);
+    if let Some(commit) = mantle_app::COMMIT {
         println!("commit:     {commit}");
     }
     if let Some(built) = option_env!("MANTLE_BUILD_TIME").filter(|t| !t.is_empty()) {
