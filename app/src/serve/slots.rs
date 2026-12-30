@@ -1270,6 +1270,20 @@ fn batch_output_limit(
     Ok((limit, capped))
 }
 
+impl LoadedSession {
+    fn apply_lookup_index(&mut self, index: Option<&Arc<mantle_engine::lookup::LookupIndex>>) {
+        if let Some(idx) = index {
+            self.loaded.turns.set_lookup_index(Some(Arc::clone(idx)));
+            self.has_dynamic_lookup = true;
+        } else if self.has_dynamic_lookup {
+            self.loaded
+                .turns
+                .set_lookup_index(self.default_lookup_index.clone());
+            self.has_dynamic_lookup = false;
+        }
+    }
+}
+
 impl SlotSession for LoadedSession {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -1327,15 +1341,7 @@ impl SlotSession for LoadedSession {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> Result<GenerateOutcome, ApiError> {
-        if let Some(ref idx) = job.lookup_index {
-            self.loaded.turns.set_lookup_index(Some(Arc::clone(idx)));
-            self.has_dynamic_lookup = true;
-        } else if self.has_dynamic_lookup {
-            self.loaded
-                .turns
-                .set_lookup_index(self.default_lookup_index.clone());
-            self.has_dynamic_lookup = false;
-        }
+        self.apply_lookup_index(job.lookup_index.as_ref());
         let mut rendered = render_job(&self.loaded, job)?;
         #[cfg(feature = "cuda")]
         if job.media.is_empty()
@@ -1425,6 +1431,8 @@ impl SlotSession for LoadedSession {
         let mut isolated = initial.len() != 1;
         if isolated {
             self.loaded.turns.reset();
+        } else if !initial[0].cancel.load(Ordering::Relaxed) {
+            self.apply_lookup_index(initial[0].job.lookup_index.as_ref());
         }
 
         let admit_one = |loaded: &mut Loaded,
@@ -4217,6 +4225,143 @@ pub(crate) mod tests {
         );
         assert_eq!(looked.text, plain.text);
         assert_eq!(looked.output_tokens, plain.output_tokens);
+    }
+
+    #[test]
+    fn execute_generate_batch_applies_and_resets_per_request_lookup_index() {
+        if reexec_without_batch_env() {
+            return;
+        }
+        let run_one = |session: &mut LoadedSession, job: GenerateJob| {
+            let capacity = session.batch_capacity();
+            let (tx, mut rx) = tokio_mpsc::channel(1024);
+            session.execute_generate_batch(
+                vec![BatchGenerateRequest {
+                    job,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    tx,
+                }],
+                capacity,
+                &mut |_| None,
+            );
+            let mut out = None;
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    StreamEvent::Done(o) => out = Some(o),
+                    StreamEvent::Error(err) => panic!("stream error: {err:?}"),
+                    _ => {}
+                }
+            }
+            out.expect("missing Done")
+        };
+
+        let mut base_job = make_job("aaaa");
+        base_job.max_output_tokens = Some(16);
+
+        let mut plain_session =
+            load_tiny_fixture("tiny", &tiny_path(), &stub_opts(), None).expect("load plain");
+        let plain = run_one(&mut plain_session, base_job.clone());
+        let mut seeded = mantle_engine::lookup::LookupIndex::new();
+        seeded.add_tokens(plain_session.context_tokens());
+        let seeded = Arc::new(seeded);
+
+        let mut lookup_opts = stub_opts();
+        lookup_opts.lookup = 4;
+
+        // Measure prompt self-lookup rounds with no workspace index so the
+        // assertions separate workspace-index drafting from prompt self-lookup.
+        let mut baseline_session =
+            load_tiny_fixture("tiny", &tiny_path(), &lookup_opts, None).expect("load baseline");
+        let _ = run_one(&mut baseline_session, base_job.clone());
+        let baseline_no_index_rounds = baseline_session.lookup_rounds();
+
+        let mut session =
+            load_tiny_fixture("tiny", &tiny_path(), &lookup_opts, None).expect("load lookup");
+
+        // Applying a per-request index on a solitary batch request activates lookup drafting.
+        let mut with_idx = base_job.clone();
+        with_idx.lookup_index = Some(Arc::clone(&seeded));
+        let out_with = run_one(&mut session, with_idx);
+        let rounds_after_dynamic = session.lookup_rounds();
+        assert!(
+            rounds_after_dynamic > baseline_no_index_rounds,
+            "expected per-request lookup_index to trigger drafting beyond prompt self-lookup ({rounds_after_dynamic} <= {baseline_no_index_rounds})"
+        );
+        assert!(session.has_dynamic_lookup);
+        assert_eq!(out_with.text, plain.text);
+        assert_eq!(out_with.output_tokens, plain.output_tokens);
+
+        // Multi-request batches do not mutate dynamic lookup state.
+        let mut batch_job = base_job.clone();
+        batch_job.lookup_index = Some(Arc::new(mantle_engine::lookup::LookupIndex::new()));
+        let capacity = session.batch_capacity();
+        let (tx1, mut rx1) = tokio_mpsc::channel(1024);
+        let (tx2, mut rx2) = tokio_mpsc::channel(1024);
+        session.execute_generate_batch(
+            vec![
+                BatchGenerateRequest {
+                    job: batch_job,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    tx: tx1,
+                },
+                BatchGenerateRequest {
+                    job: make_job("bbbb"),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    tx: tx2,
+                },
+            ],
+            capacity,
+            &mut |_| None,
+        );
+        while let Ok(ev) = rx1.try_recv() {
+            assert!(!matches!(ev, StreamEvent::Error(_)));
+        }
+        while let Ok(ev) = rx2.try_recv() {
+            assert!(!matches!(ev, StreamEvent::Error(_)));
+        }
+        assert!(
+            session.has_dynamic_lookup,
+            "multi-request batch must not clear lookup state"
+        );
+
+        // A subsequent solitary request without lookup_index resets back to the default (None).
+        let out_reset = run_one(&mut session, base_job.clone());
+        let reset_delta = session.lookup_rounds() - rounds_after_dynamic;
+        assert!(!session.has_dynamic_lookup);
+        assert_eq!(
+            reset_delta, baseline_no_index_rounds,
+            "stale dynamic lookup_index must not leak into subsequent solitary requests"
+        );
+        assert_eq!(out_reset.text, plain.text);
+        assert_eq!(out_reset.output_tokens, plain.output_tokens);
+
+        // When a default_lookup_index is configured, a per-request empty index overrides it
+        // and a subsequent request with None restores the default index. Use a fresh session
+        // so adaptive prompt-lookup floor state from the checks above cannot skew the delta.
+        let mut override_session = load_tiny_fixture(
+            "tiny",
+            &tiny_path(),
+            &lookup_opts,
+            Some(Arc::clone(&seeded)),
+        )
+        .expect("load override session");
+        override_session.default_lookup_index = Some(Arc::clone(&seeded));
+        let mut with_empty = base_job.clone();
+        with_empty.lookup_index = Some(Arc::new(mantle_engine::lookup::LookupIndex::new()));
+        let _ = run_one(&mut override_session, with_empty);
+        let override_rounds = override_session.lookup_rounds();
+        assert!(override_session.has_dynamic_lookup);
+        assert_eq!(
+            override_rounds, baseline_no_index_rounds,
+            "empty per-request lookup_index should override the default index"
+        );
+        let _ = run_one(&mut override_session, base_job);
+        let restore_delta = override_session.lookup_rounds() - override_rounds;
+        assert!(!override_session.has_dynamic_lookup);
+        assert!(
+            restore_delta > baseline_no_index_rounds,
+            "solitary request without lookup_index should restore default_lookup_index ({restore_delta} <= {baseline_no_index_rounds})"
+        );
     }
 
     #[test]
