@@ -1480,6 +1480,20 @@ impl DeviceModel {
         Ok(())
     }
 
+    /// Sets the sampling-time confidence override (`0.0` disables scoring for
+    /// lossless parity) on an attached sidecar drafter.
+    pub fn set_sidecar_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(unsupported(format!(
+                "draft confidence {confidence} outside [0, 1]"
+            )));
+        }
+        let Some(sidecar) = self.sidecar.as_deref_mut() else {
+            return Err(unsupported("no sidecar drafter attached"));
+        };
+        sidecar.set_confidence(confidence)
+    }
+
     /// Toggle MTP speculative decoding at runtime (no-op if not loaded with `mtp`).
     pub fn set_mtp_enabled(&mut self, enabled: bool) {
         if let Some(mtp) = self.mtp.as_deref_mut() {

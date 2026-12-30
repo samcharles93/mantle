@@ -300,7 +300,7 @@ struct DraftBlockOutput {
     markov_dur: Duration,
 }
 
-fn should_stop_before_markov(
+pub fn should_stop_before_markov(
     policy: AdaptiveDraft,
     slot: usize,
     has_conf: bool,
@@ -317,7 +317,12 @@ fn should_stop_before_markov(
     }
 }
 
-fn should_stop_after_logits(policy: AdaptiveDraft, slot: usize, margin: f32, prob: f32) -> bool {
+pub fn should_stop_after_logits(
+    policy: AdaptiveDraft,
+    slot: usize,
+    margin: f32,
+    prob: f32,
+) -> bool {
     if slot < policy.min_tokens {
         return false;
     }
@@ -328,7 +333,7 @@ fn should_stop_after_logits(policy: AdaptiveDraft, slot: usize, margin: f32, pro
     }
 }
 
-fn next_adaptive_block_len(
+pub fn next_adaptive_block_len(
     block_n: usize,
     actual_n: usize,
     accepted: usize,
@@ -1395,17 +1400,7 @@ pub fn load_draft(
     expect_shape(&markov_w1, vocab, rank)?;
     let markov_w2 = loader::load_mat(draft_model, "markov_head.markov_w2.weight", false, opts)?;
     expect_shape(&markov_w2, vocab, rank)?;
-    let mut conf_w = Vec::new();
-    let mut conf_b = 0.0f32;
-    if config.enable_confidence_head {
-        let weight = loader::load_mat(draft_model, "confidence_head.proj.weight", false, opts)?;
-        expect_shape(&weight, 1, hidden + rank)?;
-        conf_w = vec![0.0f32; hidden + rank];
-        forward::embed_row(&weight, 0, &mut conf_w)?;
-        let bias = loader::load_vec(draft_model, "confidence_head.proj.bias")?;
-        expect_len(&bias, 1)?;
-        conf_b = bias.values[0];
-    }
+    let (conf_w, conf_b) = load_confidence_head(draft_model, config, opts)?;
 
     let mut decoder = ForwardModel::new(decoder_instance)?;
     if let Some(reason) = prefill::block_non_causal_ineligible(&decoder, config.block_size as usize)
@@ -1484,15 +1479,36 @@ pub struct DSparkLayerWeights {
     pub down_proj: Weight,
 }
 
+fn load_confidence_head(
+    draft_model: &ModelFile,
+    config: &DSparkConfig,
+    opts: &LoadOptions,
+) -> Result<(Vec<f32>, f32), DSparkError> {
+    if !config.enable_confidence_head {
+        return Ok((Vec::new(), 0.0));
+    }
+    let hidden = config.hidden_size as usize;
+    let rank = config.markov_rank as usize;
+    let weight = loader::load_mat(draft_model, "confidence_head.proj.weight", false, opts)?;
+    expect_shape(&weight, 1, hidden + rank)?;
+    let mut conf_w = vec![0.0f32; hidden + rank];
+    forward::embed_row(&weight, 0, &mut conf_w)?;
+    let bias = loader::load_vec(draft_model, "confidence_head.proj.bias")?;
+    expect_len(&bias, 1)?;
+    Ok((conf_w, bias.values[0]))
+}
+
 /// Raw DSpark weights loaded directly from the draft MCF container for
-/// non-CPU backends. Confidence-head tensors are intentionally omitted until
-/// adaptive truncation is wired.
+/// non-CPU backends. The single confidence-head row and bias are dequantised
+/// to `f32` at load time when `config.enable_confidence_head` is set.
 pub struct DSparkWeights {
     pub fc: Weight,
     pub hidden_norm: LoadedVec,
     pub norm: LoadedVec,
     pub markov_w1: Weight,
     pub markov_w2: Weight,
+    pub conf_w: Vec<f32>,
+    pub conf_b: f32,
     pub layers: Vec<DSparkLayerWeights>,
 }
 
@@ -1513,7 +1529,8 @@ fn load_norm_candidate(
 }
 
 /// Loads and validates DSpark weights (projector, Qwen3 decoder layers, final
-/// norm, and Markov head) without constructing a CPU [`ForwardModel`].
+/// norm, Markov head, and optional confidence head) without constructing a CPU
+/// [`ForwardModel`].
 pub fn load_dspark_weights(
     draft_model: &ModelFile,
     config: &DSparkConfig,
@@ -1541,6 +1558,7 @@ pub fn load_dspark_weights(
     expect_shape(&markov_w1, vocab, rank)?;
     let markov_w2 = loader::load_mat(draft_model, "markov_head.markov_w2.weight", false, opts)?;
     expect_shape(&markov_w2, vocab, rank)?;
+    let (conf_w, conf_b) = load_confidence_head(draft_model, config, opts)?;
 
     let mut layers = Vec::with_capacity(num_layers);
     for index in 0..num_layers {
@@ -1648,6 +1666,8 @@ pub fn load_dspark_weights(
         norm,
         markov_w1,
         markov_w2,
+        conf_w,
+        conf_b,
         layers,
     })
 }

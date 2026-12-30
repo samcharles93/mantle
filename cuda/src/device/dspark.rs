@@ -1,19 +1,21 @@
-//! CUDA device implementation of the DSpark speculative drafter (greedy,
-//! fixed-length, non-adaptive MVP using existing CUDA kernels only).
+//! CUDA device implementation of the DSpark speculative drafter.
 //!
 //! Keeps the Qwen3 draft decoder stack, tap projector (`fc` + `hidden_norm`),
-//! final `norm`, and `markov_w2` resident on GPU with a linear (non-ring) F16/Q8
-//! KV cache sized to the paired target's fitted `max_context`. `markov_w1` lives
-//! on GPU when gatherable and VRAM allows, falling back to host row lookups.
+//! final `norm`, `markov_w2`, and optional dequantised confidence head row
+//! resident on GPU with a linear (non-ring) F16/Q8 KV cache sized to the paired
+//! target's fitted `max_context`. `markov_w1` lives on GPU when gatherable and
+//! VRAM allows, falling back to host row lookups.
 //!
-//! Confidence-head scoring / adaptive truncation and CUDA graph replay are
-//! deferred to subsequent milestones: `run_block_layers` and
-//! `markov_step_into_row` are kept cleanly separated so both drop in without
-//! rewriting tap injection or KV management.
+//! Non-adaptive greedy drafting skips per-slot confidence scoring and D2H
+//! stat copies so `run_block_layers` and the Markov loop stay ready for CUDA
+//! graph capture.
 
 use std::collections::{HashMap, HashSet};
 
-use mantle_engine::dspark::{DSparkConfig, DSparkLayerWeights, DSparkWeights};
+use mantle_engine::dspark::{
+    AdaptiveCriterion, AdaptiveDraft, DSparkConfig, DSparkLayerWeights, DSparkWeights,
+    next_adaptive_block_len, should_stop_after_logits, should_stop_before_markov,
+};
 use mantle_engine::runtime::Weight;
 
 use super::kv_cache::{DeviceKvStorage, allocate_kv_storage};
@@ -29,12 +31,15 @@ use super::{
     gather_embedding_row, host_embedding_row, matvec_selected, require_device_weight, shape,
     unsupported, upload_values, upload_weight,
 };
+use crate::dspark_ops::{
+    DsparkArgmaxScratch, dspark_add_bias_argmax_stats_f32, dspark_confidence_logit_f32,
+};
 use crate::profile::{Cost, Op, span};
 use crate::sigma::sigma_block_attention_ext_clamped;
 use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n,
-    apply_rope_rows, argmax_into_n, copy_strided_rows, logit_softcap_n, rmsnorm_rows,
-    scale_f32_in_place_n, silu_mul_n,
+    apply_rope_rows, copy_strided_rows, logit_softcap_n, rmsnorm_rows, scale_f32_in_place_n,
+    silu_mul_n,
 };
 
 /// Maximum target tap rows projected per chunk during `on_target_commit`.
@@ -159,6 +164,10 @@ struct DSparkScratch {
     markov_row: DeviceBuffer,
     markov_bias: DeviceBuffer,
     argmax_idx: DeviceBuffer,
+    conf_out: DeviceBuffer,
+    stat_margin: DeviceBuffer,
+    stat_prob: DeviceBuffer,
+    argmax_scratch: DsparkArgmaxScratch,
     matvec_bf16: DeviceBuffer,
     matvec_xq: DeviceBuffer,
     matvec_xsc: DeviceBuffer,
@@ -234,6 +243,10 @@ impl DSparkScratch {
             markov_row: cuda.alloc_f32(rank)?,
             markov_bias: cuda.alloc_f32(vocab)?,
             argmax_idx: cuda.alloc_i32(1)?,
+            conf_out: cuda.alloc_f32(1)?,
+            stat_margin: cuda.alloc_f32(1)?,
+            stat_prob: cuda.alloc_f32(1)?,
+            argmax_scratch: DsparkArgmaxScratch::new(cuda)?,
             matvec_bf16: cuda.alloc_bf16(rank)?,
             matvec_xq: cuda.alloc_i8(rank_blocks * 32)?,
             matvec_xsc: cuda.alloc_f32(rank_blocks)?,
@@ -268,6 +281,13 @@ impl DSparkScratch {
             &self.markov_row,
             &self.markov_bias,
             &self.argmax_idx,
+            &self.conf_out,
+            &self.stat_margin,
+            &self.stat_prob,
+            &self.argmax_scratch.partial_v,
+            &self.argmax_scratch.partial_i,
+            &self.argmax_scratch.partial_second,
+            &self.argmax_scratch.partial_sum,
             &self.matvec_bf16,
             &self.matvec_xq,
             &self.matvec_xsc,
@@ -304,7 +324,8 @@ fn ensure_logits_padded(
     Ok(())
 }
 
-/// CUDA-resident DSpark speculative drafter (greedy, fixed-length, non-adaptive MVP).
+/// CUDA-resident DSpark speculative drafter with confidence scoring and
+/// lossless adaptive draft truncation.
 pub(super) struct DeviceDSpark {
     tap_spec: SidecarTapSpec,
     target_layer_ids: Vec<usize>,
@@ -317,6 +338,7 @@ pub(super) struct DeviceDSpark {
     q_dim: usize,
     kv_dim: usize,
     vocab_size: usize,
+    markov_rank: usize,
     mask_token_id: usize,
     cache_len: usize,
     rotary_half: usize,
@@ -328,6 +350,8 @@ pub(super) struct DeviceDSpark {
     layers: Vec<DeviceDSparkLayer>,
     markov_w1: MarkovW1Storage,
     markov_w2: Resident,
+    conf_w: Option<DeviceBuffer>,
+    conf_b: f32,
     inv_freq: DeviceBuffer,
     kv: Vec<DeviceKvStorage>,
     verify_taps: Vec<DeviceBuffer>,
@@ -337,6 +361,12 @@ pub(super) struct DeviceDSpark {
     host_embed_row: Vec<f32>,
     host_markov_row: Vec<f32>,
     host_logits_row: Vec<f32>,
+    confidence: f64,
+    adaptive: Option<AdaptiveDraft>,
+    current_block_len: usize,
+    last_block_n: usize,
+    last_actual_n: usize,
+    last_draft_conf: Vec<f32>,
     pos: usize,
     vram_bytes: usize,
 }
@@ -424,6 +454,18 @@ impl DeviceDSpark {
         let hidden_norm = upload_values(cuda, &weights.hidden_norm)?;
         let norm = upload_values(cuda, &weights.norm)?;
         let markov_w2 = upload_weight(cuda, &weights.markov_w2, &mut cache)?;
+        let (conf_w, conf_b) = if cfg.enable_confidence_head {
+            let want = hidden + markov_rank;
+            if weights.conf_w.len() != want {
+                return Err(shape(
+                    "dspark.confidence_head",
+                    format!("got {} weights, expected {want}", weights.conf_w.len()),
+                ));
+            }
+            (Some(cuda.alloc_from(&weights.conf_w)?), weights.conf_b)
+        } else {
+            (None, 0.0)
+        };
 
         let mut layers = Vec::with_capacity(num_layers);
         for lw in &weights.layers {
@@ -489,6 +531,9 @@ impl DeviceDSpark {
         account_buf(&norm, &mut addrs, &mut vram_bytes);
         markov_w1.collect_vram(&mut addrs, &mut vram_bytes);
         account_resident(&markov_w2, &mut addrs, &mut vram_bytes);
+        if let Some(cw) = &conf_w {
+            account_buf(cw, &mut addrs, &mut vram_bytes);
+        }
         for layer in &layers {
             layer.collect_vram(&mut addrs, &mut vram_bytes);
         }
@@ -511,6 +556,7 @@ impl DeviceDSpark {
             q_dim,
             kv_dim,
             vocab_size,
+            markov_rank,
             mask_token_id,
             cache_len,
             rotary_half,
@@ -522,6 +568,8 @@ impl DeviceDSpark {
             layers,
             markov_w1,
             markov_w2,
+            conf_w,
+            conf_b,
             inv_freq,
             kv,
             verify_taps,
@@ -531,6 +579,12 @@ impl DeviceDSpark {
             host_embed_row: vec![0.0f32; hidden],
             host_markov_row: vec![0.0f32; markov_rank],
             host_logits_row: Vec::new(),
+            confidence: 0.0,
+            adaptive: None,
+            current_block_len: block_size - 1,
+            last_block_n: 0,
+            last_actual_n: 0,
+            last_draft_conf: Vec::new(),
             pos: 0,
             vram_bytes,
         })
@@ -914,20 +968,19 @@ impl DeviceDSpark {
         Ok(())
     }
 
-    /// Adds `markov_w2 @ markov_w1[prev_tok]` onto `logits[slot]` in place.
-    fn markov_step_into_row(
+    /// Configures lossless confidence-adaptive draft truncation on device.
+    #[allow(dead_code)]
+    pub(super) fn set_adaptive_draft(&mut self, adaptive: Option<AdaptiveDraft>) {
+        self.adaptive = adaptive;
+        self.current_block_len = self.max_draft_tokens();
+    }
+
+    /// Loads `markov_w1[prev_tok]` into `self.scratch.markov_row`.
+    fn load_markov_row(
         &mut self,
         ctx: &SidecarTargetCtx<'_>,
-        slot: usize,
         prev_tok: u32,
-        eff_vocab: usize,
     ) -> Result<(), DeviceError> {
-        let _s = span!(
-            ctx.cuda,
-            DSPARK_PROFILE_OP,
-            Cost::traffic(0),
-            "dspark markov_step [slot {slot}]"
-        );
         match &self.markov_w1 {
             MarkovW1Storage::Device(table) => {
                 gather_embedding_row(
@@ -946,6 +999,52 @@ impl DeviceDSpark {
                     .upload_f32_at(ctx.cuda, 0, &self.host_markov_row)?;
             }
         }
+        Ok(())
+    }
+
+    /// Evaluates the confidence head on `(h_out[slot], markov_row)` and downloads
+    /// the single probability scalar.
+    fn score_confidence(
+        &mut self,
+        ctx: &SidecarTargetCtx<'_>,
+        slot: usize,
+    ) -> Result<f32, DeviceError> {
+        let Some(conf_w) = &self.conf_w else {
+            return Ok(1.0);
+        };
+        let _s = span!(
+            ctx.cuda,
+            DSPARK_PROFILE_OP,
+            Cost::traffic(0),
+            "dspark confidence_head [slot {slot}]"
+        );
+        dspark_confidence_logit_f32(
+            ctx.cuda,
+            conf_w,
+            self.conf_b,
+            &*self.scratch.h_out.view(slot * self.hidden, self.hidden)?,
+            &self.scratch.markov_row,
+            self.hidden,
+            self.markov_rank,
+            &mut self.scratch.conf_out,
+        )?;
+        let mut out = [0.0f32; 1];
+        self.scratch.conf_out.download(ctx.cuda, &mut out)?;
+        Ok(out[0])
+    }
+
+    /// Projects `self.scratch.markov_row` through `markov_w2` into `self.scratch.markov_bias`.
+    fn project_markov_bias(
+        &mut self,
+        ctx: &SidecarTargetCtx<'_>,
+        slot: usize,
+    ) -> Result<(), DeviceError> {
+        let _s = span!(
+            ctx.cuda,
+            DSPARK_PROFILE_OP,
+            Cost::traffic(0),
+            "dspark markov_step [slot {slot}]"
+        );
         matvec_selected(
             ctx.cuda,
             ctx.blas,
@@ -956,14 +1055,7 @@ impl DeviceDSpark {
             &mut self.scratch.matvec_bf16,
             &mut self.scratch.matvec_xq,
             &mut self.scratch.matvec_xsc,
-        )?;
-        add_vectors_n(
-            ctx.cuda,
-            &mut *self.scratch.logits.view(slot * eff_vocab, eff_vocab)?,
-            &self.scratch.markov_bias,
-            eff_vocab,
-        )?;
-        Ok(())
+        )
     }
 
     fn draft_block_inner(
@@ -978,15 +1070,6 @@ impl DeviceDSpark {
             return Err(shape(
                 "dspark.draft",
                 format!("n ({n}) outside 1..={max_draft}"),
-            ));
-        }
-        if self.pos + n > self.cache_len {
-            return Err(shape(
-                "dspark.draft",
-                format!(
-                    "draft {n} rows at {} exceeds linear KV cache {}",
-                    self.pos, self.cache_len
-                ),
             ));
         }
         if ctx.target_hidden != self.hidden {
@@ -1020,8 +1103,23 @@ impl DeviceDSpark {
             ));
         }
 
-        // CPU `DSparkDraft::draft_block(anchor, n)` builds `[anchor, mask * (n - 1)]`
-        // and predicts `n` drafted tokens from slots `0..n` (so verify batch is `n + 1`).
+        let block_n = match self.adaptive {
+            Some(policy) if policy.adapt_block_len && n >= 2 => self.current_block_len.clamp(2, n),
+            _ => n,
+        };
+        if self.pos + block_n > self.cache_len {
+            return Err(shape(
+                "dspark.draft",
+                format!(
+                    "draft {block_n} rows at {} exceeds linear KV cache {}",
+                    self.pos, self.cache_len
+                ),
+            ));
+        }
+
+        // CPU `DSparkDraft::draft_block(anchor, block_n)` builds
+        // `[anchor, mask * (block_n - 1)]` and predicts `block_n` drafted tokens
+        // from slots `0..block_n` (so verify batch is `actual_n + 1`).
         let emb_scale = branch_scale(ctx.embedding_multiplier);
         load_target_token_row(
             ctx,
@@ -1041,7 +1139,7 @@ impl DeviceDSpark {
             0,
             self.hidden,
         )?;
-        if n > 1 {
+        if block_n > 1 {
             load_target_token_row(
                 ctx,
                 None,
@@ -1052,7 +1150,7 @@ impl DeviceDSpark {
                 &mut self.scratch.h_row0,
                 &mut self.host_embed_row,
             )?;
-            for slot in 1..n {
+            for slot in 1..block_n {
                 copy_d2d(
                     ctx.cuda,
                     &self.scratch.h,
@@ -1064,7 +1162,7 @@ impl DeviceDSpark {
             }
         }
 
-        self.run_block_layers(ctx.cuda, ctx.blas, ctx.mma_terms, n)?;
+        self.run_block_layers(ctx.cuda, ctx.blas, ctx.mma_terms, block_n)?;
 
         let out_rows = ctx.output.rows;
         let gemm = Gemm::new(ctx.cuda, ctx.blas, ctx.mma_terms);
@@ -1076,7 +1174,7 @@ impl DeviceDSpark {
                 ctx.output,
                 &self.scratch.h_out,
                 &mut self.scratch.logits,
-                n,
+                block_n,
             )?;
         } else {
             ensure_logits_padded(
@@ -1096,13 +1194,13 @@ impl DeviceDSpark {
                 ctx.output,
                 &self.scratch.h_out,
                 padded_buf,
-                n,
+                block_n,
             )?;
             copy_strided_rows(
                 ctx.cuda,
-                &mut *self.scratch.logits.view(0, n * eff_vocab)?,
+                &mut *self.scratch.logits.view(0, block_n * eff_vocab)?,
                 padded_buf,
-                n,
+                block_n,
                 eff_vocab,
                 out_rows,
                 0,
@@ -1113,22 +1211,104 @@ impl DeviceDSpark {
         // bias, matching `engine::dspark::DSparkDraft::draft_block_adaptive`.
         let lm_scale = branch_scale(ctx.lm_head_multiplier);
         if lm_scale != 1.0 {
-            scale_f32_in_place_n(ctx.cuda, &mut self.scratch.logits, lm_scale, n * eff_vocab)?;
+            scale_f32_in_place_n(
+                ctx.cuda,
+                &mut self.scratch.logits,
+                lm_scale,
+                block_n * eff_vocab,
+            )?;
         }
         if ctx.final_logit_softcap > 0.0 {
             logit_softcap_n(
                 ctx.cuda,
                 &mut self.scratch.logits,
                 ctx.final_logit_softcap,
-                n * eff_vocab,
+                block_n * eff_vocab,
             )?;
         }
 
-        let mut proposed = Vec::with_capacity(n);
+        let has_conf = self.conf_w.is_some();
+        let need_conf = has_conf
+            && (self.confidence > 0.0
+                || matches!(
+                    self.adaptive.map(|p| p.criterion),
+                    Some(
+                        AdaptiveCriterion::PerTokenConfidence
+                            | AdaptiveCriterion::CumulativeConfidence
+                    )
+                ));
+        let need_margin = matches!(
+            self.adaptive.map(|p| p.criterion),
+            Some(AdaptiveCriterion::LogitMargin)
+        );
+        let need_prob = matches!(
+            self.adaptive.map(|p| p.criterion),
+            Some(AdaptiveCriterion::Top1Prob)
+        );
+
+        self.last_draft_conf.clear();
+        let mut proposed = Vec::with_capacity(block_n);
         let mut prev_tok = anchor;
-        for slot in 0..n {
-            self.markov_step_into_row(ctx, slot, prev_tok, eff_vocab)?;
+        let mut cum_conf = 1.0f32;
+        for slot in 0..block_n {
+            self.load_markov_row(ctx, prev_tok)?;
+            let c = if need_conf {
+                let c = self.score_confidence(ctx, slot)?;
+                cum_conf *= c;
+                if let Some(policy) = self.adaptive
+                    && should_stop_before_markov(policy, slot, has_conf, c, cum_conf)
+                {
+                    break;
+                }
+                c
+            } else {
+                1.0
+            };
+
+            self.project_markov_bias(ctx, slot)?;
             let chosen = if let Some(sampler) = sample_candidates.as_deref_mut() {
+                let mut margin = 0.0f32;
+                let mut prob = 0.0f32;
+                if need_margin || need_prob {
+                    let _s = span!(
+                        ctx.cuda,
+                        DSPARK_PROFILE_OP,
+                        Cost::traffic(0),
+                        "dspark add_bias_argmax [slot {slot}]"
+                    );
+                    dspark_add_bias_argmax_stats_f32(
+                        ctx.cuda,
+                        &mut *self.scratch.logits.view(slot * eff_vocab, eff_vocab)?,
+                        &self.scratch.markov_bias,
+                        eff_vocab,
+                        Some(&mut self.scratch.argmax_scratch),
+                        &mut self.scratch.argmax_idx,
+                        need_margin.then_some(&mut self.scratch.stat_margin),
+                        need_prob.then_some(&mut self.scratch.stat_prob),
+                    )?;
+                    if need_margin {
+                        let mut m = [0.0f32; 1];
+                        self.scratch.stat_margin.download(ctx.cuda, &mut m)?;
+                        margin = m[0];
+                    }
+                    if need_prob {
+                        let mut p = [0.0f32; 1];
+                        self.scratch.stat_prob.download(ctx.cuda, &mut p)?;
+                        prob = p[0];
+                    }
+                } else {
+                    add_vectors_n(
+                        ctx.cuda,
+                        &mut *self.scratch.logits.view(slot * eff_vocab, eff_vocab)?,
+                        &self.scratch.markov_bias,
+                        eff_vocab,
+                    )?;
+                }
+                if let Some(policy) = self.adaptive
+                    && should_stop_after_logits(policy, slot, margin, prob)
+                {
+                    break;
+                }
                 // Pass exact full-vocabulary logits so rejection sampling stays lossless.
                 self.host_logits_row.resize(eff_vocab, 0.0);
                 self.scratch
@@ -1139,14 +1319,43 @@ impl DeviceDSpark {
                     self.host_logits_row.iter().copied().enumerate().collect();
                 sampler(&pairs)
             } else {
-                argmax_into_n(
+                let _s = span!(
                     ctx.cuda,
-                    &*self.scratch.logits.view(slot * eff_vocab, eff_vocab)?,
+                    DSPARK_PROFILE_OP,
+                    Cost::traffic(0),
+                    "dspark add_bias_argmax [slot {slot}]"
+                );
+                dspark_add_bias_argmax_stats_f32(
+                    ctx.cuda,
+                    &mut *self.scratch.logits.view(slot * eff_vocab, eff_vocab)?,
+                    &self.scratch.markov_bias,
                     eff_vocab,
+                    Some(&mut self.scratch.argmax_scratch),
                     &mut self.scratch.argmax_idx,
+                    need_margin.then_some(&mut self.scratch.stat_margin),
+                    need_prob.then_some(&mut self.scratch.stat_prob),
                 )?;
                 let mut best = [0i32; 1];
                 self.scratch.argmax_idx.download_i32(ctx.cuda, &mut best)?;
+                if let Some(policy) = self.adaptive
+                    && (need_margin || need_prob)
+                {
+                    let mut margin = 0.0f32;
+                    let mut prob = 0.0f32;
+                    if need_margin {
+                        let mut m = [0.0f32; 1];
+                        self.scratch.stat_margin.download(ctx.cuda, &mut m)?;
+                        margin = m[0];
+                    }
+                    if need_prob {
+                        let mut p = [0.0f32; 1];
+                        self.scratch.stat_prob.download(ctx.cuda, &mut p)?;
+                        prob = p[0];
+                    }
+                    if should_stop_after_logits(policy, slot, margin, prob) {
+                        break;
+                    }
+                }
                 best[0]
             };
             if chosen < 0 || (chosen as usize) >= eff_vocab {
@@ -1156,7 +1365,18 @@ impl DeviceDSpark {
                 });
             }
             proposed.push(chosen);
+            if need_conf {
+                self.last_draft_conf.push(c);
+            }
             prev_tok = chosen as u32;
+        }
+        self.last_block_n = block_n;
+        self.last_actual_n = proposed.len();
+        if proposed.is_empty()
+            && let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            self.current_block_len = 2.min(max_draft.max(1));
         }
         Ok(proposed)
     }
@@ -1312,6 +1532,12 @@ impl DeviceSidecarDrafter for DeviceDSpark {
         self.pos = pos;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
+        self.last_draft_conf.clear();
+        if pos == 0 {
+            self.current_block_len = self.max_draft_tokens();
+            self.last_block_n = 0;
+            self.last_actual_n = 0;
+        }
         Ok(())
     }
 
@@ -1319,7 +1545,50 @@ impl DeviceSidecarDrafter for DeviceDSpark {
         self.pos = 0;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
+        self.last_draft_conf.clear();
+        self.current_block_len = self.max_draft_tokens();
+        self.last_block_n = 0;
+        self.last_actual_n = 0;
         Ok(())
+    }
+
+    fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(unsupported(format!(
+                "draft confidence {confidence} outside [0, 1]"
+            )));
+        }
+        self.confidence = confidence;
+        if confidence == 0.0 {
+            self.last_draft_conf.clear();
+        }
+        Ok(())
+    }
+
+    fn confidence(&self) -> f64 {
+        self.confidence
+    }
+
+    fn last_draft_confidences(&self) -> &[f32] {
+        &self.last_draft_conf
+    }
+
+    fn on_round_accepted(&mut self, accepted_drafts: usize) {
+        if let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            let max_tokens = self.max_draft_tokens();
+            if max_tokens < 2 || self.last_actual_n == 0 {
+                self.current_block_len = 2.min(max_tokens.max(1));
+            } else {
+                self.current_block_len = next_adaptive_block_len(
+                    self.last_block_n,
+                    self.last_actual_n,
+                    accepted_drafts,
+                    max_tokens,
+                );
+            }
+        }
     }
 }
 
@@ -1458,6 +1727,8 @@ mod tests {
             norm: synth_vec("norm.weight", h, 1.0, 12),
             markov_w1: synth_bf16_weight("markov_head.markov_w1.weight", vocab, rank, 13, 0.15),
             markov_w2: synth_bf16_weight("markov_head.markov_w2.weight", vocab, rank, 14, 0.15),
+            conf_w: Vec::new(),
+            conf_b: 0.0,
             layers: vec![layer(0, 100), layer(1, 200)],
         };
         let embed = synth_bf16_weight("embed_tokens", vocab, h, 300, 0.25);
@@ -1751,10 +2022,180 @@ mod tests {
 
         let anchor = 42i32;
         let n = gpu_draft.max_draft_tokens();
-        let (cpu_tokens, _) = cpu_draft.draft_block(anchor, n).expect("cpu draft_block");
+        let (cpu_tokens, cpu_conf) = cpu_draft.draft_block(anchor, n).expect("cpu draft_block");
+
+        // Fast non-adaptive greedy path skips confidence scoring and D2H downloads.
         let gpu_tokens = gpu_draft
             .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
             .expect("gpu draft_greedy");
         assert_eq!(gpu_tokens, cpu_tokens, "GPU vs CPU DSpark draft mismatch");
+        assert!(
+            gpu_draft.last_draft_confidences().is_empty(),
+            "non-adaptive greedy with confidence=0.0 must skip confidence downloads"
+        );
+
+        // Enabling confidence scores every slot and matches the CPU confidence head.
+        gpu_draft.set_confidence(0.5).expect("set_confidence");
+        let gpu_tokens_conf = gpu_draft
+            .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+            .expect("gpu draft_greedy with confidence");
+        assert_eq!(gpu_tokens_conf, cpu_tokens);
+        let gpu_conf = gpu_draft.last_draft_confidences();
+        assert_eq!(gpu_conf.len(), cpu_conf.len());
+        let mut max_err = 0.0f32;
+        for (slot, (&gc, &cc)) in gpu_conf.iter().zip(&cpu_conf).enumerate() {
+            let err = (gc - cc).abs();
+            max_err = max_err.max(err);
+            assert!(
+                err <= 2e-2,
+                "slot {slot}: gpu conf {gc} vs cpu conf {cc} (err {err})"
+            );
+        }
+        eprintln!(
+            "dspark confidence parity max_abs_err = {max_err:.6e} (gpu={gpu_conf:?}, cpu={cpu_conf:?})"
+        );
+
+        // Adaptive truncation modes and zero-draft slot-0 rejection.
+        gpu_draft.set_confidence(0.0).expect("clear confidence");
+        for criterion in [
+            AdaptiveCriterion::PerTokenConfidence,
+            AdaptiveCriterion::CumulativeConfidence,
+            AdaptiveCriterion::LogitMargin,
+            AdaptiveCriterion::Top1Prob,
+        ] {
+            // Impossible threshold with min_tokens=0 must reject slot 0 (actual_n == 0).
+            gpu_draft.set_adaptive_draft(Some(AdaptiveDraft {
+                criterion,
+                threshold: f32::MAX,
+                min_tokens: 0,
+                adapt_block_len: true,
+            }));
+            let rejected = gpu_draft
+                .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+                .expect("adaptive reject slot 0");
+            assert!(
+                rejected.is_empty(),
+                "{criterion:?}: expected actual_n==0, got {rejected:?}"
+            );
+            assert_eq!(
+                gpu_draft.current_block_len, 2,
+                "{criterion:?}: zero-draft round resets adaptive block len to 2"
+            );
+
+            // Permissive threshold keeps the full greedy block verbatim.
+            gpu_draft.set_adaptive_draft(Some(AdaptiveDraft {
+                criterion,
+                threshold: 0.0,
+                min_tokens: 0,
+                adapt_block_len: false,
+            }));
+            let full = gpu_draft
+                .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+                .expect("adaptive permissive");
+            assert_eq!(full, cpu_tokens, "{criterion:?}: permissive mismatch");
+
+            // min_tokens=2 retains at least 2 slots even when threshold is impossible.
+            gpu_draft.set_adaptive_draft(Some(AdaptiveDraft {
+                criterion,
+                threshold: f32::MAX,
+                min_tokens: 2,
+                adapt_block_len: false,
+            }));
+            let floored = gpu_draft
+                .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+                .expect("adaptive min_tokens");
+            assert_eq!(floored.len(), 2, "{criterion:?}: expected min_tokens=2");
+            assert_eq!(floored, cpu_tokens[..2]);
+        }
+
+        // Verify adapt_block_len controller delegates to next_adaptive_block_len.
+        gpu_draft.set_adaptive_draft(Some(AdaptiveDraft {
+            criterion: AdaptiveCriterion::PerTokenConfidence,
+            threshold: 0.0,
+            min_tokens: 0,
+            adapt_block_len: true,
+        }));
+        let _ = gpu_draft
+            .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+            .expect("seed block len");
+        gpu_draft.on_round_accepted(0);
+        assert_eq!(gpu_draft.current_block_len, 2);
+        let two = gpu_draft
+            .draft_greedy(&ctx, &mut scratch, anchor as u32, n)
+            .expect("block len 2");
+        assert_eq!(two.len(), 2);
+        gpu_draft.on_round_accepted(2);
+        assert_eq!(gpu_draft.current_block_len, 4);
+    }
+
+    #[test]
+    fn minicpm5_dspark_zero_draft_falls_back_to_single_token_forward() {
+        let target_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B.k4m.mcf");
+        let draft_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B-DSpark.k4m.mcf");
+        if !target_path.is_file() || !draft_path.is_file() {
+            return;
+        }
+        let cuda = Cuda::new().expect("cuda");
+        let opts = crate::device::DeviceOptions {
+            max_context: 128,
+            kv_type: DeviceKvType::F16,
+            ..Default::default()
+        };
+        let mut dev =
+            crate::device::DeviceModel::load(cuda, &target_path, &opts).expect("load target cuda");
+        let base_tok = dev.forward_token_argmax(42).expect("base step");
+        dev.reset().expect("reset before zero-draft test");
+
+        let draft_file = ModelFile::map(&draft_path).expect("map draft");
+        let hf_bytes = draft_file
+            .section_bytes(mcf::SectionType::HF_CONFIG_JSON)
+            .expect("draft config")
+            .to_vec();
+        let target_file = ModelFile::map(&target_path).expect("map target");
+        let target_hf_bytes = target_file
+            .section_bytes(mcf::SectionType::HF_CONFIG_JSON)
+            .expect("target config");
+        let target_hf = mantle_engine::load_hf_config_bytes(target_hf_bytes).expect("parse target");
+        dev.attach_dspark(&draft_path, &target_hf)
+            .expect("attach dspark");
+        dev.set_sidecar_confidence(0.5).expect("valid confidence");
+        assert!(dev.set_sidecar_confidence(1.5).is_err());
+        assert!(dev.set_sidecar_confidence(-0.1).is_err());
+        assert!(dev.set_sidecar_confidence(f64::NAN).is_err());
+        dev.sidecar = None;
+
+        // Verify DeviceModel::speculate_greedy handles actual_n==0 identically to
+        // forward_token_argmax when DeviceDSpark rejects slot 0.
+        let dspark_cfg = parse_dspark_config(&hf_bytes).expect("parse dspark cfg");
+        let dev_opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: KvDtype::F16,
+            disable_swa: false,
+            load_mtp: false,
+        };
+        let dspark_w =
+            mantle_engine::dspark::load_dspark_weights(&draft_file, &dspark_cfg, &dev_opts)
+                .expect("load dspark weights");
+        let mut adaptive_dspark =
+            DeviceDSpark::load(&dev.cuda, &dspark_cfg, &dspark_w, 128, DeviceKvType::F16)
+                .expect("load adaptive dspark");
+        adaptive_dspark.set_adaptive_draft(Some(AdaptiveDraft {
+            criterion: AdaptiveCriterion::PerTokenConfidence,
+            threshold: f32::MAX,
+            min_tokens: 0,
+            adapt_block_len: true,
+        }));
+        dev.sidecar = Some(Box::new(adaptive_dspark));
+        use mantle_engine::generate::SpeculativeDraft;
+        let (acc, next_tok) = dev
+            .speculate_greedy(42, 6)
+            .expect("sidecar speculate_greedy")
+            .expect("zero-draft fallback ok");
+        assert_eq!(acc, vec![42]);
+        assert_eq!(next_tok, base_tok as i32);
+        assert_eq!(dev.last_round_drafted(), Some(0));
+        assert_eq!(dev.pos, 1);
+        assert_eq!(dev.sidecar.as_deref().expect("sc").position(), 1);
     }
 }

@@ -602,6 +602,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             draft_verify_rollback: args.draft_verify_rollback,
             draft_model: args.draft_model.as_deref(),
             draft_tokens: args.draft_tokens,
+            draft_confidence: args.draft_confidence,
             draft_codebook_placement: args.draft_codebook_placement,
             specache,
             fp4_kv: args.cache_type == "fp4",

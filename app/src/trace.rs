@@ -221,6 +221,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
             draft_model: None,
             draft_tokens: 0,
+            draft_confidence: 0.0,
             draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
             specache: None,
             fp4_kv: args.cache_type == "fp4",

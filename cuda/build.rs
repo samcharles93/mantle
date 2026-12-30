@@ -97,6 +97,7 @@ const KERNELS: &[&str] = &[
     "sidecar_conv",
     "dspine_ops",
     "dflash_ops",
+    "dspark",
 ];
 
 fn main() {

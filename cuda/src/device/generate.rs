@@ -58,6 +58,13 @@ fn count_greedy_matches(
     Ok(k)
 }
 
+struct SidecarDraftRound {
+    batch_i32: Vec<i32>,
+    batch_u32: Vec<u32>,
+    actual_n: usize,
+    conf: Vec<f32>,
+}
+
 impl DeviceModel {
     fn take_reset_error(&mut self) -> Result<(), String> {
         match self.reset_error.take() {
@@ -247,7 +254,7 @@ impl DeviceModel {
         anchor: i32,
         n: usize,
         sample_candidates: Option<&mut super::sidecar::SampleCandidateFn<'_>>,
-    ) -> Result<(Vec<i32>, Vec<u32>, usize), String> {
+    ) -> Result<SidecarDraftRound, String> {
         self.take_reset_error()?;
         let anchor_u32 = token_id(anchor)?;
         let pos = self.pos;
@@ -323,6 +330,7 @@ impl DeviceModel {
                 sidecar.draft_greedy(&ctx, scratch, anchor_u32, req_n)
             }
         };
+        let conf = sidecar.last_draft_confidences().to_vec();
         self.sidecar = Some(sidecar);
         self.sidecar_capture = Some(capture);
         let drafted = drafted_res.map_err(|e| e.to_string())?;
@@ -336,7 +344,12 @@ impl DeviceModel {
             .map(token_id)
             .collect::<Result<Vec<u32>, String>>()?;
         self.last_sidecar_drafted = Some(actual_n);
-        Ok((batch_i32, batch_u32, actual_n))
+        Ok(SidecarDraftRound {
+            batch_i32,
+            batch_u32,
+            actual_n,
+            conf,
+        })
     }
 
     fn truncate_sidecar_hybrid(&mut self, pos: usize) -> Result<(), DeviceError> {
@@ -614,10 +627,11 @@ impl SpeculativeDraft for DeviceModel {
                     .map(super::nextn_mtp::DeviceNextnMtp::draft_tokens)
             })
             .unwrap_or(0);
-        Speculator {
-            tokens,
-            confidence: 0.0,
-        }
+        let confidence = self
+            .sidecar
+            .as_deref()
+            .map_or(0.0, super::sidecar::DeviceSidecarDrafter::confidence);
+        Speculator { tokens, confidence }
     }
 
     fn min_draft_tokens(&self) -> usize {
@@ -681,28 +695,42 @@ impl SpeculativeDraft for DeviceModel {
     ) -> Result<(Vec<i32>, SpeculateNext), String> {
         let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
         if self.has_sidecar() {
-            let (batch_i32, batch_u32, actual_n) = if oracle.needs_draft_logits() {
+            let round = if oracle.needs_draft_logits() {
                 let mut sampler = |cands: &[(usize, f32)]| oracle.sample_draft_candidates(cands);
                 self.run_sidecar_draft(anchor, n, Some(&mut sampler))?
             } else {
                 self.run_sidecar_draft(anchor, n, None)?
             };
+            if round.actual_n == 0 {
+                let logits = DeviceModel::forward_token(self, token_id(anchor)?)
+                    .map_err(|e| e.to_string())?;
+                stage.set_tokens(1);
+                return Ok((vec![anchor], SpeculateNext::Logits(logits)));
+            }
             let rows = self
-                .run_verify_block(&batch_u32)
+                .run_verify_block(&round.batch_u32)
                 .map_err(|e| e.to_string())?;
-            if rows.len() != actual_n + 1 {
+            if rows.len() != round.actual_n + 1 {
                 return Err(format!(
                     "cuda sidecar: verify returned {} rows, want {}",
                     rows.len(),
-                    actual_n + 1
+                    round.actual_n + 1
                 ));
             }
-            let (k, next) = accept_block(&rows, &batch_i32[1..=actual_n], &[], oracle);
+            let (k, next) = accept_block(
+                &rows,
+                &round.batch_i32[1..=round.actual_n],
+                &round.conf,
+                oracle,
+            );
             let accepted_count = k + 1;
             self.commit_block(accepted_count)
                 .map_err(|e| e.to_string())?;
+            if let Some(sc) = self.sidecar.as_deref_mut() {
+                sc.on_round_accepted(k);
+            }
             stage.set_tokens(accepted_count);
-            return Ok((batch_i32[..accepted_count].to_vec(), next));
+            return Ok((round.batch_i32[..accepted_count].to_vec(), next));
         }
         if self.nextn_mtp.is_some() {
             let setup = if oracle.needs_draft_logits() {
@@ -766,17 +794,32 @@ impl SpeculativeDraft for DeviceModel {
         if self.has_sidecar() {
             return Some((|| {
                 let stage = StageGuard::new(&self.cuda, Stage::Decode, 0);
-                let (batch_i32, batch_u32, actual_n) = self.run_sidecar_draft(anchor, n, None)?;
+                let round = self.run_sidecar_draft(anchor, n, None)?;
+                if round.actual_n == 0 {
+                    let next_tok = DeviceModel::forward_token_argmax(self, token_id(anchor)?)
+                        .map_err(|e| e.to_string())?;
+                    let next_i32 = i32::try_from(next_tok)
+                        .map_err(|_| format!("argmax token id {next_tok} overflows i32"))?;
+                    stage.set_tokens(1);
+                    return Ok((vec![anchor], next_i32));
+                }
                 let target_argmax = self
-                    .run_verify_block_argmax(&batch_u32)
+                    .run_verify_block_argmax(&round.batch_u32)
                     .map_err(|e| e.to_string())?;
-                let k = count_greedy_matches(&target_argmax, &batch_i32[1..=actual_n], "sidecar")?;
+                let k = count_greedy_matches(
+                    &target_argmax,
+                    &round.batch_i32[1..=round.actual_n],
+                    "sidecar",
+                )?;
                 let accepted_count = k + 1;
                 let next_tok = target_argmax[k];
                 self.commit_block(accepted_count)
                     .map_err(|e| e.to_string())?;
+                if let Some(sc) = self.sidecar.as_deref_mut() {
+                    sc.on_round_accepted(k);
+                }
                 stage.set_tokens(accepted_count);
-                Ok((batch_i32[..accepted_count].to_vec(), next_tok))
+                Ok((round.batch_i32[..accepted_count].to_vec(), next_tok))
             })());
         }
         if self.nextn_mtp.is_some() {

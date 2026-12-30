@@ -1022,6 +1022,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             draft_verify_rollback: opts.draft_verify_rollback,
             draft_model: opts.draft_model.as_deref(),
             draft_tokens: opts.draft_tokens,
+            draft_confidence: opts.draft_confidence,
             draft_codebook_placement: opts.draft_codebook_placement,
             specache: opts.specache,
             fp4_kv: opts.cache_type == "fp4",

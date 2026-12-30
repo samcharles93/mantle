@@ -915,7 +915,7 @@ fn dspark_tensor_vram_bytes(file: &File) -> Result<usize, String> {
             let name = index
                 .name(i)
                 .map_err(|err| format!("read draft tensor name: {err}"))?;
-            // Confidence-head tensors stay unloaded until adaptive truncation lands.
+            // Tiny (~10 KiB) confidence head is covered by DSPARK_VRAM_HEADROOM.
             if name.starts_with("confidence_head.") {
                 continue;
             }
@@ -1356,6 +1356,10 @@ pub(crate) struct BackendRequest<'a> {
     /// Draft tokens per speculative round (0 uses the drafter default).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) draft_tokens: usize,
+    /// DSpark sampling-time confidence override (`0.0` disables scoring for
+    /// lossless parity).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) draft_confidence: f64,
     /// Where DFlash 2 selector codebooks live on CUDA.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) draft_codebook_placement: DraftCodebookPlacementArg,
@@ -2467,6 +2471,12 @@ fn load_cuda(
                         .set_sidecar_draft_tokens(Some(req.draft_tokens))
                         .map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
                 }
+                if matches!(draft_kind, Some(DraftModelKind::DSpark)) || req.draft_confidence != 0.0
+                {
+                    device
+                        .set_sidecar_confidence(req.draft_confidence)
+                        .map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+                }
             }
             Ok(Engine::Cuda(Box::new(device)))
         }
@@ -3501,6 +3511,7 @@ mod tests {
             draft_verify_rollback: args.draft_verify_rollback,
             draft_model: args.draft_model.as_deref(),
             draft_tokens: args.draft_tokens,
+            draft_confidence: args.draft_confidence,
             draft_codebook_placement: args.draft_codebook_placement,
             specache: args.specache.options(),
             fp4_kv: args.cache_type == "fp4",
@@ -4054,6 +4065,7 @@ for line in sys.stdin:
             draft_verify_rollback: DraftVerifyRollbackArg::Auto,
             draft_model: None,
             draft_tokens: 0,
+            draft_confidence: 0.0,
             draft_codebook_placement: DraftCodebookPlacementArg::Auto,
             specache: None,
             fp4_kv: false,

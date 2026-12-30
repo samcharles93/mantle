@@ -414,4 +414,28 @@ pub(super) trait DeviceSidecarDrafter {
     ) -> Result<(), DeviceError> {
         Ok(())
     }
+
+    /// Sets the sampling-time confidence override (`0.0` disables scoring).
+    fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
+        if confidence > 0.0 {
+            return Err(unsupported(
+                "draft confidence override is only supported for DSpark",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Active sampling-time confidence override reported via [`Speculator::confidence`].
+    fn confidence(&self) -> f64 {
+        0.0
+    }
+
+    /// Per-slot confidence probabilities produced by the most recent draft call
+    /// (empty when confidence scoring was skipped or the drafter has no head).
+    fn last_draft_confidences(&self) -> &[f32] {
+        &[]
+    }
+
+    /// Updates adaptive draft state after verification accepted `accepted_drafts` tokens.
+    fn on_round_accepted(&mut self, _accepted_drafts: usize) {}
 }
