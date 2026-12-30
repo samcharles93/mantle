@@ -341,6 +341,7 @@ mod tests {
 
     #[test]
     fn mistral5_kernels_match_cpu_reference() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let cuda = Cuda::new().expect("cuda");
         let n_rows = 3usize;
         let n_streams = 3usize;

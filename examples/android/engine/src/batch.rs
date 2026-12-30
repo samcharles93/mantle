@@ -20,7 +20,7 @@ use mantle_engine::generate::TokenStream;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model_from_set, open_container_set};
 use mantle_tokenizer::Tokenizer;
-use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_source};
 use mcf::SectionType;
 use serde_json::{Value, json};
 
@@ -88,26 +88,10 @@ impl BatchEngine {
         let opened =
             open_container_set(&set, &label).map_err(|err| format!("open {path}: {err}"))?;
         let arch = opened.spec.name.clone();
-        let (tokenizer, tok_cfg) = match load_tokenizer_source(primary, &TokenizerPaths::default())
-            .map_err(|err| err.to_string())?
-        {
-            TokenizerSource::Hf {
-                tokenizer_json,
-                tokenizer_config,
-            } => (
-                Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)
-                    .map_err(|err| err.to_string())?,
-                tokenizer_config,
-            ),
-            TokenizerSource::Tiktoken {
-                tiktoken_model,
-                tokenizer_config,
-            } => (
-                Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)
-                    .map_err(|err| err.to_string())?,
-                tokenizer_config,
-            ),
-        };
+        let source = load_tokenizer_source(primary, &TokenizerPaths::default())
+            .map_err(|err| err.to_string())?;
+        let tok_cfg = source.tokenizer_config().to_vec();
+        let tokenizer = Tokenizer::from_source(&source).map_err(|err| err.to_string())?;
         let tokenizer = Arc::new(tokenizer);
         let gen_bytes = primary
             .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)

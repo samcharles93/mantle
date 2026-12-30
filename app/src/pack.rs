@@ -3,7 +3,7 @@
 //! The same input and flags always produce a byte-identical file. Tensors are
 //! stored in byte order of their names.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,14 +13,15 @@ use mcf::{
     AUDIO_TOKENIZER_VERSION, AqForm, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME,
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
     CompressedTensorsScheme, CompressedTensorsTensor, DType, DrafterArch, ExpertFormat,
-    ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP8_BLOCK_SIZE, ModelInfo, ModelRole,
-    NVFP4_BLOCK_SIZE, Provenance, QuantDomain, QuantRecord, SafetensorsModel, SectionType,
-    SectionWriter, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32,
-    compressed_tensors_module, dequantize_experts_to_bf16, dequantize_mxfp8_2d_to_bf16,
-    dequantize_nvfp4_2d_to_bf16, encode_audio_tokenizer_section, encode_model_info,
-    encode_native_experts, encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params,
-    pack_aq_packed, pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex,
-    transcode_compressed_tensors,
+    ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP4_BLOCK_SIZE, MXFP8_BLOCK_SIZE,
+    ModelInfo, ModelRole, NVFP4_BLOCK_SIZE, Provenance, QuantDomain, QuantRecord, SafetensorsModel,
+    SectionType, SectionWriter, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32,
+    compressed_tensors_module, dequantize_experts_to_bf16, dequantize_mxfp4_2d_to_bf16,
+    dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16, e4m3_to_f32,
+    encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
+    encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params,
+    native_experts_layout_for_shape, pack_aq_packed, pack_q8_packed,
+    parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
 };
 
 use crate::split_out::SplitTracker;
@@ -105,6 +106,9 @@ pub struct PackArgs {
     /// Override the tiktoken.model rank file path
     #[arg(long = "tiktoken-model")]
     pub tiktoken_model: Option<PathBuf>,
+    /// Override the tekken.json file path
+    #[arg(long = "tekken-json")]
+    pub tekken_json: Option<PathBuf>,
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config-json")]
     pub tokenizer_config_json: Option<PathBuf>,
@@ -231,6 +235,7 @@ pub struct Resources {
     pub generation_config_json: Option<PathBuf>,
     pub tokenizer_json: Option<PathBuf>,
     pub tiktoken_model: Option<PathBuf>,
+    pub tekken_json: Option<PathBuf>,
     pub tokenizer_config_json: Option<PathBuf>,
     pub processor_config_json: Option<PathBuf>,
     pub vocab_json: Option<PathBuf>,
@@ -287,6 +292,7 @@ impl PackOptions {
                 generation_config_json: args.generation_config_json.clone(),
                 tokenizer_json: args.tokenizer_json.clone(),
                 tiktoken_model: args.tiktoken_model.clone(),
+                tekken_json: args.tekken_json.clone(),
                 tokenizer_config_json: args.tokenizer_config_json.clone(),
                 processor_config_json: args.processor_config_json.clone(),
                 vocab_json: args.vocab_json.clone(),
@@ -431,14 +437,16 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     {
         return fail("mcf: pack: packed aq4/q8 import needs 64-byte tensor alignment");
     }
+    let unstacked_mxfp4 = collect_unstacked_mxfp4_groups(&st)?;
     if !opts.dequant_experts
         && !align64_ok
-        && st
+        && (st
             .sorted_names()
             .iter()
             .any(|name| expert_import(&st, name).is_some())
+            || !unstacked_mxfp4.groups.is_empty())
     {
-        return fail("mcf: pack: native NVFP4/MXFP8 experts need 64-byte tensor alignment");
+        return fail("mcf: pack: native NVFP4/MXFP8/MXFP4 experts need 64-byte tensor alignment");
     }
     if let Some(scheme) = &scheme {
         eprintln!(
@@ -450,7 +458,14 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
-    let (w, records, quant) = write_tensors(w, &mut tracker, &st, opts, scheme.as_ref())?;
+    let (w, records, quant) = write_tensors(
+        w,
+        &mut tracker,
+        &st,
+        opts,
+        scheme.as_ref(),
+        &unstacked_mxfp4,
+    )?;
 
     let quant_bytes = if !quant.is_empty() {
         let mut order: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
@@ -514,6 +529,7 @@ fn write_tensors(
     st: &SafetensorsModel,
     opts: &PackOptions,
     scheme: Option<&CompressedTensorsScheme>,
+    unstacked_mxfp4: &UnstackedMxFp4Scan<'_>,
 ) -> Result<Written, PackError> {
     let names = st.sorted_names();
     let total = names.len();
@@ -529,10 +545,28 @@ fn write_tensors(
     let mut experts = ExpertCounts::default();
     let mut block_fp_2d = BlockFp2dCounts::default();
     let mut glimmer_counts = GlimmerQuantCounts::default();
+    let mut qscale_skipped = 0usize;
+    let mut qscale_dequant = 0usize;
+    let mut mxfp4_iter = unstacked_mxfp4.groups.values().peekable();
     let mut in_buf = vec![0u8; CHUNK];
     let mut out_buf = vec![0u8; CHUNK];
 
     for (processed, name) in names.iter().enumerate() {
+        while let Some(group) = mxfp4_iter.peek()
+            && group.out_name.as_str() < name.as_str()
+        {
+            let group = mxfp4_iter.next().expect("peeked");
+            let (need_align, need_bytes) = unstacked_mxfp4_plan(group, opts)?;
+            if tracker.needs_roll(td.current_abs_offset()?, need_align, need_bytes) {
+                td.end()?;
+                w = tracker.advance_shard(w)?;
+                td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                if opts.dedup {
+                    dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                }
+            }
+            emit_unstacked_mxfp4_group(group, tracker, &mut td, opts, &mut experts, &mut records)?;
+        }
         let processed = processed + 1;
         if let Some(scheme) = scheme
             && let Some((module, packed)) = compressed_tensors_module(name)
@@ -685,8 +719,52 @@ fn write_tensors(
             match import.format {
                 ExpertFormat::NvFp4 => experts.nvfp4 += 1,
                 ExpertFormat::MxFp8 => experts.mxfp8 += 1,
+                ExpertFormat::MxFp4 => experts.mxfp4 += 1,
             }
             continue;
+        }
+
+        if unstacked_mxfp4.skip_names.contains(name.as_str()) {
+            continue;
+        }
+
+        match classify_qscale_tensor(st, name) {
+            QscaleAction::SkipUnquantized => {
+                qscale_skipped += 1;
+                continue;
+            }
+            QscaleAction::SkipFp8Companion => continue,
+            QscaleAction::DequantFp8 { weight, qscale } => {
+                let rows = usize::try_from(weight.info.shape[0])
+                    .map_err(|_| PackError(format!("mcf: pack: {name}: rows overflow")))?;
+                let cols = usize::try_from(weight.info.shape[1])
+                    .map_err(|_| PackError(format!("mcf: pack: {name}: cols overflow")))?;
+                let est_bytes = (rows as u64).saturating_mul(cols as u64).saturating_mul(2);
+                if tracker.needs_roll(td.current_abs_offset()?, opts.align, est_bytes) {
+                    td.end()?;
+                    w = tracker.advance_shard(w)?;
+                    td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                    if opts.dedup {
+                        dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                    }
+                }
+                stream_dequant_fp8_qscale(
+                    name,
+                    weight,
+                    qscale,
+                    tracker,
+                    &mut td,
+                    opts,
+                    &mut records,
+                )?;
+                qscale_dequant += 1;
+                if processed % opts.progress_every == 0 || processed == total {
+                    let pct = 100.0 * processed as f64 / total as f64;
+                    eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
+                }
+                continue;
+            }
+            QscaleAction::None => {}
         }
 
         // Generic, name-agnostic rank-2 NVFP4 and MXFP8 linear weights
@@ -723,6 +801,7 @@ fn write_tensors(
             match import.format {
                 ExpertFormat::NvFp4 => block_fp_2d.nvfp4 += 1,
                 ExpertFormat::MxFp8 => block_fp_2d.mxfp8 += 1,
+                ExpertFormat::MxFp4 => {}
             }
             if processed % opts.progress_every == 0 || processed == total {
                 let pct = 100.0 * processed as f64 / total as f64;
@@ -830,6 +909,15 @@ fn write_tensors(
             eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
         }
     }
+    for group in mxfp4_iter {
+        let (need_align, need_bytes) = unstacked_mxfp4_plan(group, opts)?;
+        if tracker.needs_roll(td.current_abs_offset()?, need_align, need_bytes) {
+            td.end()?;
+            w = tracker.advance_shard(w)?;
+            td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+        }
+        emit_unstacked_mxfp4_group(group, tracker, &mut td, opts, &mut experts, &mut records)?;
+    }
     if glimmer_counts.total() > 0 {
         eprintln!(
             "pack: imported {} aq4-256, {} aq4m-32, {} q8 packed tensors",
@@ -838,15 +926,23 @@ fn write_tensors(
     }
     if experts.native > 0 {
         eprintln!(
-            "pack: stored {} expert tensors natively ({} NVFP4, {} MXFP8)",
-            experts.native, experts.nvfp4, experts.mxfp8
+            "pack: stored {} expert tensors natively ({} NVFP4, {} MXFP8, {} MXFP4)",
+            experts.native, experts.nvfp4, experts.mxfp8, experts.mxfp4
         );
     }
     if experts.dequantised > 0 {
         eprintln!(
-            "pack: dequantised {} expert tensors to bf16 ({} NVFP4, {} MXFP8)",
-            experts.dequantised, experts.nvfp4, experts.mxfp8
+            "pack: dequantised {} expert tensors to bf16 ({} NVFP4, {} MXFP8, {} MXFP4)",
+            experts.dequantised, experts.nvfp4, experts.mxfp8, experts.mxfp4
         );
+    }
+    if qscale_skipped > 0 {
+        eprintln!(
+            "pack: skipped {qscale_skipped} .qscale_weight tensors paired with already-unscaled float weights"
+        );
+    }
+    if qscale_dequant > 0 {
+        eprintln!("pack: dequantised {qscale_dequant} F8_E4M3 tensors with .qscale_weight to bf16");
     }
     if block_fp_2d.total() > 0 {
         eprintln!(
@@ -1064,6 +1160,14 @@ fn write_tokenizer_resources(
         SectionType::TIKTOKEN_MODEL,
         &resolve_root(&res.tiktoken_model, "tiktoken.model")?,
     )?;
+    found.tekken_json = write_optional_file(
+        w,
+        SectionType::TEKKEN_JSON,
+        &resolve_root(&res.tekken_json, "tekken.json")?,
+    )?;
+    if found.tekken_json {
+        w.require_minor(8)?;
+    }
     found.vocab_json = write_optional_file(
         w,
         SectionType::VOCAB_JSON,
@@ -1131,7 +1235,12 @@ pub(crate) fn write_tokenizer_sections_from_dir(
         &mut found,
         &mut chat_template_sha256,
     )?;
-    if !found.tokenizer_json && !found.tiktoken_model && !found.vocab_json && !found.merges_txt {
+    if !found.tokenizer_json
+        && !found.tekken_json
+        && !found.tiktoken_model
+        && !found.vocab_json
+        && !found.merges_txt
+    {
         return fail(format!(
             "mcf: no tokenizer files found in {}",
             resolved_dir.display()
@@ -1251,6 +1360,7 @@ fn tokenizer_dir(input: &Path, res: &Resources) -> PathBuf {
 struct FoundResources {
     tokenizer_json: bool,
     tiktoken_model: bool,
+    tekken_json: bool,
     vocab_json: bool,
     merges_txt: bool,
     chat_template: bool,
@@ -1281,8 +1391,10 @@ fn resource_warnings(include_resources: bool, found: &FoundResources) -> Vec<Str
         ];
     }
     let mut warnings = Vec::new();
-    let has_tokenizer =
-        found.tokenizer_json || found.tiktoken_model || (found.vocab_json && found.merges_txt);
+    let has_tokenizer = found.tokenizer_json
+        || found.tiktoken_model
+        || found.tekken_json
+        || (found.vocab_json && found.merges_txt);
     if !has_tokenizer {
         let mut message = String::from(
             "no tokenizer embedded (tokenizer.json, tiktoken.model, or vocab.json with \
@@ -1737,6 +1849,7 @@ struct ExpertCounts {
     dequantised: usize,
     nvfp4: usize,
     mxfp8: usize,
+    mxfp4: usize,
 }
 
 #[derive(Default)]
@@ -2060,13 +2173,14 @@ fn pack_expert_native(import: &ExpertImport<'_>) -> Result<(DType, Vec<u64>, Vec
                 .ok_or_else(|| PackError("mcf: empty outer scale denominator".into()))?;
             Some(amax.iter().map(|a| a / denominator).collect())
         }
-        ExpertFormat::MxFp8 => None,
+        ExpertFormat::MxFp8 | ExpertFormat::MxFp4 => None,
     };
     let payload = encode_native_experts(import.format, &shape, &codes, &scales, factors.as_deref())
         .map_err(|e| PackError(e.to_string()))?;
     let dtype = match import.format {
         ExpertFormat::NvFp4 => mcf::NVFP4,
         ExpertFormat::MxFp8 => mcf::MXFP8,
+        ExpertFormat::MxFp4 => mcf::MXFP4,
     };
     Ok((dtype, shape, payload))
 }
@@ -2169,6 +2283,13 @@ fn validate_block_fp_2d(import: &BlockFp2dImport<'_>) -> Result<ValidatedBlockFp
     }
     let (cols, scale_cols, scale_2) = match import.format {
         ExpertFormat::MxFp8 => (packed_cols, packed_cols.div_ceil(MXFP8_BLOCK_SIZE), 1.0f32),
+        ExpertFormat::MxFp4 => (
+            packed_cols
+                .checked_mul(2)
+                .ok_or_else(|| PackError("MXFP4 cols overflow".into()))?,
+            packed_cols.div_ceil(MXFP4_BLOCK_SIZE / 2),
+            1.0f32,
+        ),
         ExpertFormat::NvFp4 => {
             let cols = packed_cols
                 .checked_mul(2)
@@ -2280,6 +2401,9 @@ fn stream_dequantise_block_fp_2d(
         match import.format {
             ExpertFormat::MxFp8 => {
                 dequantize_mxfp8_2d_to_bf16(p_slice, s_slice, n, spec.cols, o_slice)?;
+            }
+            ExpertFormat::MxFp4 => {
+                dequantize_mxfp4_2d_to_bf16(p_slice, s_slice, n, spec.cols, o_slice)?;
             }
             ExpertFormat::NvFp4 => {
                 dequantize_nvfp4_2d_to_bf16(
@@ -2552,7 +2676,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn write_st(path: &std::path::Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
+    pub(super) fn write_st(path: &std::path::Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
         let mut entries = Vec::new();
         let mut data = Vec::new();
         for (name, dtype, shape, bytes) in tensors {
@@ -4369,5 +4493,847 @@ mod tests {
         assert!(nv_vals.iter().all(|&v| v == 3.0));
 
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+struct UnstackedMxFp4Member<'a> {
+    weight: &'a mcf::SafetensorsTensorRef,
+    scale: &'a mcf::SafetensorsTensorRef,
+}
+
+struct UnstackedMxFp4Group<'a> {
+    out_name: String,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    packed_cols: usize,
+    scale_cols: usize,
+    members: Vec<UnstackedMxFp4Member<'a>>,
+}
+
+struct UnstackedMxFp4Scan<'a> {
+    groups: BTreeMap<String, UnstackedMxFp4Group<'a>>,
+    skip_names: HashSet<String>,
+}
+
+fn parse_unstacked_mxfp4_weight_name(name: &str) -> Option<(&str, usize, &str)> {
+    let stem = name.strip_suffix(".weight")?;
+    let (prefix, rest) = stem.rsplit_once(".experts.")?;
+    let (expert_str, proj) = rest.split_once('.')?;
+    if proj.is_empty()
+        || proj.contains('.')
+        || expert_str.is_empty()
+        || !expert_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let expert = expert_str.parse::<usize>().ok()?;
+    Some((prefix, expert, proj))
+}
+
+fn collect_unstacked_mxfp4_groups<'a>(
+    st: &'a SafetensorsModel,
+) -> Result<UnstackedMxFp4Scan<'a>, PackError> {
+    type CandidateMap<'b> =
+        BTreeMap<usize, (&'b mcf::SafetensorsTensorRef, &'b mcf::SafetensorsTensorRef)>;
+    let mut by_group: BTreeMap<(String, String), CandidateMap<'a>> = BTreeMap::new();
+    for name in st.sorted_names() {
+        let Some((prefix, expert, proj)) = parse_unstacked_mxfp4_weight_name(&name) else {
+            continue;
+        };
+        let Some(weight) = st.tensor(&name) else {
+            continue;
+        };
+        let scale_name = format!("{prefix}.experts.{expert}.{proj}.weight_scale");
+        let Some(scale) = st.tensor(&scale_name) else {
+            continue;
+        };
+        if !weight.info.dtype.eq_ignore_ascii_case("U8")
+            || weight.info.shape.len() != 2
+            || !scale.info.dtype.eq_ignore_ascii_case("U8")
+            || scale.info.shape.len() != 2
+        {
+            continue;
+        }
+        let w_rows = usize::try_from(weight.info.shape[0])
+            .map_err(|_| PackError(format!("mcf: pack: {name}: rows overflow")))?;
+        let packed_cols = usize::try_from(weight.info.shape[1])
+            .map_err(|_| PackError(format!("mcf: pack: {name}: cols overflow")))?;
+        let s_rows = usize::try_from(scale.info.shape[0])
+            .map_err(|_| PackError(format!("mcf: pack: {scale_name}: rows overflow")))?;
+        let scale_cols = usize::try_from(scale.info.shape[1])
+            .map_err(|_| PackError(format!("mcf: pack: {scale_name}: cols overflow")))?;
+        if w_rows == 0
+            || packed_cols == 0
+            || w_rows != s_rows
+            || packed_cols != scale_cols * (MXFP4_BLOCK_SIZE / 2)
+        {
+            continue;
+        }
+        by_group
+            .entry((prefix.to_string(), proj.to_string()))
+            .or_default()
+            .insert(expert, (weight, scale));
+    }
+
+    let mut groups = BTreeMap::new();
+    let mut skip_names = HashSet::new();
+    for ((prefix, proj), map) in by_group {
+        let experts = map.len();
+        let out_name = format!("{prefix}.experts.{proj}.weight");
+        if st.tensor(&out_name).is_some() {
+            return fail(format!(
+                "mcf: pack: stacked tensor {out_name} already exists alongside unstacked experts"
+            ));
+        }
+        let first = map.get(&0).ok_or_else(|| {
+            PackError(format!(
+                "mcf: pack: {out_name}: unstacked MXFP4 experts must be indexed 0..{experts}"
+            ))
+        })?;
+        let rows = first.0.info.shape[0] as usize;
+        let packed_cols = first.0.info.shape[1] as usize;
+        let scale_cols = first.1.info.shape[1] as usize;
+        let cols = packed_cols * 2;
+        let mut members = Vec::with_capacity(experts);
+        for e in 0..experts {
+            let Some(&(weight, scale)) = map.get(&e) else {
+                return fail(format!(
+                    "mcf: pack: {out_name}: missing expert {e} in 0..{experts}"
+                ));
+            };
+            if weight.info.shape != [rows as i64, packed_cols as i64]
+                || scale.info.shape != [rows as i64, scale_cols as i64]
+            {
+                return fail(format!(
+                    "mcf: pack: {out_name}: expert {e} shape {:?}/{:?} mismatches expert 0",
+                    weight.info.shape, scale.info.shape
+                ));
+            }
+            if weight.info.size() != (rows * packed_cols) as u64
+                || scale.info.size() != (rows * scale_cols) as u64
+            {
+                return fail(format!(
+                    "mcf: pack: {out_name}: expert {e} byte size mismatch"
+                ));
+            }
+            skip_names.insert(format!("{prefix}.experts.{e}.{proj}.weight"));
+            skip_names.insert(format!("{prefix}.experts.{e}.{proj}.weight_scale"));
+            members.push(UnstackedMxFp4Member { weight, scale });
+        }
+        groups.insert(
+            out_name.clone(),
+            UnstackedMxFp4Group {
+                out_name,
+                experts,
+                rows,
+                cols,
+                packed_cols,
+                scale_cols,
+                members,
+            },
+        );
+    }
+    Ok(UnstackedMxFp4Scan { groups, skip_names })
+}
+
+fn unstacked_mxfp4_plan(
+    group: &UnstackedMxFp4Group<'_>,
+    opts: &PackOptions,
+) -> Result<(u64, u64), PackError> {
+    let shape = [group.experts as u64, group.rows as u64, group.cols as u64];
+    if opts.dequant_experts {
+        let total = (group.experts as u64)
+            .checked_mul(group.rows as u64)
+            .and_then(|n| n.checked_mul(group.cols as u64))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| PackError("mcf: pack: dequantised MXFP4 stack overflows".into()))?;
+        Ok((opts.align, total))
+    } else {
+        let layout = native_experts_layout_for_shape(ExpertFormat::MxFp4, &shape)?;
+        Ok((opts.align.max(64), layout.total_bytes))
+    }
+}
+
+fn emit_unstacked_mxfp4_group(
+    group: &UnstackedMxFp4Group<'_>,
+    tracker: &mut SplitTracker,
+    td: &mut SectionWriter<'_, fs::File>,
+    opts: &PackOptions,
+    experts_cnt: &mut ExpertCounts,
+    records: &mut Vec<TensorIndexRecord>,
+) -> Result<(), PackError> {
+    let shape = vec![group.experts as u64, group.rows as u64, group.cols as u64];
+    if opts.dequant_experts {
+        experts_cnt.dequantised += 1;
+        experts_cnt.mxfp4 += 1;
+        let expert_bf16_bytes = (group.rows as u64)
+            .checked_mul(group.cols as u64)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| PackError("mcf: pack: dequantised MXFP4 expert overflows".into()))?;
+        let total_bytes = (group.experts as u64)
+            .checked_mul(expert_bf16_bytes)
+            .ok_or_else(|| PackError("mcf: pack: dequantised MXFP4 stack overflows".into()))?;
+        if opts.align != 0 {
+            td.align(opts.align)?;
+        }
+        let offset = td.current_abs_offset()?;
+        let mut cbuf = vec![0u8; group.rows * group.packed_cols];
+        let mut sbuf = vec![0u8; group.rows * group.scale_cols];
+        let mut out_buf = vec![0u8; expert_bf16_bytes as usize];
+        for member in &group.members {
+            member
+                .weight
+                .file
+                .read_at(member.weight.info.start, &mut cbuf)?;
+            member
+                .scale
+                .file
+                .read_at(member.scale.info.start, &mut sbuf)?;
+            dequantize_mxfp4_2d_to_bf16(&cbuf, &sbuf, group.rows, group.cols, &mut out_buf)?;
+            td.write_all(&out_buf)?;
+        }
+        tracker.record_tensor(DType::BF16);
+        records.push(TensorIndexRecord {
+            name: group.out_name.clone(),
+            dtype: DType::BF16,
+            shape,
+            shard_index: tracker.current_shard(),
+            data_off: offset,
+            data_size: total_bytes,
+        });
+        return Ok(());
+    }
+
+    experts_cnt.native += 1;
+    experts_cnt.mxfp4 += 1;
+    let layout = native_experts_layout_for_shape(ExpertFormat::MxFp4, &shape)?;
+    let align = opts.align.max(64);
+    td.align(align)?;
+    let offset = td.current_abs_offset()?;
+    let mut sbuf = vec![0u8; group.rows * group.scale_cols];
+    for member in &group.members {
+        member
+            .scale
+            .file
+            .read_at(member.scale.info.start, &mut sbuf)?;
+        td.write_all(&sbuf)?;
+    }
+    let pad = (layout.codes_off - layout.scales_len) as usize;
+    if pad > 0 {
+        td.write_all(&vec![0u8; pad])?;
+    }
+    let mut cbuf = vec![0u8; group.rows * group.packed_cols];
+    for member in &group.members {
+        member
+            .weight
+            .file
+            .read_at(member.weight.info.start, &mut cbuf)?;
+        td.write_all(&cbuf)?;
+    }
+    tracker.record_tensor(DType::MXFP4);
+    records.push(TensorIndexRecord {
+        name: group.out_name.clone(),
+        dtype: DType::MXFP4,
+        shape,
+        shard_index: tracker.current_shard(),
+        data_off: offset,
+        data_size: layout.total_bytes,
+    });
+    Ok(())
+}
+
+enum QscaleAction<'a> {
+    None,
+    SkipUnquantized,
+    SkipFp8Companion,
+    DequantFp8 {
+        weight: &'a mcf::SafetensorsTensorRef,
+        qscale: &'a mcf::SafetensorsTensorRef,
+    },
+}
+
+fn classify_qscale_tensor<'a>(st: &'a SafetensorsModel, name: &str) -> QscaleAction<'a> {
+    if let Some(base) = name.strip_suffix(".qscale_weight")
+        && let Some(sibling) = st.tensor(&format!("{base}.weight"))
+    {
+        if sibling.info.dtype.eq_ignore_ascii_case("F8_E4M3") && sibling.info.shape.len() == 2 {
+            return QscaleAction::SkipFp8Companion;
+        }
+        if matches!(
+            sibling.info.dtype.to_ascii_uppercase().as_str(),
+            "BF16" | "F16" | "F32"
+        ) {
+            return QscaleAction::SkipUnquantized;
+        }
+    }
+    if let Some(base) = name.strip_suffix(".weight")
+        && let (Some(weight), Some(qscale)) =
+            (st.tensor(name), st.tensor(&format!("{base}.qscale_weight")))
+        && weight.info.dtype.eq_ignore_ascii_case("F8_E4M3")
+        && weight.info.shape.len() == 2
+        && qscale.info.dtype.eq_ignore_ascii_case("F32")
+        && qscale.info.shape.len() == 2
+    {
+        return QscaleAction::DequantFp8 { weight, qscale };
+    }
+    QscaleAction::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_dequant_fp8_qscale(
+    name: &str,
+    weight: &mcf::SafetensorsTensorRef,
+    qscale: &mcf::SafetensorsTensorRef,
+    tracker: &mut SplitTracker,
+    td: &mut SectionWriter<'_, fs::File>,
+    opts: &PackOptions,
+    records: &mut Vec<TensorIndexRecord>,
+) -> Result<(), PackError> {
+    let rows = usize::try_from(weight.info.shape[0])
+        .map_err(|_| PackError(format!("mcf: pack: {name}: rows overflow")))?;
+    let cols = usize::try_from(weight.info.shape[1])
+        .map_err(|_| PackError(format!("mcf: pack: {name}: cols overflow")))?;
+    let qcols = usize::try_from(qscale.info.shape[1])
+        .map_err(|_| PackError(format!("mcf: pack: {name}: qscale cols overflow")))?;
+    if qscale.info.shape[0] as usize != rows || !cols.is_multiple_of(32) || qcols != cols / 32 {
+        return fail(format!(
+            "mcf: pack: {name}: F8_E4M3 [{rows}, {cols}] incompatible with .qscale_weight {:?}",
+            qscale.info.shape
+        ));
+    }
+    let out_bytes = (rows as u64)
+        .checked_mul(cols as u64)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| PackError(format!("mcf: pack: {name}: bf16 size overflows")))?;
+    if opts.align != 0 {
+        td.align(opts.align)?;
+    }
+    let offset = td.current_abs_offset()?;
+    let row_e4m3 = weight.read_all()?;
+    let row_qscale = read_f32_tensor(qscale)?;
+    let mut bf16_row = vec![0u8; cols * 2];
+    for r in 0..rows {
+        let e4_slice = &row_e4m3[r * cols..(r + 1) * cols];
+        let s_slice = &row_qscale[r * qcols..(r + 1) * qcols];
+        for (c, &raw_fp8) in e4_slice.iter().enumerate() {
+            let val = e4m3_to_f32(raw_fp8) * s_slice[c / 32];
+            bf16_row[c * 2..c * 2 + 2].copy_from_slice(&bf16_from_f32(val).to_le_bytes());
+        }
+        td.write_all(&bf16_row)?;
+    }
+    tracker.record_tensor(DType::BF16);
+    records.push(TensorIndexRecord {
+        name: name.to_string(),
+        dtype: DType::BF16,
+        shape: vec![rows as u64, cols as u64],
+        shard_index: tracker.current_shard(),
+        data_off: offset,
+        data_size: out_bytes,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod nemochonk_tests {
+    use super::*;
+    use mcf::bf16_from_f32;
+
+    #[test]
+    fn nemochonk_consolidated_mxfp4_qscale_and_tekken_pack_and_load() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-nemochonk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bf16_bytes = |n: usize, val: f32| -> Vec<u8> {
+            let u = bf16_from_f32(val);
+            let mut v = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                v.extend_from_slice(&u.to_le_bytes());
+            }
+            v
+        };
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        let dim = 64usize;
+        let hidden_dim = 128usize;
+        let vocab = 260usize;
+        let head_dim = 32usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let streams = 2usize;
+        let num_experts = 4usize;
+        let expert_hidden = 64usize;
+        let latent = 64usize;
+        let gdp_heads = 2usize;
+        let gdp_dk = 32usize;
+        let gdp_dv = 32usize;
+        let gdp_h = 2usize;
+        let conv_k = 4usize;
+
+        let params = format!(
+            r#"{{
+  "dim": {dim},
+  "n_layers": 3,
+  "head_dim": {head_dim},
+  "hidden_dim": {hidden_dim},
+  "n_heads": {n_heads},
+  "n_kv_heads": {n_kv_heads},
+  "rope_theta": 10000.0,
+  "norm_eps": 1e-05,
+  "vocab_size": {vocab},
+  "tied_embeddings": false,
+  "max_position_embeddings": 32,
+  "nope": "nope",
+  "dsa": {{ "topk": 4, "n_heads": 2, "head_dim": 32, "rope_head_dim": 0, "match_nope": true, "norm_eps": 1e-06, "sharing": "off" }},
+  "moe": {{
+    "num_experts": {num_experts},
+    "num_experts_per_tok": 2,
+    "num_expert_groups": 1,
+    "num_expert_groups_per_tok": 1,
+    "routed_scale": 2.5,
+    "expert_hidden_dim": {expert_hidden},
+    "num_shared_experts": 1,
+    "expert_latent_dim": {latent},
+    "expert_latent_rms_norm": true,
+    "shortcut_moe_pos1": true,
+    "renorm_strategy": "NORMALIZED_SIGMOID",
+    "use_load_balancing_bias": true,
+    "router_bias_space": "score"
+  }},
+  "hybrid_layer_pattern": "M*E",
+  "ffn_type": "squared_relu",
+  "squared_relu_tanh_clamp_scale": 16.0,
+  "unemb_logits_in_fp32": true,
+  "gdp": {{ "n_qk_heads": {gdp_heads}, "n_v_heads": {gdp_heads}, "qk_head_dim": {gdp_dk}, "v_head_dim": {gdp_dv}, "conv_kernel_size": {conv_k}, "output_gate": "mamba2", "decay": {{ "activation": "softplus", "lower_bound": null }}, "num_householder": {gdp_h} }},
+  "residual": {{ "wide_residual": {{ "num_residuals": {streams}, "wide_embedding": false, "write_init_scale": 0.01, "retention": {{ "init": 0.999, "max_forget": 0.1 }} }} }}
+}}"#
+        );
+        fs::write(dir.join("params.json"), params).unwrap();
+
+        let vocab_entries: Vec<String> = (0u8..=255)
+            .map(|b| {
+                format!(
+                    r#"{{"rank":{b},"token_bytes":"{}","token_str":null}}"#,
+                    data_encoding_b64(&[b])
+                )
+            })
+            .collect();
+        let tekken = format!(
+            r#"{{
+  "config": {{
+    "pattern": "(?i:'s|'t)|\\p{{N}}{{1,3}}(?=(?:\\p{{N}}{{3}})*(?!\\p{{N}}))|\\p{{N}}{{1,2}}|[^\\r\\n\\p{{L}}\\p{{N}}]?[\\p{{Lu}}\\p{{Lt}}\\p{{Lm}}\\p{{Lo}}\\p{{M}}]*[\\p{{Ll}}\\p{{Lm}}\\p{{Lo}}\\p{{M}}]+|\\s+(?!\\S)|\\s+",
+    "num_vocab_tokens": 260,
+    "default_vocab_size": 260,
+    "default_num_special_tokens": 4,
+    "version": "v15"
+  }},
+  "vocab": [{}],
+  "special_tokens": [
+    {{"rank":0,"token_str":"<unk>","is_control":true}},
+    {{"rank":1,"token_str":"<s>","is_control":true}},
+    {{"rank":2,"token_str":"</s>","is_control":true}},
+    {{"rank":3,"token_str":"[INST]","is_control":false}}
+  ]
+}}"#,
+            vocab_entries.join(",")
+        );
+        fs::write(dir.join("tekken.json"), tekken).unwrap();
+
+        let q_dim = gdp_heads * gdp_dk;
+        let k_dim = q_dim * gdp_h;
+        let v_dim = gdp_heads * gdp_dv;
+        let vp_dim = v_dim * gdp_h;
+        let mut tensors: Vec<(String, &'static str, Vec<u64>, Vec<u8>)> = vec![
+            (
+                "tok_embeddings.weight".into(),
+                "BF16",
+                vec![vocab as u64, dim as u64],
+                bf16_bytes(vocab * dim, 0.25),
+            ),
+            (
+                "norm.weight".into(),
+                "BF16",
+                vec![dim as u64],
+                bf16_bytes(dim, 1.0),
+            ),
+            (
+                "output.weight".into(),
+                "BF16",
+                vec![vocab as u64, dim as u64],
+                bf16_bytes(vocab * dim, 0.125),
+            ),
+            (
+                "wide_residual_readout.read_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.5),
+            ),
+            // Block 0 (M)
+            (
+                "layers.0.attention_norm.weight".into(),
+                "BF16",
+                vec![dim as u64],
+                bf16_bytes(dim, 1.0),
+            ),
+            (
+                "layers.0.attention_connection.reader.read_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.0.attention_connection.writer.write_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.0.attention_connection.writer.discount.retention_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 2.0),
+            ),
+            (
+                "layers.0.attention.wq.weight".into(),
+                "BF16",
+                vec![q_dim as u64, dim as u64],
+                bf16_bytes(q_dim * dim, 0.25),
+            ),
+            // Unquantized BF16 paired with `.qscale_weight`: must preserve BF16 untouched and skip `.qscale_weight`.
+            (
+                "layers.0.attention.wq.qscale_weight".into(),
+                "F32",
+                vec![q_dim as u64, (dim / 32) as u64],
+                f32_bytes(&vec![99.0; q_dim * (dim / 32)]),
+            ),
+            (
+                "layers.0.attention.wk.weight".into(),
+                "BF16",
+                vec![k_dim as u64, dim as u64],
+                bf16_bytes(k_dim * dim, 0.25),
+            ),
+            (
+                "layers.0.attention.wv.weight".into(),
+                "BF16",
+                vec![vp_dim as u64, dim as u64],
+                bf16_bytes(vp_dim * dim, 0.25),
+            ),
+            (
+                "layers.0.attention.wo.weight".into(),
+                "BF16",
+                vec![dim as u64, v_dim as u64],
+                bf16_bytes(dim * v_dim, 0.25),
+            ),
+            (
+                "layers.0.attention.wo_gate.weight".into(),
+                "BF16",
+                vec![v_dim as u64, dim as u64],
+                bf16_bytes(v_dim * dim, 0.25),
+            ),
+            (
+                "layers.0.attention.w_beta.weight".into(),
+                "BF16",
+                vec![(gdp_heads * gdp_h) as u64, dim as u64],
+                bf16_bytes(gdp_heads * gdp_h * dim, 0.25),
+            ),
+            (
+                "layers.0.attention.w_decay.weight".into(),
+                "BF16",
+                vec![gdp_heads as u64, dim as u64],
+                bf16_bytes(gdp_heads * dim, 0.25),
+            ),
+            (
+                "layers.0.attention.decay.A_log".into(),
+                "BF16",
+                vec![gdp_heads as u64],
+                bf16_bytes(gdp_heads, -0.5),
+            ),
+            (
+                "layers.0.attention.decay.dt_bias".into(),
+                "BF16",
+                vec![gdp_heads as u64],
+                bf16_bytes(gdp_heads, 0.0),
+            ),
+            (
+                "layers.0.attention.q_conv1d.weight".into(),
+                "BF16",
+                vec![q_dim as u64, conv_k as u64],
+                bf16_bytes(q_dim * conv_k, 0.25),
+            ),
+            (
+                "layers.0.attention.k_conv1d.weight".into(),
+                "BF16",
+                vec![k_dim as u64, conv_k as u64],
+                bf16_bytes(k_dim * conv_k, 0.25),
+            ),
+            (
+                "layers.0.attention.v_conv1d.weight".into(),
+                "BF16",
+                vec![vp_dim as u64, conv_k as u64],
+                bf16_bytes(vp_dim * conv_k, 0.25),
+            ),
+            (
+                "layers.0.attention.o_norm.weight".into(),
+                "BF16",
+                vec![v_dim as u64],
+                bf16_bytes(v_dim, 1.0),
+            ),
+            // Block 1 (*E)
+            (
+                "layers.1.attention_norm.weight".into(),
+                "BF16",
+                vec![dim as u64],
+                bf16_bytes(dim, 1.0),
+            ),
+            (
+                "layers.1.attention_connection.reader.read_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.1.attention_connection.writer.write_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.1.attention_connection.writer.discount.retention_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 2.0),
+            ),
+            (
+                "layers.1.attention.wq.weight".into(),
+                "BF16",
+                vec![(n_heads * head_dim) as u64, dim as u64],
+                bf16_bytes(n_heads * head_dim * dim, 0.25),
+            ),
+            (
+                "layers.1.attention.wk.weight".into(),
+                "BF16",
+                vec![(n_kv_heads * head_dim) as u64, dim as u64],
+                bf16_bytes(n_kv_heads * head_dim * dim, 0.25),
+            ),
+            (
+                "layers.1.attention.wv.weight".into(),
+                "BF16",
+                vec![(n_kv_heads * head_dim) as u64, dim as u64],
+                bf16_bytes(n_kv_heads * head_dim * dim, 0.25),
+            ),
+            (
+                "layers.1.attention.wo.weight".into(),
+                "BF16",
+                vec![dim as u64, (n_heads * head_dim) as u64],
+                bf16_bytes(dim * n_heads * head_dim, 0.25),
+            ),
+            (
+                "layers.1.ffn_norm.weight".into(),
+                "BF16",
+                vec![dim as u64],
+                bf16_bytes(dim, 1.0),
+            ),
+            (
+                "layers.1.ffn_connection.reader.read_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.1.ffn_connection.writer.write_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.1.ffn_connection.writer.discount.retention_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 2.0),
+            ),
+            (
+                "layers.1.shortcut_moe_reader.read_logit".into(),
+                "BF16",
+                vec![streams as u64],
+                bf16_bytes(streams, 0.1),
+            ),
+            (
+                "layers.1.shortcut_moe_pre_norm.weight".into(),
+                "BF16",
+                vec![dim as u64],
+                bf16_bytes(dim, 1.0),
+            ),
+            (
+                "layers.1.routed_expert_down_proj.weight".into(),
+                "BF16",
+                vec![latent as u64, dim as u64],
+                bf16_bytes(latent * dim, 0.25),
+            ),
+            (
+                "layers.1.routed_expert_norm.weight".into(),
+                "BF16",
+                vec![latent as u64],
+                bf16_bytes(latent, 1.0),
+            ),
+            (
+                "layers.1.routed_expert_up_proj.weight".into(),
+                "BF16",
+                vec![dim as u64, latent as u64],
+                bf16_bytes(dim * latent, 0.25),
+            ),
+            (
+                "layers.1.gate.weight".into(),
+                "BF16",
+                vec![num_experts as u64, dim as u64],
+                bf16_bytes(num_experts * dim, 0.25),
+            ),
+            (
+                "layers.1.router_biases".into(),
+                "F32",
+                vec![num_experts as u64],
+                f32_bytes(&vec![0.0; num_experts]),
+            ),
+            (
+                "layers.1.shared_experts.w1.weight".into(),
+                "BF16",
+                vec![expert_hidden as u64, dim as u64],
+                bf16_bytes(expert_hidden * dim, 0.25),
+            ),
+            (
+                "layers.1.shared_experts.w2.weight".into(),
+                "BF16",
+                vec![dim as u64, expert_hidden as u64],
+                bf16_bytes(dim * expert_hidden, 0.25),
+            ),
+        ];
+        for e in 0..num_experts {
+            for (proj, rows, cols) in [("w1", expert_hidden, latent), ("w2", latent, expert_hidden)]
+            {
+                tensors.push((
+                    format!("layers.1.experts.{e}.{proj}.weight"),
+                    "U8",
+                    vec![rows as u64, (cols / 2) as u64],
+                    vec![0x22; rows * cols / 2],
+                ));
+                tensors.push((
+                    format!("layers.1.experts.{e}.{proj}.weight_scale"),
+                    "U8",
+                    vec![rows as u64, (cols / 32) as u64],
+                    vec![127; rows * cols / 32],
+                ));
+            }
+        }
+        let tensor_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone()))
+            .collect();
+        let shard_name = "consolidated-00001-of-00001.safetensors";
+        super::tests::write_st(&dir.join(shard_name), &tensor_refs);
+        let weight_map: BTreeMap<String, &str> = tensors
+            .iter()
+            .map(|(n, _, _, _)| (n.clone(), shard_name))
+            .collect();
+        let index_json = serde_json::json!({ "weight_map": weight_map });
+        fs::write(
+            dir.join("consolidated.safetensors.index.json"),
+            serde_json::to_vec(&index_json).unwrap(),
+        )
+        .unwrap();
+
+        let out = dir.join("nemochonk.mcf");
+        let mut opts = PackOptions::from_args(
+            &PackArgs {
+                input_pos: None,
+                input: None,
+                output_pos: None,
+                output: None,
+                dedup: true,
+                model_safetensors: None,
+                tensor_align: 64,
+                cast: "keep".to_string(),
+                no_resources: false,
+                extra_weights: Vec::new(),
+                dequant_experts: false,
+                progress_every: 50,
+                config_json: None,
+                generation_config_json: None,
+                tokenizer_json: None,
+                tiktoken_model: None,
+                tekken_json: None,
+                tokenizer_config_json: None,
+                processor_config_json: None,
+                audio_tokenizer_dir: None,
+                vocab_json: None,
+                merges_txt: None,
+                chat_template: None,
+                no_integrity: true,
+                source_repo: None,
+                source_rev: None,
+                name: None,
+                split_size: None,
+            },
+            dir.clone(),
+            out.clone(),
+        )
+        .unwrap();
+        opts.dedup = false;
+        pack(&opts).unwrap();
+
+        let mapped = mcf::File::map(&out).unwrap();
+        assert_eq!(mapped.header().minor, 8);
+        assert!(mapped.section(SectionType::TEKKEN_JSON).is_some());
+        let mf = mantle_engine::model::ModelFile::map(&out).unwrap();
+        assert!(mf.tensor("layers.0.attention.wq.qscale_weight").is_none());
+        assert!(mf.tensor("layers.1.experts.0.w1.weight_scale").is_none());
+        let w1 = mf.tensor("layers.1.experts.w1.weight").unwrap();
+        assert_eq!(w1.dtype, DType::MXFP4);
+        assert_eq!(w1.shape, vec![4, 64, 64]);
+        let wq = mf.bytes("layers.0.attention.wq.weight").unwrap();
+        assert_eq!(bf16_to_f32(u16::from_le_bytes([wq[0], wq[1]])), 0.25);
+
+        let inst = mantle_engine::loader::load_model(
+            &out,
+            32,
+            &mantle_engine::loader::LoadOptions::default(),
+        )
+        .unwrap();
+        let src = mantle_tokenizer::from_mcf::load_tokenizer_source(
+            &mapped,
+            &mantle_tokenizer::from_mcf::TokenizerPaths::default(),
+        )
+        .unwrap();
+        let tok = mantle_tokenizer::Tokenizer::from_source(&src).unwrap();
+        let ids = tok.encode("[INST]1234").unwrap();
+        assert!(!ids.is_empty());
+        assert_eq!(inst.layers.len(), 2);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn data_encoding_b64(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[(n >> 18) & 63] as char);
+            out.push(TBL[(n >> 12) & 63] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[(n >> 6) & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[n & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }

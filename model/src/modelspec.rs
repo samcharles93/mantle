@@ -209,6 +209,8 @@ pub struct Mistral5Names {
     pub moe_latent_norm: Option<NameFn>,
     pub moe_shortcut_norm: Option<NameFn>,
     pub moe_shortcut_read: Option<NameFn>,
+    pub moe_experts_w1: Option<NameFn>,
+    pub moe_experts_w2: Option<NameFn>,
 }
 
 /// ZAYA-specific tensor name templates (`model_type: "zaya"`).
@@ -932,6 +934,8 @@ pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
             moe_latent_norm: ffn_name("routed_expert_norm.weight"),
             moe_shortcut_norm: ffn_name("shortcut_moe_pre_norm.weight"),
             moe_shortcut_read: ffn_name("shortcut_moe_reader.read_logit"),
+            moe_experts_w1: ffn_name("experts.w1.weight"),
+            moe_experts_w2: ffn_name("experts.w2.weight"),
         }),
         ..ArchNames::default()
     };

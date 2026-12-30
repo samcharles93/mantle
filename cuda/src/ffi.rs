@@ -1160,6 +1160,15 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaMxfp4MatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaNvfp4RoutedMatVecF32(
         codes: *const u8,

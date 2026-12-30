@@ -35,6 +35,14 @@ const TRAILING_WS_LOOKAHEAD: &str = r"\s+(?!\S)";
 /// capture identifies that alternative so [`find_spans`] can adjust the span.
 pub const WS_LOOKAHEAD_GROUP: &str = "__mcf_ws_lookahead";
 
+/// Lookahead patterns used in Tekken v15 (`mistral_common`) to group digit runs
+/// into chunks of 3 from the right (`1234567` -> `1`, `234`, `567`).
+const DIGITS_R2L_PAIR: &str = r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}";
+const DIGITS_R2L_SINGLE: &str = r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))";
+
+/// Named group that replaces [`DIGITS_R2L_PAIR`] / [`DIGITS_R2L_SINGLE`].
+pub const DIGITS_R2L_GROUP: &str = "__mcf_digits_r2l";
+
 /// Substrings still forcing [`LLAMA_COMPAT_PATTERN`] because RE2 lacks
 /// lookaround/backtracking; the `regex` crate supports `(?i:...)`, so it is not
 /// listed here.
@@ -48,7 +56,16 @@ pub fn compile(pattern: &str) -> Result<Option<Regex>, Error> {
     if pattern.is_empty() {
         return Ok(None);
     }
-    let lookahead_rewritten = pattern.replace(
+    let digits_rewritten = pattern
+        .replace(
+            DIGITS_R2L_PAIR,
+            &format!(r"(?P<{DIGITS_R2L_GROUP}>\p{{N}}+)"),
+        )
+        .replace(
+            DIGITS_R2L_SINGLE,
+            &format!(r"(?P<{DIGITS_R2L_GROUP}>\p{{N}}+)"),
+        );
+    let lookahead_rewritten = digits_rewritten.replace(
         TRAILING_WS_LOOKAHEAD,
         &format!(r"(?P<{WS_LOOKAHEAD_GROUP}>\s+)"),
     );
@@ -162,10 +179,10 @@ pub fn find_spans(regex: &Regex, text: &[u8]) -> Vec<(usize, usize)> {
     let runes = RuneText::new(text);
     let haystack = runes.as_str();
     let mut spans = Vec::new();
-    if !regex
+    let needs_capture_dispatch = regex
         .capture_names()
-        .any(|name| name == Some(WS_LOOKAHEAD_GROUP))
-    {
+        .any(|name| name == Some(WS_LOOKAHEAD_GROUP) || name == Some(DIGITS_R2L_GROUP));
+    if !needs_capture_dispatch {
         for m in regex.find_iter(haystack) {
             if let Some(span) = runes.span_to_orig(m.start(), m.end()) {
                 spans.push(span);
@@ -182,6 +199,31 @@ pub fn find_spans(regex: &Regex, text: &[u8]) -> Vec<(usize, usize)> {
         let (start, mut end) = (whole.start(), whole.end());
         if end <= start {
             position = if end > position { end } else { position + 1 };
+            continue;
+        }
+        if captures.name(DIGITS_R2L_GROUP).is_some() {
+            let matched = &haystack[start..end];
+            let mut boundaries: Vec<usize> = matched.char_indices().map(|(i, _)| i).collect();
+            let count = boundaries.len();
+            boundaries.push(matched.len());
+            let first = if count.is_multiple_of(3) {
+                3
+            } else {
+                count % 3
+            };
+            let mut ci = 0usize;
+            let mut step = first.min(count);
+            while ci < count {
+                let next_ci = (ci + step).min(count);
+                if let Some(span) =
+                    runes.span_to_orig(start + boundaries[ci], start + boundaries[next_ci])
+                {
+                    spans.push(span);
+                }
+                ci = next_ci;
+                step = 3;
+            }
+            position = end;
             continue;
         }
         if captures.name(WS_LOOKAHEAD_GROUP).is_some() && end < haystack.len() {
@@ -380,5 +422,39 @@ mod tests {
             vec![b"a".to_vec(), b"\n".to_vec(), b"\n".to_vec(), b"b".to_vec()]
         );
         assert_eq!(pieces(b"a\n\n"), vec![b"a".to_vec(), b"\n\n".to_vec()]);
+    }
+
+    #[test]
+    fn tekken_v15_pattern_compiles_natively_and_groups_digits_right_to_left() {
+        let tekken_pattern = concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|",
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|",
+            r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|",
+            r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        );
+        let re = compile(tekken_pattern)
+            .expect("compile")
+            .expect("non-empty");
+        assert!(re.as_str().contains(DIGITS_R2L_GROUP));
+        assert!(re.as_str().contains(WS_LOOKAHEAD_GROUP));
+        let pieces = |text: &str| -> Vec<String> {
+            find_spans(&re, text.as_bytes())
+                .into_iter()
+                .map(|(s, e)| text[s..e].to_string())
+                .collect()
+        };
+        assert_eq!(pieces("1"), vec!["1"]);
+        assert_eq!(pieces("12"), vec!["12"]);
+        assert_eq!(pieces("123"), vec!["123"]);
+        assert_eq!(pieces("1234"), vec!["1", "234"]);
+        assert_eq!(pieces("12345"), vec!["12", "345"]);
+        assert_eq!(pieces("123456"), vec!["123", "456"]);
+        assert_eq!(pieces("1234567"), vec!["1", "234", "567"]);
+        assert_eq!(
+            pieces("CamelCase foo   bar 4200 a/b\n"),
+            vec![
+                "Camel", "Case", " foo", "  ", " bar", " ", "4", "200", " a", "/b", "\n"
+            ]
+        );
     }
 }

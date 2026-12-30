@@ -17,6 +17,8 @@ use crate::error::{Result, import_error as err};
 
 /// The shard index file name in a sharded checkpoint directory.
 pub const SAFETENSORS_INDEX_FILE: &str = "model.safetensors.index.json";
+/// Alternative consolidated shard index file name (e.g. Mistral checkpoints).
+pub const CONSOLIDATED_SAFETENSORS_INDEX_FILE: &str = "consolidated.safetensors.index.json";
 
 const MAX_HEADER_SIZE: u64 = 256 << 20;
 const MAX_INDEX_JSON_SIZE: u64 = 64 << 20;
@@ -220,6 +222,10 @@ impl SafetensorsModel {
         if index.exists() {
             return Self::open_index(path, &index);
         }
+        let consolidated = path.join(CONSOLIDATED_SAFETENSORS_INDEX_FILE);
+        if consolidated.exists() {
+            return Self::open_index(path, &consolidated);
+        }
         Self::open(find_single(path)?)
     }
 
@@ -408,6 +414,32 @@ mod tests {
         .expect("index");
         let model = SafetensorsModel::open(&dir).expect("open");
         assert_eq!(model.tensor("y").expect("y").read_all().expect("read"), [9]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn consolidated_index_resolves_each_tensor_to_its_shard() {
+        let dir = scratch("consolidated");
+        write_file(
+            &dir,
+            "consolidated-00001-of-00002.safetensors",
+            r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[3],
+        );
+        write_file(
+            &dir,
+            "consolidated-00002-of-00002.safetensors",
+            r#"{"y":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[5],
+        );
+        fs::write(
+            dir.join(CONSOLIDATED_SAFETENSORS_INDEX_FILE),
+            r#"{"weight_map":{"x":"consolidated-00001-of-00002.safetensors","y":"consolidated-00002-of-00002.safetensors"}}"#,
+        )
+        .expect("index");
+        let model = SafetensorsModel::open(&dir).expect("open");
+        assert_eq!(model.tensor("x").expect("x").read_all().expect("read"), [3]);
+        assert_eq!(model.tensor("y").expect("y").read_all().expect("read"), [5]);
         fs::remove_dir_all(&dir).ok();
     }
 

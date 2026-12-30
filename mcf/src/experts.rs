@@ -15,7 +15,10 @@
 
 use crate::error::{McfError, Result};
 use crate::fp::bf16_from_f32;
-use crate::fp8::{MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, decode_mxfp8_row, decode_nvfp4_row};
+use crate::fp8::{
+    MXFP4_BLOCK_SIZE, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, decode_mxfp4_row, decode_mxfp8_row,
+    decode_nvfp4_row,
+};
 
 /// Which checkpoint expert format a tensor uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,8 @@ pub enum ExpertFormat {
     NvFp4,
     /// E4M3 values, E8M0 block scale per 32.
     MxFp8,
+    /// Codes packed two per byte, E8M0 block scale per 32.
+    MxFp4,
 }
 
 impl ExpertFormat {
@@ -32,13 +37,14 @@ impl ExpertFormat {
         match self {
             Self::NvFp4 => NVFP4_BLOCK_SIZE,
             Self::MxFp8 => MXFP8_BLOCK_SIZE,
+            Self::MxFp4 => MXFP4_BLOCK_SIZE,
         }
     }
 
     /// Output columns for a packed row of `packed_cols` bytes.
     pub fn columns(self, packed_cols: usize) -> usize {
         match self {
-            Self::NvFp4 => packed_cols * 2,
+            Self::NvFp4 | Self::MxFp4 => packed_cols * 2,
             Self::MxFp8 => packed_cols,
         }
     }
@@ -47,6 +53,7 @@ impl ExpertFormat {
         match self {
             Self::NvFp4 => "NVFP4",
             Self::MxFp8 => "MXFP8",
+            Self::MxFp4 => "MXFP4",
         }
     }
 }
@@ -170,7 +177,7 @@ fn dequantize_experts_with(t: &ExpertTensor<'_>, mut emit: impl FnMut(f32)) -> R
             }
             Some(amax.iter().map(|a| a / denominator).collect())
         }
-        ExpertFormat::MxFp8 => None,
+        ExpertFormat::MxFp8 | ExpertFormat::MxFp4 => None,
     };
 
     for e in 0..experts {
@@ -183,6 +190,7 @@ fn dequantize_experts_with(t: &ExpertTensor<'_>, mut emit: impl FnMut(f32)) -> R
             match format {
                 ExpertFormat::NvFp4 => decode_nvfp4_row(prow, srow, packed_cols, factor, &mut emit),
                 ExpertFormat::MxFp8 => decode_mxfp8_row(prow, srow, cols, &mut emit),
+                ExpertFormat::MxFp4 => decode_mxfp4_row(prow, srow, packed_cols, &mut emit),
             }
         }
     }
@@ -312,6 +320,37 @@ mod tests {
         )
         .expect("dequant");
         assert_eq!(read_bf16(&out, 0), 2.0);
+    }
+
+    #[test]
+    fn mxfp4_uses_e2m1_nibbles_and_e8m0_scales() {
+        let mut packed = [0u8; 16];
+        for (i, byte) in packed.iter_mut().enumerate().take(8) {
+            *byte = (2 * i) as u8 | (((2 * i + 1) as u8) << 4);
+        }
+        let scale = [128u8]; // 2^1 = 2.0
+        let mut out = vec![0u8; 32 * 2];
+        dequant(
+            ExpertFormat::MxFp4,
+            &packed,
+            &scale,
+            None,
+            1.0,
+            1,
+            1,
+            16,
+            &mut out,
+        )
+        .expect("dequant");
+        let want = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for (c, &v) in want.iter().enumerate() {
+            assert_eq!(read_bf16(&out, c), v * 2.0, "col {c}");
+        }
+        for c in 16..32 {
+            assert_eq!(read_bf16(&out, c), 0.0, "col {c}");
+        }
     }
 
     #[test]

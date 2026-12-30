@@ -1138,9 +1138,44 @@ pub enum DsaIndexerMode {
 }
 
 /// One routed expert operating in Mistral 5's compressed latent space.
+#[derive(Clone)]
 pub struct LatentShortcutMoeExpert {
     pub w1: Weight,
     pub w2: Weight,
+}
+
+/// Stacked rank-3 experts `[experts, expert_hidden, latent]` /
+/// `[experts, latent, expert_hidden]` for Mistral 5 latent MoE layers.
+#[derive(Clone)]
+pub struct StackedLatentExperts {
+    pub w1_name: String,
+    pub w2_name: String,
+    pub w1: StackedMat,
+    pub w2: StackedMat,
+    pub experts: usize,
+    pub expert_hidden: usize,
+    pub latent: usize,
+}
+
+/// Mistral 5 routed expert storage: either per-expert weights or two stacked
+/// rank-3 matrices (`experts.w1.weight`, `experts.w2.weight`).
+#[derive(Clone)]
+pub enum LatentMoeExperts {
+    Separate(Vec<LatentShortcutMoeExpert>),
+    Stacked(Box<StackedLatentExperts>),
+}
+
+impl LatentMoeExperts {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Stacked(stacked) => stacked.experts,
+            Self::Separate(experts) => experts.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Optional dense shared expert running beside the routed latent experts.
@@ -1161,7 +1196,7 @@ pub struct LatentShortcutMoeLayer {
     pub top_k: usize,
     pub routed_scale: f32,
     pub router_bias_in_logit_space: bool,
-    pub experts: Vec<LatentShortcutMoeExpert>,
+    pub experts: LatentMoeExperts,
     pub shared: Option<LatentShortcutSharedExpert>,
 }
 
@@ -2046,8 +2081,10 @@ impl Instance {
                         if let Some(shared) = moe.shared.as_mut() {
                             out.extend([&mut shared.w1, &mut shared.w2]);
                         }
-                        for expert in &mut moe.experts {
-                            out.extend([&mut expert.w1, &mut expert.w2]);
+                        if let LatentMoeExperts::Separate(experts) = &mut moe.experts {
+                            for expert in experts {
+                                out.extend([&mut expert.w1, &mut expert.w2]);
+                            }
                         }
                     }
                 }
@@ -2089,6 +2126,29 @@ impl Instance {
             }
             if let Some(zmoe) = layer.zaya_moe.as_mut() {
                 Self::push_stacked_slots(&mut zmoe.experts, name, hidden, &mut out);
+            }
+            if let Some(m5) = layer.mistral5.as_mut()
+                && let Mistral5Ffn::Moe { moe, .. } = &mut m5.ffn
+                && let LatentMoeExperts::Stacked(stacked) = &mut moe.experts
+            {
+                if stacked.w1_name == name {
+                    out.push(StackedWeightSlot {
+                        name: &stacked.w1_name,
+                        weight: &mut stacked.w1,
+                        experts: stacked.experts,
+                        rows_per_expert: stacked.expert_hidden,
+                        cols: stacked.latent,
+                    });
+                }
+                if stacked.w2_name == name {
+                    out.push(StackedWeightSlot {
+                        name: &stacked.w2_name,
+                        weight: &mut stacked.w2,
+                        experts: stacked.experts,
+                        rows_per_expert: stacked.latent,
+                        cols: stacked.expert_hidden,
+                    });
+                }
             }
         }
         out
@@ -2277,6 +2337,80 @@ mod tests {
         assert_eq!(down_slot.rows_per_expert, hidden);
         assert_eq!(down_slot.cols, intermediate);
         assert!(instance.stacked_slots_named("no.such.tensor").is_empty());
+    }
+
+    #[test]
+    fn stacked_slots_named_exposes_mistral5_latent_expert_stack_dimensions() {
+        use super::{
+            DsaIndexerMode, LatentMoeExperts, LatentShortcutMoeLayer, LoadedVec, Mistral5Ffn,
+            Mistral5Layer, StackedLatentExperts, StackedMat, Weight, WideResidualConn,
+        };
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let mut instance =
+            crate::loader::load_model(&path, 0, &crate::loader::LoadOptions::default())
+                .expect("load tiny qwen4");
+        let w1_mat = crate::model::Mat::from_owned(8, 64, mcf::DType::F32, vec![0u8; 8 * 64 * 4])
+            .expect("w1 mat");
+        let w2_mat = crate::model::Mat::from_owned(128, 4, mcf::DType::F32, vec![0u8; 128 * 4 * 4])
+            .expect("w2 mat");
+        let dummy = Weight::Dense {
+            name: "dummy".to_string(),
+            mat: crate::model::Mat::from_owned(64, 64, mcf::DType::F32, vec![0u8; 64 * 64 * 4])
+                .expect("dummy mat"),
+        };
+        let lv = |name: &str, values: Vec<f32>| LoadedVec {
+            name: name.to_string(),
+            dtype: mcf::DType::F32,
+            values,
+        };
+        let make_conn = || WideResidualConn {
+            read_logit: lv("r", vec![0.0]),
+            write_logit: lv("w", vec![0.0]),
+            retention_logit: lv("ret", vec![0.0]),
+        };
+        instance.layers[0].mistral5 = Some(Box::new(Mistral5Layer {
+            attn_conn: make_conn(),
+            dsa_indexer: DsaIndexerMode::None,
+            ffn: Mistral5Ffn::Moe {
+                ffn_conn: make_conn(),
+                ffn_norm: None,
+                moe: Box::new(LatentShortcutMoeLayer {
+                    shortcut_read_logit: lv("sr", vec![0.0]),
+                    shortcut_pre_norm: lv("sn", vec![1.0; 64]),
+                    down_proj: dummy.clone(),
+                    latent_norm: None,
+                    up_proj: dummy.clone(),
+                    router: dummy,
+                    router_biases: None,
+                    top_k: 1,
+                    routed_scale: 1.0,
+                    router_bias_in_logit_space: false,
+                    experts: LatentMoeExperts::Stacked(Box::new(StackedLatentExperts {
+                        w1_name: "layers.3.experts.w1.weight".to_string(),
+                        w2_name: "layers.3.experts.w2.weight".to_string(),
+                        w1: StackedMat::Dense(w1_mat),
+                        w2: StackedMat::Dense(w2_mat),
+                        experts: 2,
+                        expert_hidden: 4,
+                        latent: 64,
+                    })),
+                    shared: None,
+                }),
+            },
+        }));
+        let s1 = instance.stacked_slots_named("layers.3.experts.w1.weight");
+        assert_eq!(s1.len(), 1);
+        assert_eq!(
+            (s1[0].experts, s1[0].rows_per_expert, s1[0].cols),
+            (2, 4, 64)
+        );
+        let s2 = instance.stacked_slots_named("layers.3.experts.w2.weight");
+        assert_eq!(s2.len(), 1);
+        assert_eq!(
+            (s2[0].experts, s2[0].rows_per_expert, s2[0].cols),
+            (2, 64, 4)
+        );
     }
 
     #[test]

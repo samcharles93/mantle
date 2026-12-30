@@ -48,6 +48,8 @@ impl DType {
     pub const NVFP4: Self = Self(0x0080);
     /// Native MXFP8 expert payload (v1.3); compound regions.
     pub const MXFP8: Self = Self(0x0081);
+    /// Native MXFP4 expert payload (v1.8); compound regions.
+    pub const MXFP4: Self = Self(0x0082);
 
     pub fn is_uq(self) -> bool {
         crate::uq::is_uq_dtype(self)
@@ -78,7 +80,9 @@ impl DType {
     /// file that uses none of a version's dtypes stays readable by older
     /// readers.
     pub fn min_minor(self) -> u16 {
-        if self.is_aq() {
+        if self == Self::MXFP4 {
+            8
+        } else if self.is_aq() {
             6
         } else if self.is_tc() {
             5
@@ -129,6 +133,7 @@ impl DType {
                 | Self::UQ8
                 | Self::NVFP4
                 | Self::MXFP8
+                | Self::MXFP4
         ) || self.is_gq()
             || self.is_nq()
             || self.is_tq()
@@ -185,6 +190,7 @@ impl fmt::Display for DType {
             Self::UQ8 => f.write_str("uq8"),
             Self::NVFP4 => f.write_str("nvfp4"),
             Self::MXFP8 => f.write_str("mxfp8"),
+            Self::MXFP4 => f.write_str("mxfp4"),
             other => write!(f, "dtype(0x{:04X})", other.0),
         }
     }

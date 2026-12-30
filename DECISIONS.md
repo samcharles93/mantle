@@ -846,6 +846,36 @@ candidate reductions. Record the input container, binary identity, source
 commit, and evaluation conditions with each result. Results without that context
 don't justify changing these defaults.
 
+## ADR-031: Native MXFP4 experts (v1.8), Tekken section, and pack-time stacking for Mistral 5
+
+Status: accepted (2026-12-31)
+
+Context: NemoChonk / Mistral 5 (`mistral_large5`, e.g. 95B Nano) publishes 512
+unstacked MXFP4 routed experts per MoE layer (`experts.{e}.w{1,2}.weight` with
+E8M0 `.weight_scale`), `consolidated.safetensors.index.json`, `tekken.json`
+(33.5 MB), and BF16 linear weights with `F32` `.qscale_weight` metadata tensors
+already applied to the BF16 weights. Storing 28,672 unstacked rank-2 expert
+tensors would bloat `TensorIndex` and exhaust file descriptors during `mantle
+probe` calibration, while dequantising MXFP4 to BF16 at pack time would double
+container size to ~100+ GiB.
+
+Decision:
+
+1. Introduce MCF v1.8 with `DType::MXFP4 = 0x0082` (rank-3 `[experts, rows, cols]`
+   compound payload: `BlockScales` E8M0 per 32 weights at offset 0 followed by
+   64-byte-aligned E2M1 packed nibbles, mirroring `MXFP8` with `cols / 2` code
+   bytes per row) and `SectionType::TEKKEN_JSON = 0x010A` (128 MiB limit).
+   Containers that do not use `DType::MXFP4` stay byte-identical at their
+   minimal minor version.
+2. Stack unstacked `{prefix}.experts.{e}.w{1,2}.weight` groups into rank-3
+   `{prefix}.experts.w{1,2}.weight` tensors directly during `mantle pack` via
+   streaming I/O, and provide slice-streaming `encode_*_stacked_from_slices`
+   encoders so downstream quantisation (`tc2-64` / `tc3-128`) decodes one
+   expert slice at a time in parallel.
+3. Skip `.qscale_weight` companions during `mantle pack` when their sibling
+   `.weight` is already `BF16`/`F16`/`F32` (only dequantising `e4m3 * qscale`
+   if the sibling is `F8_E4M3`).
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

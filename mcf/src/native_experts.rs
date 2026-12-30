@@ -1,8 +1,9 @@
-//! Native NVFP4 (0x0080) and MXFP8 (0x0081) expert payloads, MCF v1.3.
+//! Native NVFP4 (0x0080), MXFP8 (0x0081), and MXFP4 (0x0082) expert payloads,
+//! MCF v1.3 / v1.8.
 //!
-//! Both are compound layouts for a rank-3 tensor `[experts, rows, cols]`,
-//! carrying the published checkpoint's expert bytes unchanged. Each region is
-//! 64-byte aligned, following the gq* precedent.
+//! Compound layouts for a rank-3 tensor `[experts, rows, cols]`, carrying the
+//! published checkpoint's expert bytes unchanged. Each region is 64-byte
+//! aligned, following the gq* precedent.
 //!
 //! NVFP4:
 //! - ExpertFactor: `experts` f32 values, `amax[e] / outer_scale_denominator`
@@ -15,6 +16,12 @@
 //! - BlockScales: one E8M0 byte per 32 values (`2^(s - 127)`),
 //!   `experts * rows * cols / 32`.
 //! - Codes: one E4M3 byte per value, row major, `experts * rows * cols`.
+//!
+//! MXFP4:
+//! - BlockScales: one E8M0 byte per 32 values (`2^(s - 127)`),
+//!   `experts * rows * cols / 32`.
+//! - Codes: E2M1 pairs, the even element in the low nibble, row major,
+//!   `experts * rows * cols / 2` bytes.
 
 use std::ops::Range;
 
@@ -29,6 +36,8 @@ use crate::quant_payload::align64;
 pub const NVFP4: DType = DType(0x0080);
 /// MXFP8 expert tensor dtype.
 pub const MXFP8: DType = DType(0x0081);
+/// MXFP4 expert tensor dtype.
+pub const MXFP4: DType = DType(0x0082);
 
 fn err(message: &'static str) -> McfError {
     McfError::InvalidInput(message)
@@ -56,14 +65,15 @@ impl NativeExpertLayout {
         match self.format {
             ExpertFormat::NvFp4 => NVFP4,
             ExpertFormat::MxFp8 => MXFP8,
+            ExpertFormat::MxFp4 => MXFP4,
         }
     }
 
-    /// Code bytes in one row: two E2M1 codes per byte for `NVFP4`, one E4M3 per
-    /// value for `MXFP8`.
+    /// Code bytes in one row: two E2M1 codes per byte for `NVFP4`/`MXFP4`, one
+    /// E4M3 per value for `MXFP8`.
     pub fn packed_cols(&self) -> usize {
         match self.format {
-            ExpertFormat::NvFp4 => self.cols / 2,
+            ExpertFormat::NvFp4 | ExpertFormat::MxFp4 => self.cols / 2,
             ExpertFormat::MxFp8 => self.cols,
         }
     }
@@ -108,13 +118,9 @@ impl NativeExpertLayout {
     }
 }
 
-/// Validates a rank-3 shape and computes the payload layout. `raw_len` must be
-/// the exact payload size.
-pub fn layout_for(
-    format: ExpertFormat,
-    shape: &[u64],
-    raw_len: usize,
-) -> Result<NativeExpertLayout> {
+/// Computes the payload layout from a rank-3 shape without requiring an
+/// existing payload length.
+pub fn layout_for_shape(format: ExpertFormat, shape: &[u64]) -> Result<NativeExpertLayout> {
     if shape.len() != 3 {
         return Err(err(
             "mcf: native expert tensors are rank 3 [experts, rows, cols]",
@@ -139,7 +145,7 @@ pub fn layout_for(
         .ok_or(err("mcf: expert tensor too large"))?;
     let scales_len = (elems / block) as u64;
     let codes_len = match format {
-        ExpertFormat::NvFp4 => (elems / 2) as u64,
+        ExpertFormat::NvFp4 | ExpertFormat::MxFp4 => (elems / 2) as u64,
         ExpertFormat::MxFp8 => elems as u64,
     };
     let (factors_off, factors_len, scales_off) = match format {
@@ -150,7 +156,7 @@ pub fn layout_for(
             let scales_off = align64(factors_len).ok_or(err("mcf: expert tensor too large"))?;
             (Some(0), factors_len, scales_off)
         }
-        ExpertFormat::MxFp8 => (None, 0, 0),
+        ExpertFormat::MxFp8 | ExpertFormat::MxFp4 => (None, 0, 0),
     };
     let codes_off = scales_off
         .checked_add(scales_len)
@@ -159,9 +165,7 @@ pub fn layout_for(
     let total_bytes = codes_off
         .checked_add(codes_len)
         .ok_or(err("mcf: expert tensor too large"))?;
-    if total_bytes != raw_len as u64 {
-        return Err(err("mcf: native expert payload size mismatch"));
-    }
+    usize::try_from(total_bytes).map_err(|_| err("mcf: expert tensor too large"))?;
     Ok(NativeExpertLayout {
         format,
         experts,
@@ -175,6 +179,20 @@ pub fn layout_for(
         codes_len,
         total_bytes,
     })
+}
+
+/// Validates a rank-3 shape and computes the payload layout. `raw_len` must be
+/// the exact payload size.
+pub fn layout_for(
+    format: ExpertFormat,
+    shape: &[u64],
+    raw_len: usize,
+) -> Result<NativeExpertLayout> {
+    let layout = layout_for_shape(format, shape)?;
+    if layout.total_bytes != raw_len as u64 {
+        return Err(err("mcf: native expert payload size mismatch"));
+    }
+    Ok(layout)
 }
 
 /// Assembles a native expert payload from the checkpoint's pieces. `factors`
@@ -204,8 +222,10 @@ pub fn encode(
             }
         }
         (ExpertFormat::NvFp4, None) => return Err(err("mcf: NVFP4 experts need factors")),
-        (ExpertFormat::MxFp8, Some(_)) => return Err(err("mcf: MXFP8 experts carry no factors")),
-        (ExpertFormat::MxFp8, None) => {}
+        (ExpertFormat::MxFp8 | ExpertFormat::MxFp4, Some(_)) => {
+            return Err(err("mcf: MXFP8/MXFP4 experts carry no factors"));
+        }
+        (ExpertFormat::MxFp8 | ExpertFormat::MxFp4, None) => {}
     }
     let mut out = vec![0u8; layout.total_bytes as usize];
     if let (Some(off), Some(f)) = (layout.factors_off, factors) {
@@ -223,45 +243,8 @@ pub fn encode(
 
 /// The exact payload size for a shape.
 pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize> {
-    // layout_for validates against a length; compute it independently here.
-    if shape.len() != 3 {
-        return Err(err(
-            "mcf: native expert tensors are rank 3 [experts, rows, cols]",
-        ));
-    }
-    if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
-        return Err(err("mcf: native expert tensor has an empty dimension"));
-    }
-    let block = format.block() as u64;
-    if block == 0 || !shape[2].is_multiple_of(block) {
-        return Err(err("mcf: native expert columns are not whole scale blocks"));
-    }
-    let elems = shape[0]
-        .checked_mul(shape[1])
-        .and_then(|n| n.checked_mul(shape[2]))
-        .ok_or(err("mcf: expert tensor too large"))?;
-    let scales = elems / block;
-    let codes = match format {
-        ExpertFormat::NvFp4 => elems / 2,
-        ExpertFormat::MxFp8 => elems,
-    };
-    let factors = match format {
-        ExpertFormat::NvFp4 => align64(
-            shape[0]
-                .checked_mul(4)
-                .ok_or(err("mcf: expert tensor too large"))?,
-        )
-        .ok_or(err("mcf: expert tensor too large"))?,
-        ExpertFormat::MxFp8 => 0,
-    };
-    let codes_off = factors
-        .checked_add(scales)
-        .and_then(align64)
-        .ok_or(err("mcf: expert tensor too large"))?;
-    let total = codes_off
-        .checked_add(codes)
-        .ok_or(err("mcf: expert tensor too large"))?;
-    usize::try_from(total).map_err(|_| err("mcf: expert tensor too large"))
+    let layout = layout_for_shape(format, shape)?;
+    Ok(layout.total_bytes as usize)
 }
 
 fn decode_with<T>(
@@ -295,12 +278,53 @@ fn decode_with<T>(
         denominator: 1.0,
         experts: layout.experts,
         rows: layout.rows,
-        packed_cols: match layout.format {
-            ExpertFormat::NvFp4 => layout.cols / 2,
-            ExpertFormat::MxFp8 => layout.cols,
-        },
+        packed_cols: layout.packed_cols(),
     };
     decode(&tensor, out)
+}
+
+/// Dequantises one expert slice `[rows, cols]` of a native payload to `f32`,
+/// exact in `f32`, without allocating or decoding the other experts.
+pub fn decode_expert_slice_to_f32(
+    payload: &[u8],
+    layout: &NativeExpertLayout,
+    expert: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if payload.len() as u64 != layout.total_bytes {
+        return Err(err("mcf: native expert payload size mismatch"));
+    }
+    let (codes_range, scales_range, factors_range) = layout
+        .expert_ranges(expert)
+        .ok_or(err("mcf: expert index out of range"))?;
+    let codes = payload
+        .get(codes_range)
+        .ok_or(err("mcf: native expert codes out of range"))?;
+    let scales = payload
+        .get(scales_range)
+        .ok_or(err("mcf: native expert scales out of range"))?;
+    let factor = if factors_range.is_empty() {
+        None
+    } else {
+        let bytes = payload
+            .get(factors_range)
+            .ok_or(err("mcf: native expert factor out of range"))?;
+        let arr: [u8; 4] = bytes
+            .try_into()
+            .map_err(|_| err("mcf: native expert factor length mismatch"))?;
+        Some([f32::from_le_bytes(arr)])
+    };
+    let tensor = ExpertTensor {
+        format: layout.format,
+        packed: codes,
+        scale: scales,
+        amax: factor.as_ref().map(|f| f.as_slice()),
+        denominator: 1.0,
+        experts: 1,
+        rows: layout.rows,
+        packed_cols: layout.packed_cols(),
+    };
+    dequantize_experts_to_f32(&tensor, out)
 }
 
 /// Dequantises a native payload to bf16 bytes, exact in f32.
@@ -365,6 +389,30 @@ mod tests {
         let mut out = vec![0u8; 32 * 2];
         decode_to_bf16(&payload, &layout, &mut out).expect("decode");
         assert!(values(&out).iter().all(|v| *v == 2.0));
+    }
+
+    #[test]
+    fn mxfp4_round_trips_and_decodes_per_slice() {
+        let shape = [2u64, 2, 32];
+        let mut codes = [0u8; 2 * 2 * 16];
+        for (i, byte) in codes.iter_mut().enumerate() {
+            *byte = ((i % 7 + 1) as u8) | (((8 + (i % 7 + 1)) as u8) << 4);
+        }
+        let scales = [127u8, 128, 126, 129];
+        let payload = encode(ExpertFormat::MxFp4, &shape, &codes, &scales, None).expect("encode");
+        let layout = layout_for(ExpertFormat::MxFp4, &shape, payload.len()).expect("layout");
+        assert_eq!(layout.dtype(), MXFP4);
+        assert_eq!(layout.factors_off, None);
+        assert_eq!(layout.scales_off, 0);
+        assert_eq!(layout.codes_off, 64);
+
+        let mut all = vec![0.0f32; 2 * 2 * 32];
+        decode_to_f32(&payload, &layout, &mut all).expect("decode all");
+        for e in 0..2 {
+            let mut slice = vec![0.0f32; 2 * 32];
+            decode_expert_slice_to_f32(&payload, &layout, e, &mut slice).expect("decode slice");
+            assert_eq!(slice, all[e * 64..(e + 1) * 64], "expert {e}");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod normalizer;
 mod pretok;
 mod regex_compat;
 mod special;
+mod tekken;
 mod tiktoken;
 mod tokenizer;
 

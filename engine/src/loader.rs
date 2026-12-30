@@ -40,14 +40,15 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, QuantCacheKey, element_size};
 use crate::runtime::{
     AffineScaleBias, CcaLayer, ConvKernel, DsaIndexer, DsaIndexerMode, EdaRouter, GdpLayer,
-    HeadInput, Instance, LatentLoopConfig, LatentLoopWeights, LatentShortcutMoeExpert,
-    LatentShortcutMoeLayer, LatentShortcutSharedExpert, Layer, LinearBias, LoadedVec,
-    LoopConditionerWeights, LoopConditioning, LoopKvMode, LoopSeamWeights, LoopStateUpdateWeights,
-    MambaLayer, Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, MoEActivation,
-    MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NextnMtpWeights, NgramEmbedding,
-    PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual, ResidualScaling, ShortConvLayer,
-    StackedExperts, StackedMat, StackedRows, StreamMixer, TapDrafterLayerWeights,
-    TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight, WideResidualConn, ZayaMoeLayer,
+    HeadInput, Instance, LatentLoopConfig, LatentLoopWeights, LatentMoeExperts,
+    LatentShortcutMoeExpert, LatentShortcutMoeLayer, LatentShortcutSharedExpert, Layer, LinearBias,
+    LoadedVec, LoopConditionerWeights, LoopConditioning, LoopKvMode, LoopSeamWeights,
+    LoopStateUpdateWeights, MambaLayer, Mistral5Config, Mistral5Ffn, Mistral5Globals,
+    Mistral5Layer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig,
+    NextnMtpWeights, NgramEmbedding, PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual,
+    ResidualScaling, ShortConvLayer, StackedExperts, StackedLatentExperts, StackedMat, StackedRows,
+    StreamMixer, TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight,
+    WideResidualConn, ZayaMoeLayer,
 };
 use crate::vision;
 
@@ -437,7 +438,10 @@ fn validate_spec_inventory(
         .iter()
         .map(LayerLoadConfig::geometry)
         .collect();
-    let expected: BTreeSet<String> = inventory.tensor_names(cfg).into_iter().collect();
+    let expected: BTreeSet<String> = inventory
+        .container_tensor_names(cfg, &|name| model.tensor(name).is_some())
+        .into_iter()
+        .collect();
     for name in &expected {
         let entry = model
             .tensor(name)
@@ -457,9 +461,14 @@ fn validate_spec_inventory(
         }
         if inventory.is_expert_tensor(cfg, name) {
             match entry.dtype {
-                // Native NVFP4 and MXFP8 experts stay zero-copy; see `load_stacked_mat`.
-                DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8 => {}
-                // nq4 and tq stacks are decoded per expert in the matvec.
+                // Native NVFP4, MXFP8, and MXFP4 experts stay zero-copy; see `load_stacked_mat`.
+                DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::NVFP4
+                | DType::MXFP8
+                | DType::MXFP4 => {}
+                // nq4, tq, tc*, and q8 stacks are decoded per expert in the matvec.
                 dtype if is_stacked_quant_dtype(dtype) => {}
                 other => {
                     return Err(LoadError::Unsupported(format!(
@@ -4590,24 +4599,50 @@ fn load_mistral5_moe(
         None
     };
 
-    let w1_fn = names
-        .moe_expert_up
+    let stacked_w1 = m5_names
+        .moe_experts_w1
         .as_ref()
-        .ok_or_else(|| LoadError::Unsupported("mistral5 missing moe_expert_up".to_string()))?;
-    let w2_fn = names
-        .moe_expert_down
+        .map(|f| f(i))
+        .filter(|n| !n.is_empty());
+    let stacked_w2 = m5_names
+        .moe_experts_w2
         .as_ref()
-        .ok_or_else(|| LoadError::Unsupported("mistral5 missing moe_expert_down".to_string()))?;
-    let mut experts = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        let e1_name = w1_fn(i, e as i64);
-        let e2_name = w2_fn(i, e as i64);
-        let w1 = load_mat(model, &e1_name, true, opts)?;
-        let w2 = load_mat(model, &e2_name, true, opts)?;
-        expect_shaped(&w1, expert_hidden, latent, &e1_name)?;
-        expect_shaped(&w2, latent, expert_hidden, &e2_name)?;
-        experts.push(LatentShortcutMoeExpert { w1, w2 });
-    }
+        .map(|f| f(i))
+        .filter(|n| !n.is_empty());
+    let experts = if let (Some(w1_name), Some(w2_name)) = (stacked_w1, stacked_w2)
+        && (model.tensor(&w1_name).is_some() || model.tensor(&w2_name).is_some())
+    {
+        let w1 = load_stacked_mat(model, &w1_name, [num_experts, expert_hidden, latent])?;
+        let w2 = load_stacked_mat(model, &w2_name, [num_experts, latent, expert_hidden])?;
+        LatentMoeExperts::Stacked(Box::new(StackedLatentExperts {
+            w1_name,
+            w2_name,
+            w1,
+            w2,
+            experts: num_experts,
+            expert_hidden,
+            latent,
+        }))
+    } else {
+        let w1_fn = names
+            .moe_expert_up
+            .as_ref()
+            .ok_or_else(|| LoadError::Unsupported("mistral5 missing moe_expert_up".to_string()))?;
+        let w2_fn = names.moe_expert_down.as_ref().ok_or_else(|| {
+            LoadError::Unsupported("mistral5 missing moe_expert_down".to_string())
+        })?;
+        let mut separate = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let e1_name = w1_fn(i, e as i64);
+            let e2_name = w2_fn(i, e as i64);
+            let w1 = load_mat(model, &e1_name, true, opts)?;
+            let w2 = load_mat(model, &e2_name, true, opts)?;
+            expect_shaped(&w1, expert_hidden, latent, &e1_name)?;
+            expect_shaped(&w2, latent, expert_hidden, &e2_name)?;
+            separate.push(LatentShortcutMoeExpert { w1, w2 });
+        }
+        LatentMoeExperts::Separate(separate)
+    };
 
     let (ffn_norm, shared) = if num_shared > 0 {
         let ffn_norm_name = require_name(&names.ffn_norm, i, "mistral5 shared ffn_norm")?;
@@ -5882,9 +5917,9 @@ fn load_stacked_mat(
         DType::F32 | DType::BF16 | DType::F16 => {
             Ok(StackedMat::Dense(Mat::from_model_flattened(model, name)?))
         }
-        DType::NVFP4 | DType::MXFP8 => Ok(StackedMat::Native(NativeExpertMat::from_model(
-            model, name, want,
-        )?)),
+        DType::NVFP4 | DType::MXFP8 | DType::MXFP4 => Ok(StackedMat::Native(
+            NativeExpertMat::from_model(model, name, want)?,
+        )),
         dtype if is_stacked_quant_dtype(dtype) => {
             Ok(StackedMat::Quant(Mat::from_model_flattened(model, name)?))
         }
@@ -6778,6 +6813,7 @@ mod tests {
         for (format, dtype) in [
             (mcf::ExpertFormat::NvFp4, DType::NVFP4),
             (mcf::ExpertFormat::MxFp8, DType::MXFP8),
+            (mcf::ExpertFormat::MxFp4, DType::MXFP4),
         ] {
             let (codes, scales) = match format {
                 mcf::ExpertFormat::NvFp4 => (
@@ -6786,6 +6822,10 @@ mod tests {
                 ),
                 mcf::ExpertFormat::MxFp8 => (
                     vec![0x40u8; EXPERTS * ROWS * COLS],
+                    vec![0x7fu8; EXPERTS * ROWS * COLS / 32],
+                ),
+                mcf::ExpertFormat::MxFp4 => (
+                    vec![0x31u8; EXPERTS * ROWS * COLS / 2],
                     vec![0x7fu8; EXPERTS * ROWS * COLS / 32],
                 ),
             };
@@ -6797,7 +6837,7 @@ mod tests {
                     &scales,
                     match format {
                         mcf::ExpertFormat::NvFp4 => Some(factors.as_slice()),
-                        mcf::ExpertFormat::MxFp8 => None,
+                        mcf::ExpertFormat::MxFp8 | mcf::ExpertFormat::MxFp4 => None,
                     },
                 )
                 .expect("encode native experts");

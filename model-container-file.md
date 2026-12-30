@@ -57,6 +57,10 @@ Readers must reject unsupported major versions and any file whose header minor v
 - 0x0108: AuxData (optional; deterministic named auxiliary blobs such as
   `integrity.v1`, `provenance.v1`, and `signature.v1`). Readers MUST tolerate
   its absence and MUST ignore unknown entry names.
+- 0x0109: tiktoken.model rank file (optional; embedded when a checkpoint ships
+  a tiktoken `.model` file instead of `tokenizer.json`).
+- 0x010A: tekken.json tokenizer file (v1.8; optional; embedded for Mistral
+  Tekken checkpoints such as Mistral 5 / NemoChonk).
 
 ### 0x0001 ModelInfo standard extras (version 1)
 
@@ -188,7 +192,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeMXFP4, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a header major or
@@ -225,6 +229,7 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x50-0x56 | DTypeGQ (b=2..8, G=32) | Group (v1.2) | b-bit codes, bf16 scale per 32 columns | Symmetric group weights (GSQ, compressed-tensors). |
 | 0x80 | DTypeNVFP4 | Native block (v1.3) | E2M1 codes, E4M3 scale per 16, per-expert f32 factor, rank 3 | Published NVFP4 expert weights (Inkling-2-Mini). |
 | 0x81 | DTypeMXFP8 | Native block (v1.3) | E4M3 values, E8M0 scale per 32, rank 3 | Published MXFP8 expert weights. |
+| 0x82 | DTypeMXFP4 | Native block (v1.8) | E2M1 codes, E8M0 scale per 32, rank 3 | Published MXFP4 expert weights (Mistral 5 / NemoChonk). |
 | 0x60-0x66 | DTypeGQ (b=2..8, G=64) | Group (v1.2) | b-bit codes, bf16 scale per 64 columns | Symmetric group weights. |
 | 0x70-0x76 | DTypeGQ (b=2..8, G=128) | Group (v1.2) | b-bit codes, bf16 scale per 128 columns | Symmetric group weights. |
 | 0x90-0x92 | DTypeNQ4 (G=32, 64, 128) | Table (v1.4) | 4-bit indices into a fixed 16-level int8 table, bf16 scale per G columns | Non-uniform 4-bit weights without a stored codebook. |
@@ -281,9 +286,9 @@ Sub-regions appear in order as `GroupScales` (`f16 * rows * ceil(cols/G)`) at of
 `align64(bias_off + bias_bytes)`. `QuantRecord.Domain` is `DomainWeights` (0), `BlockSize` is `G`, and `SuperSize` is
 `0`. Readers that support only earlier minors reject files using them at the header.
 
-#### NVFP4 (0x80) and MXFP8 (0x81) payload layout
+#### NVFP4 (0x80), MXFP8 (0x81), and MXFP4 (0x82) payload layout
 
-`cols` must be a multiple of 16 for NVFP4 and 32 for MXFP8. Regions appear in this order:
+`cols` must be a multiple of 16 for NVFP4 and 32 for MXFP8/MXFP4. Regions appear in this order:
 
 ```
 NVFP4
@@ -294,11 +299,17 @@ NVFP4
 MXFP8
   BlockScales    E8M0 x experts*rows*cols/32      offset 0, scale value 2^(s - 127)
   Codes          E4M3 x experts*rows*cols         offset align64(scales end)
+MXFP4 (v1.8)
+  BlockScales    E8M0 x experts*rows*cols/32      offset 0, scale value 2^(s - 127)
+  Codes          E2M1 pairs, even element in the low nibble, row major,
+                 experts*rows*cols/2 bytes        offset align64(scales end)
 ```
 
-Packing folds `amax / outer_scale_denominator` into `ExpertFactor`, so the per-expert factor is stored once and
-the dequantised value is `E2M1[code] * E4M3[scale] * factor[expert]`. `QuantRecord.BlockSize` is 16 or 32 and
-`SuperSize` is 0. The payload ends after the codes region; there is no trailing padding region.
+Packing folds `amax / outer_scale_denominator` into `ExpertFactor` for NVFP4, so the per-expert factor is stored once and
+the dequantised value is `E2M1[code] * E4M3[scale] * factor[expert]`. MXFP4 (0x82, v1.8) stores no per-expert factor; its
+dequantised value is `E2M1[code] * 2^(scale - 127)`. `QuantRecord.BlockSize` is 16 for NVFP4 or 32 for MXFP8/MXFP4, and
+`SuperSize` is 0. The payload ends after the codes region; there is no trailing padding region. Readers that support only
+earlier minors reject files carrying `DTypeMXFP4` at the header.
 
 ### 2) Domain Logic and Rules
 

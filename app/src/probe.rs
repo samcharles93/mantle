@@ -85,6 +85,10 @@ pub struct ProbeArgs {
     #[arg(long = "tiktoken-model", value_name = "PATH")]
     pub tiktoken_model: Option<PathBuf>,
 
+    /// Override the tekken.json file path
+    #[arg(long = "tekken-json", value_name = "PATH")]
+    pub tekken_json: Option<PathBuf>,
+
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config", value_name = "PATH")]
     pub tokenizer_config: Option<PathBuf>,
@@ -320,6 +324,7 @@ pub(crate) fn capture_calibration_for_quantize(
         tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
         tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
         tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
+        tekken_json: tokenizer_paths.tekken_json.clone(),
         tokens: tokens.max(2),
         chunk,
         rows: 0,
@@ -458,6 +463,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .chain(&args.tokenizer_json)
         .chain(&args.tokenizer_config)
         .chain(&args.tiktoken_model)
+        .chain(&args.tekken_json)
         .chain(&args.capture_in)
         .chain(&args.importance)
         .chain(&args.calibration)
@@ -775,6 +781,7 @@ fn collect_with_mode(
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
         tiktoken_model: args.tiktoken_model.clone(),
+        tekken_json: args.tekken_json.clone(),
     };
     let prepared = prepare_model(
         BackendRequest {
@@ -1494,10 +1501,16 @@ fn choose_down_moment_mode(
 }
 
 fn stacked_is_gate_up(name: &str, cols: usize, hidden: Option<usize>) -> bool {
-    if name.contains("down_proj") || name.contains("w2_weight") {
+    if name.contains("down_proj")
+        || name.contains("w2_weight")
+        || name.ends_with(".experts.w2.weight")
+    {
         return false;
     }
-    if name.contains("gate_up") || name.contains("w13_weight") {
+    if name.contains("gate_up")
+        || name.contains("w13_weight")
+        || name.ends_with(".experts.w1.weight")
+    {
         return true;
     }
     hidden.is_some_and(|hidden| cols == hidden)
@@ -1841,6 +1854,20 @@ mod tests {
             err.contains("per-expert") && err.contains("100-byte"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn stacked_is_gate_up_classifies_mistral5_latent_experts() {
+        assert!(stacked_is_gate_up(
+            "layers.5.experts.w1.weight",
+            1024,
+            Some(4096)
+        ));
+        assert!(!stacked_is_gate_up(
+            "layers.5.experts.w2.weight",
+            4096,
+            Some(4096)
+        ));
     }
 
     #[test]

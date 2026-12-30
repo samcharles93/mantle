@@ -2470,7 +2470,54 @@ pub fn mxfp8_matvec_f32(
     rows: usize,
     cols: usize,
 ) -> Result<(), CudaError> {
-    let op = "mxfp8_matvec_f32";
+    mxfp_matvec_f32_impl(
+        "mxfp8_matvec_f32",
+        true,
+        cuda,
+        codes,
+        scales,
+        x,
+        y,
+        rows,
+        cols,
+    )
+}
+
+/// Native `MXFP4` matvec: `y[r] = dot(W[r, ..], x[..])`, decoding E2M1 nibbles
+/// and E8M0 scales (per 32) directly in registers.
+pub fn mxfp4_matvec_f32(
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    mxfp_matvec_f32_impl(
+        "mxfp4_matvec_f32",
+        false,
+        cuda,
+        codes,
+        scales,
+        x,
+        y,
+        rows,
+        cols,
+    )
+}
+
+fn mxfp_matvec_f32_impl(
+    op: &'static str,
+    is_fp8: bool,
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
     if rows == 0 || cols == 0 {
         return Ok(());
     }
@@ -2480,12 +2527,16 @@ pub fn mxfp8_matvec_f32(
             format!("cols {cols} must be a multiple of 32"),
         ));
     }
+    if !x.address().is_multiple_of(16) {
+        return Err(CudaError::invalid(op, "x must be 16-byte aligned"));
+    }
     require_dtype(op, codes, DType::U8, "codes")?;
     require_dtype(op, scales, DType::U8, "scales")?;
     require_dtype(op, x, DType::F32, "x")?;
     require_dtype(op, y, DType::F32, "y")?;
+    let packed_cols = if is_fp8 { cols } else { cols / 2 };
     let need_codes = rows
-        .checked_mul(cols)
+        .checked_mul(packed_cols)
         .ok_or_else(|| CudaError::invalid(op, "codes size overflows usize"))?;
     let need_scales = rows
         .checked_mul(cols / 32)
@@ -2496,15 +2547,27 @@ pub fn mxfp8_matvec_f32(
     require(op, y, rows, "y")?;
 
     let status = unsafe {
-        ffi::mantleCudaMxfp8MatVecF32(
-            codes.u8_const(op)?,
-            scales.u8_const(op)?,
-            x.f32_const(op)?,
-            y.f32_ptr(op)?,
-            dim(op, "rows", rows)?,
-            dim(op, "cols", cols)?,
-            cuda.stream,
-        )
+        if is_fp8 {
+            ffi::mantleCudaMxfp8MatVecF32(
+                codes.u8_const(op)?,
+                scales.u8_const(op)?,
+                x.f32_const(op)?,
+                y.f32_ptr(op)?,
+                dim(op, "rows", rows)?,
+                dim(op, "cols", cols)?,
+                cuda.stream,
+            )
+        } else {
+            ffi::mantleCudaMxfp4MatVecF32(
+                codes.u8_const(op)?,
+                scales.u8_const(op)?,
+                x.f32_const(op)?,
+                y.f32_ptr(op)?,
+                dim(op, "rows", rows)?,
+                dim(op, "cols", cols)?,
+                cuda.stream,
+            )
+        }
     };
     check(status, op)
 }
@@ -3518,6 +3581,7 @@ mod tests {
 
     #[test]
     fn native_nvfp4_and_mxfp8_matvec_match_f32_reference() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let cuda = Cuda::new().expect("cuda device");
         let rows = 67usize;
         let cols = 544usize;
@@ -3592,6 +3656,50 @@ mod tests {
             assert!(
                 (got[r] - want).abs() <= 1e-4,
                 "MXFP8 row {r}: got {}, want {want}",
+                got[r]
+            );
+        }
+
+        // MXFP4: E2M1 nibbles (lo=even, hi=odd) + E8M0 scales per 32, including 0x00 subnormal.
+        let mx4_codes: Vec<u8> = (0..rows * cols / 2)
+            .map(|i| (((i * 11 + 3) & 0x0F) << 4) as u8 | ((i * 7 + 5) & 0x0F) as u8)
+            .collect();
+        let mx4_scales: Vec<u8> = (0..rows * cols / 32)
+            .map(|i| {
+                if i % 7 == 0 {
+                    0x00
+                } else {
+                    125 + (i % 5) as u8
+                }
+            })
+            .collect();
+        let d_mx4_codes = upload_u8(&cuda, &mx4_codes);
+        let d_mx4_scales = upload_u8(&cuda, &mx4_scales);
+        mxfp4_matvec_f32(
+            &cuda,
+            &d_mx4_codes,
+            &d_mx4_scales,
+            &d_x,
+            &mut d_y,
+            rows,
+            cols,
+        )
+        .expect("mxfp4_matvec_f32");
+        d_y.download(&cuda, &mut got).expect("download mx4 y");
+        for r in 0..rows {
+            let mut want = 0.0f32;
+            for b in 0..(cols / 32) {
+                let s = e8m0_to_f32(mx4_scales[r * (cols / 32) + b]);
+                for i in 0..16 {
+                    let byte = mx4_codes[r * (cols / 2) + b * 16 + i];
+                    let lo = E2M1_VALUES[usize::from(byte & 0x0F)];
+                    let hi = E2M1_VALUES[usize::from(byte >> 4)];
+                    want += s * (lo * x[b * 32 + i * 2] + hi * x[b * 32 + i * 2 + 1]);
+                }
+            }
+            assert!(
+                (got[r] - want).abs() <= 1e-4,
+                "MXFP4 row {r}: got {}, want {want}",
                 got[r]
             );
         }

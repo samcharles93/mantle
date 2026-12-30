@@ -103,6 +103,10 @@ pub struct CompareArgs {
     #[arg(long = "tiktoken-model")]
     pub tiktoken_model: Option<PathBuf>,
 
+    /// Override the tekken.json file path
+    #[arg(long = "tekken-json")]
+    pub tekken_json: Option<PathBuf>,
+
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config")]
     pub tokenizer_config: Option<PathBuf>,
@@ -275,6 +279,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
         tiktoken_model: args.tiktoken_model.clone(),
+        tekken_json: args.tekken_json.clone(),
     };
     let text = match &text_file {
         Some(text_file) => std::fs::read_to_string(text_file)
@@ -1356,6 +1361,7 @@ fn run_sigma_compare(
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
         tiktoken_model: args.tiktoken_model.clone(),
+        tekken_json: args.tekken_json.clone(),
     };
     let request = sigma_request(args)?;
     let seed = args.seed.unwrap_or(0);

@@ -11,21 +11,24 @@
 //! - Mixer-only blocks with no FFN (`Mistral5Ffn::None`).
 
 use mantle_engine::runtime::{
-    DsaIndexerMode, GdpChannelOrder, GdpLayer, Instance, Layer, Mistral5Config, Mistral5Ffn,
-    Mistral5Globals, Mistral5Layer, WideResidualConn,
+    DsaIndexerMode, GdpChannelOrder, GdpLayer, Instance, LatentMoeExperts, LatentShortcutMoeLayer,
+    Layer, Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, StackedMat,
+    WideResidualConn,
 };
 
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch, QuantReuse};
 use super::{
     DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
-    DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, Resident, Scratch,
-    WeightCache, WeightSeen, account_weight, allocate_kv_storage, attend_kv_storage,
-    check_weight_shape, ensure_prefill_headroom, host_embedding_row,
+    DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, MoePlacement, Resident,
+    Scratch, WeightCache, WeightSeen, account_weight, allocate_kv_storage, attend_kv_storage,
+    check_weight_shape, ensure_prefill_headroom, granule_round, host_embedding_row,
     lm_head_quantised_width_for_screen, matvec_selected_ready, push_kv_park_slices,
     quantised_width, require_device_embedding, require_device_weight, run_lm_head, shape,
     try_dp4a_group, unsupported, upload_conv_kernel, upload_values, upload_weight,
+    weight_seen_footprint,
 };
+use crate::moe::{NativeExpertWeights, TableExpertMatrix, table_mat_regions};
 use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
     AttentionSplits, Blas, Cuda, DeviceBuffer, PrefillBias, QuantTarget, add_vectors_n,
@@ -69,10 +72,159 @@ fn mistral5_layer(layer: &Layer, index: usize) -> Result<&Mistral5Layer, DeviceE
         .ok_or_else(|| unsupported(format!("mistral5 layer {index}: missing mistral5 block")))
 }
 
+/// Whether a Mistral 5 latent-MoE block's routed experts can run natively on CUDA.
+pub(super) fn supports_device_latent_experts(moe: &LatentShortcutMoeLayer) -> bool {
+    match &moe.experts {
+        LatentMoeExperts::Separate(list) => list.iter().all(|ex| {
+            require_device_weight(&ex.w1, "").is_ok() && require_device_weight(&ex.w2, "").is_ok()
+        }),
+        LatentMoeExperts::Stacked(s) => match (&s.w1, &s.w2) {
+            (StackedMat::Native(_), StackedMat::Native(_)) => true,
+            (StackedMat::Quant(w1), StackedMat::Quant(w2)) => {
+                table_mat_regions(w1).is_ok() && table_mat_regions(w2).is_ok()
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Planned device VRAM footprint of a Mistral 5 layer's routed experts.
+pub(super) fn planned_mistral5_experts_footprint(
+    moe: &LatentShortcutMoeLayer,
+    custom_budget: bool,
+) -> Result<usize, DeviceError> {
+    let maybe_round = |b: usize| if custom_budget { b } else { granule_round(b) };
+    match &moe.experts {
+        LatentMoeExperts::Separate(list) => {
+            let mut seen = WeightSeen::new();
+            let mut total = 0usize;
+            for ex in list {
+                account_weight(&ex.w1, &mut seen, &mut total)?;
+                account_weight(&ex.w2, &mut seen, &mut total)?;
+            }
+            Ok(if custom_budget {
+                total
+            } else {
+                weight_seen_footprint(&seen, total)
+            })
+        }
+        LatentMoeExperts::Stacked(s) => match (&s.w1, &s.w2) {
+            (StackedMat::Native(w1), StackedMat::Native(w2)) => {
+                let mut total = 0usize;
+                for nat in [w1, w2] {
+                    total = total
+                        .saturating_add(maybe_round(nat.layout.codes_len as usize))
+                        .saturating_add(maybe_round(nat.layout.scales_len as usize));
+                    if nat.layout.factors_off.is_some() {
+                        total = total.saturating_add(maybe_round(nat.layout.factors_len as usize));
+                    }
+                }
+                Ok(total)
+            }
+            (StackedMat::Quant(w1), StackedMat::Quant(w2)) => {
+                let desc_bytes = s
+                    .experts
+                    .checked_mul(std::mem::size_of::<crate::ffi::QuantTableExpertDesc>())
+                    .ok_or_else(|| shape("mistral5 experts", "overflow"))?;
+                let mut total = 0usize;
+                for mat in [w1, w2] {
+                    let reg = table_mat_regions(mat)?;
+                    total = total
+                        .saturating_add(maybe_round(reg.data.len()))
+                        .saturating_add(maybe_round(reg.scales.len()))
+                        .saturating_add(maybe_round(desc_bytes));
+                }
+                Ok(total)
+            }
+            _ => Err(unsupported(
+                "mistral5: stacked dense latent experts cannot be placed on CUDA device",
+            )),
+        },
+    }
+}
+
+/// Plans per-layer MoE expert residency for Mistral 5 models.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_mistral5_moe_residency(
+    instance: &Instance,
+    placement: MoePlacement,
+    kv_type: DeviceKvType,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<super::placement::LayerResidency, DeviceError> {
+    let n = instance.layers.len();
+    let is_moe = |index: usize| {
+        mistral5_layer(&instance.layers[index], index)
+            .is_ok_and(|m5| matches!(m5.ffn, Mistral5Ffn::Moe { .. }))
+    };
+    match placement {
+        MoePlacement::DeviceOnly => {
+            let moe_on_device = (0..n).map(is_moe).collect();
+            Ok((moe_on_device, vec![false; n], vec![false; n], vec![0; n]))
+        }
+        MoePlacement::HostOnly => Ok((vec![false; n], vec![false; n], vec![false; n], vec![0; n])),
+        MoePlacement::Auto => {
+            let mut moe_on_device = vec![false; n];
+            let no_shared = vec![false; n];
+            let base_matrices = if custom_budget {
+                super::budget::planned_weight_bytes_with(
+                    instance,
+                    false,
+                    &moe_on_device,
+                    &no_shared,
+                )?
+            } else {
+                super::budget::planned_weight_footprint_with(
+                    instance,
+                    false,
+                    &moe_on_device,
+                    &no_shared,
+                )?
+            };
+            let (base_aux, _) =
+                super::budget::planned_aux_bytes(instance, &moe_on_device, &no_shared, 1)?;
+            let kv_reserve = super::placement::moe_kv_reserve(
+                instance,
+                kv_type,
+                1,
+                None,
+                has_fit_context,
+                custom_budget,
+                floor_context,
+                requested,
+            )?;
+            let mut running = base_matrices
+                .saturating_add(base_aux)
+                .saturating_add(scratch_bytes)
+                .saturating_add(kv_reserve);
+            for (index, layer) in instance.layers.iter().enumerate() {
+                let m5 = mistral5_layer(layer, index)?;
+                let Mistral5Ffn::Moe { moe, .. } = &m5.ffn else {
+                    continue;
+                };
+                if !supports_device_latent_experts(moe) {
+                    continue;
+                }
+                let fp = planned_mistral5_experts_footprint(moe, custom_budget)?;
+                if running.saturating_add(fp) <= budget {
+                    moe_on_device[index] = true;
+                    running = running.saturating_add(fp);
+                }
+            }
+            Ok((moe_on_device, vec![false; n], vec![false; n], vec![0; n]))
+        }
+    }
+}
+
 /// Validates a Mistral 5 instance before any device allocations.
 pub(super) fn validate_mistral5(
     instance: &Instance,
     kv_type: DeviceKvType,
+    placement: MoePlacement,
     specache: Option<&DeviceSpecacheOptions>,
 ) -> Result<(), DeviceError> {
     if specache.is_some() {
@@ -231,12 +383,42 @@ pub(super) fn validate_mistral5(
                 {
                     return Err(what("moe router_biases length mismatch"));
                 }
-                for (e, ex) in moe.experts.iter().enumerate() {
-                    let eh = ex.w1.rows();
-                    check_weight_shape(&ex.w1, latent, eh, "moe.expert.w1")?;
-                    check_weight_shape(&ex.w2, eh, latent, "moe.expert.w2")?;
-                    require_device_weight(&ex.w1, &format!("layer {index} expert {e} w1"))?;
-                    require_device_weight(&ex.w2, &format!("layer {index} expert {e} w2"))?;
+                match &moe.experts {
+                    LatentMoeExperts::Separate(list) => {
+                        for (e, ex) in list.iter().enumerate() {
+                            let eh = ex.w1.rows();
+                            check_weight_shape(&ex.w1, latent, eh, "moe.expert.w1")?;
+                            check_weight_shape(&ex.w2, eh, latent, "moe.expert.w2")?;
+                            if placement == MoePlacement::DeviceOnly {
+                                require_device_weight(
+                                    &ex.w1,
+                                    &format!("layer {index} expert {e} w1"),
+                                )?;
+                                require_device_weight(
+                                    &ex.w2,
+                                    &format!("layer {index} expert {e} w2"),
+                                )?;
+                            }
+                        }
+                    }
+                    LatentMoeExperts::Stacked(s) => {
+                        if s.expert_hidden == 0
+                            || s.latent != latent
+                            || s.w1.rows() != s.experts * s.expert_hidden
+                            || s.w1.cols() != latent
+                            || s.w2.rows() != s.experts * latent
+                            || s.w2.cols() != s.expert_hidden
+                        {
+                            return Err(what("invalid stacked latent MoE expert shape"));
+                        }
+                        if placement == MoePlacement::DeviceOnly
+                            && !supports_device_latent_experts(moe)
+                        {
+                            return Err(what(
+                                "stacked latent experts require native NVFP4/MXFP4/MXFP8 or level-table quant for DeviceOnly placement",
+                            ));
+                        }
+                    }
                 }
                 if let Some(sh) = &moe.shared {
                     let sn = ffn_norm
@@ -343,8 +525,15 @@ pub(super) fn dims_of_mistral5(instance: &Instance) -> Result<Dims, DeviceError>
             }
             Mistral5Ffn::Moe { moe, .. } => {
                 max_aux_in = max_aux_in.max(moe.down_proj.rows());
-                for ex in &moe.experts {
-                    max_ffn = max_ffn.max(ex.w1.rows());
+                match &moe.experts {
+                    LatentMoeExperts::Separate(list) => {
+                        for ex in list {
+                            max_ffn = max_ffn.max(ex.w1.rows());
+                        }
+                    }
+                    LatentMoeExperts::Stacked(s) => {
+                        max_ffn = max_ffn.max(s.expert_hidden);
+                    }
                 }
                 if let Some(sh) = &moe.shared {
                     max_ffn = max_ffn.max(sh.w1.rows());
@@ -386,6 +575,7 @@ pub(super) fn dims_of_mistral5(instance: &Instance) -> Result<Dims, DeviceError>
 
 pub(super) fn account_mistral5_weights(
     instance: &Instance,
+    moe_on_device: &[bool],
     seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
@@ -428,9 +618,13 @@ pub(super) fn account_mistral5_weights(
                 account_weight(&moe.down_proj, seen, total)?;
                 account_weight(&moe.up_proj, seen, total)?;
                 account_weight(&moe.router, seen, total)?;
-                for ex in &moe.experts {
-                    account_weight(&ex.w1, seen, total)?;
-                    account_weight(&ex.w2, seen, total)?;
+                if moe_on_device[index]
+                    && let LatentMoeExperts::Separate(list) = &moe.experts
+                {
+                    for ex in list {
+                        account_weight(&ex.w1, seen, total)?;
+                        account_weight(&ex.w2, seen, total)?;
+                    }
                 }
                 if let Some(sh) = &moe.shared {
                     account_weight(&sh.w1, seen, total)?;
@@ -444,6 +638,7 @@ pub(super) fn account_mistral5_weights(
 
 pub(super) fn planned_mistral5_aux_bytes(
     instance: &Instance,
+    moe_on_device: &[bool],
 ) -> Result<(usize, usize), DeviceError> {
     let cfg = mistral5_cfg(instance)?;
     let streams = cfg.num_residual_streams;
@@ -504,6 +699,36 @@ pub(super) fn planned_mistral5_aux_bytes(
                 }
                 if moe.shared.is_some() {
                     add_f32(&mut bytes, &mut count, hidden)?; // shared ffn_norm
+                }
+                if moe_on_device[index]
+                    && let LatentMoeExperts::Stacked(s) = &moe.experts
+                {
+                    match (&s.w1, &s.w2) {
+                        (StackedMat::Native(w1), StackedMat::Native(w2)) => {
+                            for nat in [w1, w2] {
+                                let pb = NativeExpertWeights::planned_bytes(&nat.layout);
+                                bytes = bytes
+                                    .checked_add(pb)
+                                    .ok_or_else(|| shape("mistral5 aux", "overflow"))?;
+                                count += 2 + usize::from(nat.layout.factors_off.is_some());
+                            }
+                        }
+                        (StackedMat::Quant(w1), StackedMat::Quant(w2)) => {
+                            let (b1, c1) = TableExpertMatrix::planned_stacked_bytes(
+                                w1,
+                                s.experts,
+                                s.expert_hidden,
+                            )?;
+                            let (b2, c2) =
+                                TableExpertMatrix::planned_stacked_bytes(w2, s.experts, s.latent)?;
+                            bytes = bytes
+                                .checked_add(b1)
+                                .and_then(|v| v.checked_add(b2))
+                                .ok_or_else(|| shape("mistral5 aux", "overflow"))?;
+                            count += c1 + c2;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -753,6 +978,85 @@ struct DeviceLatentExpert {
     expert_hidden: usize,
 }
 
+enum DeviceLatentExperts {
+    Separate(Vec<DeviceLatentExpert>),
+    DeviceNative {
+        w1: NativeExpertWeights,
+        w2: NativeExpertWeights,
+        expert_hidden: usize,
+    },
+    DeviceTable {
+        w1: TableExpertMatrix,
+        w2: TableExpertMatrix,
+        expert_hidden: usize,
+    },
+    Host {
+        experts: LatentMoeExperts,
+        expert_hidden: usize,
+    },
+}
+
+impl DeviceLatentExperts {
+    fn aux_byte_len(&self) -> usize {
+        match self {
+            Self::Separate(_) | Self::Host { .. } => 0,
+            Self::DeviceNative { w1, w2, .. } => w1.byte_len() + w2.byte_len(),
+            Self::DeviceTable { w1, w2, .. } => w1.byte_len() + w2.byte_len(),
+        }
+    }
+
+    fn is_host(&self) -> bool {
+        matches!(self, Self::Host { .. })
+    }
+
+    fn host_weight_bytes(&self) -> usize {
+        match self {
+            Self::Host { experts, .. } => match experts {
+                LatentMoeExperts::Separate(list) => list
+                    .iter()
+                    .map(|e| e.w1.raw().len() + e.w2.raw().len())
+                    .sum(),
+                LatentMoeExperts::Stacked(s) => s.w1.raw().len() + s.w2.raw().len(),
+            },
+            _ => 0,
+        }
+    }
+
+    fn max_expert_hidden(&self) -> usize {
+        match self {
+            Self::Separate(list) => list.iter().map(|e| e.expert_hidden).max().unwrap_or(1),
+            Self::DeviceNative { expert_hidden, .. }
+            | Self::DeviceTable { expert_hidden, .. }
+            | Self::Host { expert_hidden, .. } => *expert_hidden,
+        }
+    }
+}
+
+struct Mistral5HostScratch {
+    indices_usize: Vec<usize>,
+    lat_in: Vec<f32>,
+    lat_acc: Vec<f32>,
+    expert_act: Vec<f32>,
+    latent_expert: Vec<f32>,
+    quant_q16: Vec<i16>,
+    quant_scales: Vec<f32>,
+}
+
+impl Mistral5HostScratch {
+    fn alloc(s: &ScratchSizes) -> Self {
+        let blocks = s.max_latent.max(s.max_expert_hidden).max(1).div_ceil(32);
+        Self {
+            indices_usize: vec![0; s.max_top_k],
+            lat_in: vec![0.0; s.max_latent],
+            lat_acc: vec![0.0; s.max_latent],
+            expert_act: vec![0.0; s.max_expert_hidden],
+            latent_expert: vec![0.0; s.max_latent],
+            quant_q16: vec![0; blocks * 32],
+            quant_scales: vec![0.0; blocks],
+        }
+    }
+}
+
 struct DeviceLatentMoe {
     shortcut_read_logit: DeviceBuffer,
     shortcut_pre_norm: DeviceBuffer,
@@ -766,7 +1070,7 @@ struct DeviceLatentMoe {
     bias_in_logit_space: bool,
     latent_dim: usize,
     num_experts: usize,
-    experts: Vec<DeviceLatentExpert>,
+    experts: DeviceLatentExperts,
     shared: Option<(DeviceBuffer, Resident, Resident, usize)>,
 }
 
@@ -779,6 +1083,7 @@ impl DeviceLatentMoe {
                 .router_biases
                 .as_ref()
                 .map_or(0, DeviceBuffer::byte_len)
+            + self.experts.aux_byte_len()
             + self.shared.as_ref().map_or(0, |(n, ..)| n.byte_len())
     }
 }
@@ -929,8 +1234,15 @@ impl ScratchSizes {
                     s.max_latent = s.max_latent.max(moe.down_proj.rows());
                     s.max_experts = s.max_experts.max(moe.experts.len());
                     s.max_top_k = s.max_top_k.max(moe.top_k);
-                    for ex in &moe.experts {
-                        s.max_expert_hidden = s.max_expert_hidden.max(ex.w1.rows());
+                    match &moe.experts {
+                        LatentMoeExperts::Separate(list) => {
+                            for ex in list {
+                                s.max_expert_hidden = s.max_expert_hidden.max(ex.w1.rows());
+                            }
+                        }
+                        LatentMoeExperts::Stacked(st) => {
+                            s.max_expert_hidden = s.max_expert_hidden.max(st.expert_hidden);
+                        }
                     }
                     if let Some(sh) = &moe.shared {
                         s.max_ffn = s.max_ffn.max(sh.w1.rows());
@@ -1044,12 +1356,14 @@ pub(super) struct Mistral5Static {
     wide_residual_readout: DeviceBuffer,
     layers: Vec<DeviceMistral5LayerStatic>,
     scratch: Mistral5DeviceScratch,
+    host_scratch: Mistral5HostScratch,
 }
 
 impl Mistral5Static {
     pub(super) fn build(
         cuda: &Cuda,
         instance: &Instance,
+        moe_on_device: &[bool],
         cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
         let cfg = mistral5_cfg(instance)?.clone();
@@ -1165,14 +1479,68 @@ impl Mistral5Static {
                     ffn_norm,
                     moe,
                 } => {
-                    let mut experts = Vec::with_capacity(moe.experts.len());
-                    for ex in &moe.experts {
-                        experts.push(DeviceLatentExpert {
-                            w1: upload_weight(cuda, &ex.w1, cache)?,
-                            w2: upload_weight(cuda, &ex.w2, cache)?,
-                            expert_hidden: ex.w1.rows(),
-                        });
-                    }
+                    let experts = if !moe_on_device[index] {
+                        let expert_hidden = match &moe.experts {
+                            LatentMoeExperts::Separate(list) => list[0].w1.rows(),
+                            LatentMoeExperts::Stacked(s) => s.expert_hidden,
+                        };
+                        DeviceLatentExperts::Host {
+                            experts: moe.experts.clone(),
+                            expert_hidden,
+                        }
+                    } else {
+                        match &moe.experts {
+                            LatentMoeExperts::Separate(list) => {
+                                let mut devs = Vec::with_capacity(list.len());
+                                for ex in list {
+                                    devs.push(DeviceLatentExpert {
+                                        w1: upload_weight(cuda, &ex.w1, cache)?,
+                                        w2: upload_weight(cuda, &ex.w2, cache)?,
+                                        expert_hidden: ex.w1.rows(),
+                                    });
+                                }
+                                DeviceLatentExperts::Separate(devs)
+                            }
+                            LatentMoeExperts::Stacked(s) => match (&s.w1, &s.w2) {
+                                (StackedMat::Native(w1), StackedMat::Native(w2)) => {
+                                    DeviceLatentExperts::DeviceNative {
+                                        w1: NativeExpertWeights::from_payload(
+                                            cuda,
+                                            w1.layout.format,
+                                            [s.experts, s.expert_hidden, s.latent],
+                                            w1.raw(),
+                                        )?,
+                                        w2: NativeExpertWeights::from_payload(
+                                            cuda,
+                                            w2.layout.format,
+                                            [s.experts, s.latent, s.expert_hidden],
+                                            w2.raw(),
+                                        )?,
+                                        expert_hidden: s.expert_hidden,
+                                    }
+                                }
+                                (StackedMat::Quant(w1), StackedMat::Quant(w2)) => {
+                                    DeviceLatentExperts::DeviceTable {
+                                        w1: TableExpertMatrix::from_stacked(
+                                            cuda,
+                                            w1,
+                                            s.experts,
+                                            s.expert_hidden,
+                                        )?,
+                                        w2: TableExpertMatrix::from_stacked(
+                                            cuda, w2, s.experts, s.latent,
+                                        )?,
+                                        expert_hidden: s.expert_hidden,
+                                    }
+                                }
+                                _ => {
+                                    return Err(unsupported(
+                                        "mistral5: stacked dense latent experts cannot be placed on CUDA device",
+                                    ));
+                                }
+                            },
+                        }
+                    };
                     let shared = match (&moe.shared, ffn_norm) {
                         (Some(sh), Some(norm)) => Some((
                             upload_values(cuda, norm)?,
@@ -1218,13 +1586,16 @@ impl Mistral5Static {
                 ffn,
             });
         }
+        let scratch_sizes = ScratchSizes::from_instance(instance)?;
         let scratch = Mistral5DeviceScratch::alloc(cuda, instance)?;
+        let host_scratch = Mistral5HostScratch::alloc(&scratch_sizes);
         Ok(Self {
             cfg,
             hidden,
             wide_residual_readout,
             layers,
             scratch,
+            host_scratch,
         })
     }
 
@@ -1341,6 +1712,7 @@ impl Mistral5Static {
             wide_residual_readout: self.wide_residual_readout,
             layers,
             scratch: self.scratch,
+            host_scratch: self.host_scratch,
             dsa_gathered_kv,
         })
     }
@@ -1354,6 +1726,7 @@ pub(super) struct DeviceMistral5 {
     wide_residual_readout: DeviceBuffer,
     layers: Vec<DeviceMistral5Layer>,
     scratch: Mistral5DeviceScratch,
+    host_scratch: Mistral5HostScratch,
     dsa_gathered_kv: Option<DeviceKvStorage>,
 }
 
@@ -1480,17 +1853,26 @@ impl DeviceMistral5 {
         self.layers.len()
     }
 
-    pub(super) fn ffn_residency_stats(&self) -> (usize, usize) {
+    pub(super) fn ffn_residency_stats(&self) -> (usize, usize, usize, usize) {
         let mut dense = 0usize;
-        let mut moe = 0usize;
+        let mut device_moe = 0usize;
+        let mut host_moe = 0usize;
+        let mut host_bytes = 0usize;
         for l in &self.layers {
-            match l.ffn {
+            match &l.ffn {
                 DeviceMistral5Ffn::Dense { .. } => dense += 1,
-                DeviceMistral5Ffn::Moe { .. } => moe += 1,
+                DeviceMistral5Ffn::Moe { moe, .. } => {
+                    if moe.experts.is_host() {
+                        host_moe += 1;
+                        host_bytes += moe.experts.host_weight_bytes();
+                    } else {
+                        device_moe += 1;
+                    }
+                }
                 DeviceMistral5Ffn::None => {}
             }
         }
-        (dense, moe)
+        (dense, device_moe, host_moe, host_bytes)
     }
 
     pub(super) fn has_moe(&self) -> bool {
@@ -1848,6 +2230,7 @@ fn run_mistral5_layer_decode(
     let DeviceMistral5 {
         layers,
         scratch: m5s,
+        host_scratch: m5h,
         ..
     } = m5;
     match &layers[index].ffn {
@@ -1914,6 +2297,7 @@ fn run_mistral5_layer_decode(
                 moe,
                 ffn_conn,
                 m5s,
+                m5h,
                 scratch,
                 n_streams,
                 hidden,
@@ -2602,12 +2986,121 @@ fn run_full_attn_decode(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_latent_experts_token(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    experts: &DeviceLatentExperts,
+    host_idx: &[i32],
+    host_w: &[f32],
+    num_experts: usize,
+    top_k: usize,
+    latent_dim: usize,
+    clamp_scale: f32,
+    lat_in: &DeviceBuffer,
+    lat_acc: &mut DeviceBuffer,
+    lat_ex: &mut DeviceBuffer,
+    expert_act: &mut DeviceBuffer,
+    scratch: &mut Scratch,
+    m5h: &mut Mistral5HostScratch,
+) -> Result<(), DeviceError> {
+    if let DeviceLatentExperts::Host { experts, .. } = experts {
+        lat_in.download_f32_prefix(cuda, &mut m5h.lat_in[..latent_dim])?;
+        for slot in 0..top_k {
+            m5h.indices_usize[slot] = usize::try_from(host_idx[slot]).unwrap_or(usize::MAX);
+        }
+        mantle_engine::forward::run_mistral5_host_experts(
+            experts,
+            &m5h.indices_usize[..top_k],
+            &host_w[..top_k],
+            &m5h.lat_in[..latent_dim],
+            &mut m5h.lat_acc[..latent_dim],
+            &mut m5h.expert_act,
+            &mut m5h.latent_expert[..latent_dim],
+            &mut m5h.quant_q16,
+            &mut m5h.quant_scales,
+            clamp_scale,
+        )
+        .map_err(|e| unsupported(format!("mistral5 host experts: {e}")))?;
+        lat_acc.upload_f32_at(cuda, 0, &m5h.lat_acc[..latent_dim])?;
+        return Ok(());
+    }
+
+    scale_f32_in_place(cuda, lat_acc, 0.0)?;
+    for slot in 0..top_k {
+        let Ok(e) = usize::try_from(host_idx[slot]) else {
+            continue;
+        };
+        let w = host_w[slot];
+        if w == 0.0 || e >= num_experts {
+            continue;
+        }
+        let eh = match experts {
+            DeviceLatentExperts::Separate(list) => {
+                let ex = &list[e];
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    &ex.w1,
+                    expert_act,
+                    lat_in,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+                clamped_relu2_in_place(cuda, expert_act, ex.expert_hidden, clamp_scale)?;
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    &ex.w2,
+                    lat_ex,
+                    expert_act,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+                ex.expert_hidden
+            }
+            DeviceLatentExperts::DeviceNative {
+                w1,
+                w2,
+                expert_hidden,
+            } => {
+                w1.matvec(cuda, e, lat_in, expert_act)?;
+                clamped_relu2_in_place(cuda, expert_act, *expert_hidden, clamp_scale)?;
+                w2.matvec(cuda, e, expert_act, lat_ex)?;
+                *expert_hidden
+            }
+            DeviceLatentExperts::DeviceTable {
+                w1,
+                w2,
+                expert_hidden,
+            } => {
+                w1.matvec(cuda, e, lat_in, expert_act)?;
+                clamped_relu2_in_place(cuda, expert_act, *expert_hidden, clamp_scale)?;
+                w2.matvec(cuda, e, expert_act, lat_ex)?;
+                *expert_hidden
+            }
+            DeviceLatentExperts::Host { .. } => unreachable!(),
+        };
+        let _ = eh;
+        weighted_accum_f32(cuda, lat_acc, lat_ex, w, latent_dim)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_latent_moe_decode(
     cuda: &Cuda,
     blas: &Blas,
     moe: &DeviceLatentMoe,
     ffn_conn: &DeviceWideConn,
     m5s: &mut Mistral5DeviceScratch,
+    m5h: &mut Mistral5HostScratch,
     scratch: &mut Scratch,
     n_streams: usize,
     hidden: usize,
@@ -2677,52 +3170,31 @@ fn run_latent_moe_decode(
         moe.bias_in_logit_space,
     )?;
 
-    let mut host_idx = vec![0i32; moe.top_k];
-    let mut host_w = vec![0.0f32; moe.top_k];
-    m5s.moe_indices.download_i32_prefix(cuda, &mut host_idx)?;
-    m5s.moe_weights.download_f32_prefix(cuda, &mut host_w)?;
+    let mut host_idx = [0i32; 32];
+    let mut host_w = [0.0f32; 32];
+    m5s.moe_indices
+        .download_i32_prefix(cuda, &mut host_idx[..moe.top_k])?;
+    m5s.moe_weights
+        .download_f32_prefix(cuda, &mut host_w[..moe.top_k])?;
 
-    scale_f32_in_place(cuda, &mut m5s.moe_latent_acc, 0.0)?;
-    for slot in 0..moe.top_k {
-        let e = host_idx[slot] as usize;
-        let w = host_w[slot];
-        if w == 0.0 || e >= moe.experts.len() {
-            continue;
-        }
-        let ex = &moe.experts[e];
-        matvec_selected_ready(
-            cuda,
-            blas,
-            mode,
-            &ex.w1,
-            &mut m5s.moe_expert_act,
-            &m5s.moe_latent_in,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )?;
-        clamped_relu2_in_place(cuda, &mut m5s.moe_expert_act, ex.expert_hidden, clamp_scale)?;
-        matvec_selected_ready(
-            cuda,
-            blas,
-            mode,
-            &ex.w2,
-            &mut m5s.moe_latent_ex,
-            &m5s.moe_expert_act,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )?;
-        weighted_accum_f32(
-            cuda,
-            &mut m5s.moe_latent_acc,
-            &m5s.moe_latent_ex,
-            w,
-            moe.latent_dim,
-        )?;
-    }
+    eval_latent_experts_token(
+        cuda,
+        blas,
+        mode,
+        &moe.experts,
+        &host_idx[..moe.top_k],
+        &host_w[..moe.top_k],
+        moe.num_experts,
+        moe.top_k,
+        moe.latent_dim,
+        clamp_scale,
+        &m5s.moe_latent_in,
+        &mut m5s.moe_latent_acc,
+        &mut m5s.moe_latent_ex,
+        &mut m5s.moe_expert_act,
+        scratch,
+        m5h,
+    )?;
 
     if let Some(ln) = &moe.latent_norm {
         rmsnorm(cuda, &mut m5s.moe_latent_in, &m5s.moe_latent_acc, ln, eps)?;
@@ -2899,10 +3371,9 @@ impl Mistral5BatchScratch {
                     max_experts = max_experts.max(moe.num_experts);
                     max_top_k = max_top_k.max(moe.top_k);
                     max_in = max_in.max(moe.latent_dim);
-                    for ex in &moe.experts {
-                        max_expert_hidden = max_expert_hidden.max(ex.expert_hidden);
-                        max_in = max_in.max(ex.expert_hidden);
-                    }
+                    let eh = moe.experts.max_expert_hidden();
+                    max_expert_hidden = max_expert_hidden.max(eh);
+                    max_in = max_in.max(eh);
                     if let Some((_, _, _, sh_w)) = &moe.shared {
                         max_ffn = max_ffn.max(*sh_w);
                         max_in = max_in.max(*sh_w);
@@ -3547,7 +4018,12 @@ fn run_mistral5_layer_batch(
     )?;
 
     // 4. Optional FFN
-    match &m5.layers[index].ffn {
+    let DeviceMistral5 {
+        layers,
+        host_scratch: m5h,
+        ..
+    } = m5;
+    match &layers[index].ffn {
         DeviceMistral5Ffn::None => Ok(()),
         DeviceMistral5Ffn::Dense {
             ffn_conn,
@@ -3661,7 +4137,6 @@ fn run_mistral5_layer_batch(
             batch.moe_indices.download_i32_prefix(cuda, &mut host_idx)?;
             batch.moe_weights.download_f32_prefix(cuda, &mut host_w)?;
 
-            scale_f32_in_place(cuda, &mut batch.moe_latent_acc, 0.0)?;
             for row in 0..n {
                 let lat_in = batch
                     .moe_latent_in
@@ -3669,51 +4144,26 @@ fn run_mistral5_layer_batch(
                 let mut lat_acc = batch
                     .moe_latent_acc
                     .view(row * moe.latent_dim, moe.latent_dim)?;
-                for slot in 0..moe.top_k {
-                    let e = host_idx[row * moe.top_k + slot] as usize;
-                    let w = host_w[row * moe.top_k + slot];
-                    if w == 0.0 || e >= moe.experts.len() {
-                        continue;
-                    }
-                    let ex = &moe.experts[e];
-                    matvec_selected_ready(
-                        cuda,
-                        blas,
-                        mode,
-                        &ex.w1,
-                        &mut batch.moe_expert_act,
-                        &lat_in,
-                        &mut scratch.bf16_act,
-                        &mut scratch.x_quant,
-                        &mut scratch.x_scale,
-                        None,
-                    )?;
-                    clamped_relu2_in_place(
-                        cuda,
-                        &mut batch.moe_expert_act,
-                        ex.expert_hidden,
-                        clamp_scale,
-                    )?;
-                    matvec_selected_ready(
-                        cuda,
-                        blas,
-                        mode,
-                        &ex.w2,
-                        &mut batch.moe_latent_ex,
-                        &batch.moe_expert_act,
-                        &mut scratch.bf16_act,
-                        &mut scratch.x_quant,
-                        &mut scratch.x_scale,
-                        None,
-                    )?;
-                    weighted_accum_f32(
-                        cuda,
-                        &mut lat_acc,
-                        &batch.moe_latent_ex,
-                        w,
-                        moe.latent_dim,
-                    )?;
-                }
+                let row_idx = &host_idx[row * moe.top_k..(row + 1) * moe.top_k];
+                let row_w = &host_w[row * moe.top_k..(row + 1) * moe.top_k];
+                eval_latent_experts_token(
+                    cuda,
+                    blas,
+                    mode,
+                    &moe.experts,
+                    row_idx,
+                    row_w,
+                    moe.num_experts,
+                    moe.top_k,
+                    moe.latent_dim,
+                    clamp_scale,
+                    &lat_in,
+                    &mut lat_acc,
+                    &mut batch.moe_latent_ex,
+                    &mut batch.moe_expert_act,
+                    scratch,
+                    m5h,
+                )?;
             }
 
             if let Some(ln) = &moe.latent_norm {

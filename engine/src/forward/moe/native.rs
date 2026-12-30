@@ -1,6 +1,9 @@
-//! Native NVFP4 and MXFP8 expert dispatch.
+//! Native NVFP4, MXFP8, and MXFP4 expert dispatch.
 
-use super::{mxfp8_matmat_rows_avx2, mxfp8_matvec_rows, nvfp4_matmat_rows_avx2, nvfp4_matvec_rows};
+use super::{
+    mxfp4_matmat_rows_avx2, mxfp4_matvec_rows, mxfp8_matmat_rows_avx2, mxfp8_matvec_rows,
+    nvfp4_matmat_rows_avx2, nvfp4_matvec_rows,
+};
 use crate::forward::{ForwardError, shape_error};
 
 use mantle_kernels::{cpu, parallel};
@@ -48,6 +51,17 @@ pub(crate) fn decode_native_expert_row(
                 let bytes = &codes[block * 32..block * 32 + 32];
                 for (value, &byte) in out[block * 32..block * 32 + 32].iter_mut().zip(bytes) {
                     *value = e4m3_to_f32(byte) * scale;
+                }
+            }
+        }
+        ExpertFormat::MxFp4 => {
+            for (block, &scale_byte) in scales.iter().enumerate() {
+                let scale = e8m0_to_f32(scale_byte);
+                let bytes = &codes[block * 16..block * 16 + 16];
+                let values = &mut out[block * 32..block * 32 + 32];
+                for (pair, &byte) in bytes.iter().enumerate() {
+                    values[pair * 2] = E2M1_VALUES[usize::from(byte & 0x0F)] * scale;
+                    values[pair * 2 + 1] = E2M1_VALUES[usize::from(byte >> 4)] * scale;
                 }
             }
         }
@@ -121,6 +135,7 @@ pub(crate) fn run_native_expert_rows(
     match format {
         ExpertFormat::NvFp4 => nvfp4_matvec_rows(dst, codes, scales, factor, cols, x),
         ExpertFormat::MxFp8 => mxfp8_matvec_rows(dst, codes, scales, cols, x),
+        ExpertFormat::MxFp4 => mxfp4_matvec_rows(dst, codes, scales, cols, x),
     }
 }
 
@@ -153,6 +168,9 @@ pub(crate) fn native_expert_matmat_rows(
                     ExpertFormat::MxFp8 => {
                         mxfp8_matmat_rows_avx2(dst, codes, scales, rows_out, cols, x, n_tok);
                     }
+                    ExpertFormat::MxFp4 => {
+                        mxfp4_matmat_rows_avx2(dst, codes, scales, rows_out, cols, x, n_tok);
+                    }
                 }
             }
             return;
@@ -161,6 +179,7 @@ pub(crate) fn native_expert_matmat_rows(
     let (packed_cols, scale_cols) = match format {
         ExpertFormat::NvFp4 => (cols / 2, cols / 16),
         ExpertFormat::MxFp8 => (cols, cols / 32),
+        ExpertFormat::MxFp4 => (cols / 2, cols / 32),
     };
     for row in 0..rows_out {
         let rc = &codes[row * packed_cols..(row + 1) * packed_cols];

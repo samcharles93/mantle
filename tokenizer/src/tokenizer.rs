@@ -13,6 +13,7 @@ use crate::normalizer::{self, Normalizer, NormalizerSpec};
 use crate::pretok::{self, PreTokenizer, PreTokenizerSpec};
 use crate::regex_compat::{self, GPT2_PATTERN};
 use crate::special::{self, SpecialTrie};
+use crate::tekken;
 use crate::tiktoken;
 
 /// A loaded Hugging Face BPE tokenizer.
@@ -248,6 +249,102 @@ impl Tokenizer {
             normalized_added: SpecialTrie::default(),
             added_ids,
         })
+    }
+
+    /// Loads a Mistral Tekken (`tekken.json`) tokenizer with optional
+    /// `tokenizer_config.json` overrides.
+    ///
+    /// Regular vocab ranks are truncated to
+    /// `default_vocab_size - default_num_special_tokens` and shifted by
+    /// `+ default_num_special_tokens` while leaving `0..num_special` for
+    /// `special_tokens`.
+    pub fn from_tekken(tekken_json: &[u8], tokenizer_config: &[u8]) -> Result<Self, Error> {
+        let mut parsed = tekken::parse_tekken(tekken_json)?;
+        let cfg = RawConfig::parse(tokenizer_config);
+
+        let bos_str = cfg
+            .bos_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<s>");
+        let eos_str = cfg
+            .eos_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("</s>");
+        let unk_str = cfg
+            .unk_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<unk>");
+
+        let bos_id = resolve_loader(&parsed.encoder, Some(bos_str), cfg.bos_token_id);
+        let eos_id = resolve_loader(&parsed.encoder, Some(eos_str), cfg.eos_token_id);
+        let unk_id = resolve_loader(&parsed.encoder, Some(unk_str), cfg.unk_token_id);
+
+        if let Some(tokens) = &cfg.additional_special_tokens {
+            let mut next_id = u32::try_from(parsed.decoder.len())
+                .map_err(|_| Error::LimitExceeded("tekken vocab too large for u32 ids"))?;
+            for token in tokens {
+                if !token.is_empty() && !parsed.encoder.contains_key(token) {
+                    add_tiktoken_special(
+                        token,
+                        None,
+                        &mut parsed.encoder,
+                        &mut parsed.decoder,
+                        &mut next_id,
+                        &mut parsed.special_entries,
+                        &mut parsed.added_ids,
+                    );
+                }
+            }
+        }
+
+        let pattern = match &cfg.pretokenize_regex {
+            Some(regex) if !regex.is_empty() => regex_compat::compile(regex)?,
+            _ => regex_compat::compile(&parsed.pattern)?,
+        };
+        let unnormalized_added = SpecialTrie::from_entries(&parsed.special_entries);
+
+        Ok(Self {
+            encoder: parsed.encoder,
+            decoder: parsed.decoder,
+            bpe: BpeModel::new(parsed.bpe_ranks),
+            byte_maps: ByteMaps::new(),
+            pattern,
+            pre_tokenizer: None,
+            normalizer: None,
+            decoder_replacements: Vec::new(),
+            byte_fallback: false,
+            decoder_byte_fallback: false,
+            add_bos: cfg.add_bos_token.unwrap_or(false),
+            add_eos: cfg.add_eos_token.unwrap_or(false),
+            bos_id,
+            eos_id,
+            unk_id,
+            ignore_merges: false,
+            unnormalized_added,
+            normalized_added: SpecialTrie::default(),
+            added_ids: parsed.added_ids,
+        })
+    }
+
+    /// Dispatches a [`crate::from_mcf::TokenizerSource`] to the matching loader.
+    pub fn from_source(source: &crate::from_mcf::TokenizerSource) -> Result<Self, Error> {
+        match source {
+            crate::from_mcf::TokenizerSource::Hf {
+                tokenizer_json,
+                tokenizer_config,
+            } => Self::from_slices(tokenizer_json, tokenizer_config),
+            crate::from_mcf::TokenizerSource::Tiktoken {
+                tiktoken_model,
+                tokenizer_config,
+            } => Self::from_tiktoken(tiktoken_model, tokenizer_config),
+            crate::from_mcf::TokenizerSource::Tekken {
+                tekken_json,
+                tokenizer_config,
+            } => Self::from_tekken(tekken_json, tokenizer_config),
+        }
     }
 
     /// `Encode` for a `&str`.

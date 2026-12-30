@@ -97,6 +97,7 @@ fn run_inner(
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
         tiktoken_model: args.tiktoken_model.clone(),
+        tekken_json: args.tekken_json.clone(),
     };
     let (runner, tokenizer) =
         load_runner_with_paths(model_path, args.tokens + 1, &paths).map_err(to_send)?;

@@ -46,9 +46,95 @@ where
     F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
     E: Fn(&[f32], usize, &SliceCalibration<'_>, &mut [u8], &mut [u8]) -> Result<()> + Sync,
 {
+    encode_stacked_chunks_inner(
+        Some(src),
+        |_, _| unreachable!(),
+        experts,
+        rows_per_expert,
+        cols,
+        groups,
+        data_bytes_per_row,
+        payload,
+        scale_bytes,
+        data_off,
+        slice,
+        encode_rows,
+    )
+}
+
+/// Like [`encode_stacked_chunks`], but loads each expert's `[rows_per_expert, cols]`
+/// `f32` values on demand into a per-worker scratch buffer instead of requiring
+/// all experts in RAM at once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stacked_chunks_from_slices<'a, L, F, E>(
+    load_slice: L,
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    groups: usize,
+    data_bytes_per_row: usize,
+    payload: &mut [u8],
+    scale_bytes: usize,
+    data_off: usize,
+    slice: F,
+    encode_rows: E,
+) -> Result<()>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+    E: Fn(&[f32], usize, &SliceCalibration<'_>, &mut [u8], &mut [u8]) -> Result<()> + Sync,
+{
+    encode_stacked_chunks_inner(
+        None,
+        load_slice,
+        experts,
+        rows_per_expert,
+        cols,
+        groups,
+        data_bytes_per_row,
+        payload,
+        scale_bytes,
+        data_off,
+        slice,
+        encode_rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_stacked_chunks_inner<'a, L, F, E>(
+    src: Option<&[f32]>,
+    load_slice: L,
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    groups: usize,
+    data_bytes_per_row: usize,
+    payload: &mut [u8],
+    scale_bytes: usize,
+    data_off: usize,
+    slice: F,
+    encode_rows: E,
+) -> Result<()>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+    E: Fn(&[f32], usize, &SliceCalibration<'_>, &mut [u8], &mut [u8]) -> Result<()> + Sync,
+{
     let (scales, data) = payload.split_at_mut(data_off);
     let scales = &mut scales[..scale_bytes];
+    let slice_elems = rows_per_expert
+        .checked_mul(cols)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
     if experts == 1 {
+        let mut owned = Vec::new();
+        let full = match src {
+            Some(s) => s,
+            None => {
+                owned.resize(slice_elems, 0.0);
+                load_slice(0, &mut owned)?;
+                &owned
+            }
+        };
         let chunk = parallel::chunk_len(rows_per_expert);
         scales
             .par_chunks_mut(chunk * groups * 2)
@@ -59,8 +145,24 @@ where
                 let row0 = chunk_index * chunk;
                 let calibration = slice(0)?;
                 encode_rows(
-                    &src[row0 * cols..(row0 + chunk_rows) * cols],
+                    &full[row0 * cols..(row0 + chunk_rows) * cols],
                     chunk_rows,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })
+    } else if let Some(src) = src {
+        scales
+            .par_chunks_mut(rows_per_expert * groups * 2)
+            .zip(data.par_chunks_mut(rows_per_expert * data_bytes_per_row))
+            .enumerate()
+            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
+                let calibration = slice(expert)?;
+                let start = expert * slice_elems;
+                encode_rows(
+                    &src[start..start + slice_elems],
+                    rows_per_expert,
                     &calibration,
                     scale_slice,
                     data_slice,
@@ -71,17 +173,14 @@ where
             .par_chunks_mut(rows_per_expert * groups * 2)
             .zip(data.par_chunks_mut(rows_per_expert * data_bytes_per_row))
             .enumerate()
-            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
-                let calibration = slice(expert)?;
-                let start = expert * rows_per_expert * cols;
-                encode_rows(
-                    &src[start..start + rows_per_expert * cols],
-                    rows_per_expert,
-                    &calibration,
-                    scale_slice,
-                    data_slice,
-                )
-            })
+            .try_for_each_init(
+                || vec![0.0f32; slice_elems],
+                |buf, (expert, (scale_slice, data_slice))| -> Result<()> {
+                    load_slice(expert, buf)?;
+                    let calibration = slice(expert)?;
+                    encode_rows(buf, rows_per_expert, &calibration, scale_slice, data_slice)
+                },
+            )
     }
 }
 
@@ -187,9 +286,10 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
     if dtype.is_aq() {
         return Ok(crate::aq::aq_payload_layout_for(shape, dtype)?.total_bytes);
     }
-    if matches!(dtype, DType::NVFP4 | DType::MXFP8) {
+    if matches!(dtype, DType::NVFP4 | DType::MXFP8 | DType::MXFP4) {
         let format = match dtype {
             DType::MXFP8 => crate::ExpertFormat::MxFp8,
+            DType::MXFP4 => crate::ExpertFormat::MxFp4,
             _ => crate::ExpertFormat::NvFp4,
         };
         return Ok(crate::native_experts::expected_len(format, shape)? as u64);

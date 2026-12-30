@@ -865,6 +865,7 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
                     .collect();
                 native_expert_payload(fmt, experts, odd_rows, odd_cols, &codes, &scales, None)
             }
+            ExpertFormat::MxFp4 => unreachable!("loop uses NvFp4/MxFp8 only"),
         };
         let mat = device_native_experts(&cuda, fmt, experts, odd_rows, odd_cols, &payload);
         let mut d_routed = cuda.alloc_f32(2 * odd_rows).expect("routed y");
@@ -916,6 +917,7 @@ fn native_routed_down_accum_matches_matvec_plus_reduce() {
                     .collect();
                 native_expert_payload(fmt, experts, rows, cols, &codes, &scales, None)
             }
+            ExpertFormat::MxFp4 => unreachable!("loop uses NvFp4/MxFp8 only"),
         };
         let mat = device_native_experts(&cuda, fmt, experts, rows, cols, &payload);
         for top_k in [2usize, 4, 8] {

@@ -759,7 +759,8 @@ impl RowByteLayout {
 }
 
 /// A rank-3 stacked expert tensor (`[experts, rows, cols]`) backed by a
-/// native `NVFP4` or `MXFP8` payload in the model mapping or an owned buffer.
+/// native `NVFP4`, `MXFP8`, or `MXFP4` payload in the model mapping or an owned
+/// buffer.
 ///
 /// Reads blocks directly from the backing storage without expanding to BF16.
 #[derive(Clone, Debug)]
@@ -834,6 +835,7 @@ fn native_expert_format(dtype: DType) -> Result<mcf::ExpertFormat, ModelError> {
     match dtype {
         DType::NVFP4 => Ok(mcf::ExpertFormat::NvFp4),
         DType::MXFP8 => Ok(mcf::ExpertFormat::MxFp8),
+        DType::MXFP4 => Ok(mcf::ExpertFormat::MxFp4),
         other => Err(ModelError::BadDtype(
             other,
             "not a native stacked expert dtype",

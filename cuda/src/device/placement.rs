@@ -989,6 +989,19 @@ pub(super) fn plan_all_moe_residency_with(
     floor_context: usize,
     requested: usize,
 ) -> Result<LayerResidency, DeviceError> {
+    if mistral5::is_mistral5_model(instance) {
+        return mistral5::plan_mistral5_moe_residency(
+            instance,
+            placement,
+            kv_type,
+            budget,
+            scratch_bytes,
+            has_fit_context,
+            custom_budget,
+            floor_context,
+            requested,
+        );
+    }
     let n = instance.layers.len();
     match placement {
         MoePlacement::DeviceOnly => {

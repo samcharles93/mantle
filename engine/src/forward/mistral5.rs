@@ -15,12 +15,12 @@ use mantle_ops::norm::rms_norm;
 
 use super::{
     ForwardError, GdpDims, Scratch, check_mat, check_vec, gdp_step, matvec, quant_blocks_of,
-    run_attention, shape_error,
+    run_attention, shape_error, stacked_matvec, stacked_quant_blocks,
 };
 use crate::kv::AttnCache;
 use crate::runtime::{
-    DsaIndexer, DsaIndexerMode, Instance, LatentShortcutMoeLayer, Layer, Mistral5Config,
-    Mistral5Ffn, Mistral5Layer, TraceSink, WideResidualConn,
+    DsaIndexer, DsaIndexerMode, Instance, LatentMoeExperts, LatentShortcutMoeLayer, Layer,
+    Mistral5Config, Mistral5Ffn, Mistral5Layer, TraceSink, WideResidualConn,
 };
 
 /// Widest Mistral 5 scratch dimensions across all decoder blocks.
@@ -221,6 +221,7 @@ pub(super) fn validate_mistral5(
         streams,
         ..Mistral5Dims::default()
     };
+    let mut stacked_quant_max = 0usize;
     let mut track = |w: &crate::runtime::Weight| -> Result<(), ForwardError> {
         *quant_blocks = (*quant_blocks).max(quant_blocks_of(w)?);
         Ok(())
@@ -464,26 +465,75 @@ pub(super) fn validate_mistral5(
                 track(&moe.up_proj)?;
                 track(&moe.router)?;
                 let mut max_e_hidden = 0usize;
-                for (e, expert) in moe.experts.iter().enumerate() {
-                    let eh = expert.w1.rows();
-                    if eh == 0 {
-                        return Err(shape_error(expert.w1.name(), "zero expert hidden dim"));
+                match &moe.experts {
+                    LatentMoeExperts::Separate(experts) => {
+                        for (e, expert) in experts.iter().enumerate() {
+                            let eh = expert.w1.rows();
+                            if eh == 0 {
+                                return Err(shape_error(
+                                    expert.w1.name(),
+                                    "zero expert hidden dim",
+                                ));
+                            }
+                            check_mat(
+                                &expert.w1,
+                                eh,
+                                latent,
+                                &format!("layer {index} expert {e} w1"),
+                            )?;
+                            check_mat(
+                                &expert.w2,
+                                latent,
+                                eh,
+                                &format!("layer {index} expert {e} w2"),
+                            )?;
+                            track(&expert.w1)?;
+                            track(&expert.w2)?;
+                            max_e_hidden = max_e_hidden.max(eh);
+                        }
                     }
-                    check_mat(
-                        &expert.w1,
-                        eh,
-                        latent,
-                        &format!("layer {index} expert {e} w1"),
-                    )?;
-                    check_mat(
-                        &expert.w2,
-                        latent,
-                        eh,
-                        &format!("layer {index} expert {e} w2"),
-                    )?;
-                    track(&expert.w1)?;
-                    track(&expert.w2)?;
-                    max_e_hidden = max_e_hidden.max(eh);
+                    LatentMoeExperts::Stacked(stacked) => {
+                        if stacked.experts != num_experts
+                            || stacked.expert_hidden == 0
+                            || stacked.latent != latent
+                        {
+                            return Err(shape_error(
+                                &stacked.w1_name,
+                                "stacked latent expert dimensions mismatch",
+                            ));
+                        }
+                        if stacked.w1.rows() != stacked.experts * stacked.expert_hidden
+                            || stacked.w1.cols() != latent
+                        {
+                            return Err(shape_error(
+                                &stacked.w1_name,
+                                format!(
+                                    "shape [{} {}], want [{} {latent}]",
+                                    stacked.w1.rows(),
+                                    stacked.w1.cols(),
+                                    stacked.experts * stacked.expert_hidden
+                                ),
+                            ));
+                        }
+                        if stacked.w2.rows() != stacked.experts * latent
+                            || stacked.w2.cols() != stacked.expert_hidden
+                        {
+                            return Err(shape_error(
+                                &stacked.w2_name,
+                                format!(
+                                    "shape [{} {}], want [{} {}]",
+                                    stacked.w2.rows(),
+                                    stacked.w2.cols(),
+                                    stacked.experts * latent,
+                                    stacked.expert_hidden
+                                ),
+                            ));
+                        }
+                        stacked_quant_max = stacked_quant_max
+                            .max(stacked_quant_blocks(&stacked.w1)?)
+                            .max(stacked_quant_blocks(&stacked.w2)?);
+                        max_e_hidden = stacked.expert_hidden;
+                    }
                 }
                 if let Some(shared) = &moe.shared {
                     let sn = ffn_norm.as_ref().ok_or_else(|| {
@@ -508,6 +558,7 @@ pub(super) fn validate_mistral5(
         }
     }
 
+    *quant_blocks = (*quant_blocks).max(stacked_quant_max);
     Ok(dims)
 }
 
@@ -1144,37 +1195,59 @@ fn run_latent_shortcut_moe(
         &mut scratch.quant_q16,
         &mut scratch.quant_scales,
     )?;
-    scratch.mistral5.latent_acc[..latent].fill(0.0);
-    for slot in 0..top_k {
-        let expert_id = scratch.mistral5.router_indices[slot];
-        let weight = scratch.mistral5.router_weights[slot];
-        if weight == 0.0 || expert_id >= num_experts {
-            continue;
-        }
-        let expert = &moe.experts[expert_id];
-        let eh = expert.w1.rows();
-        matvec(
-            &mut scratch.mistral5.expert_act[..eh],
-            &expert.w1,
-            &scratch.mistral5.latent_in[..latent],
-            &mut scratch.quant_q16,
-            &mut scratch.quant_scales,
-        )?;
-        for v in &mut scratch.mistral5.expert_act[..eh] {
-            *v = clamped_relu2_val(*v, clamp_scale);
-        }
-        matvec(
-            &mut scratch.mistral5.latent_expert[..latent],
-            &expert.w2,
-            &scratch.mistral5.expert_act[..eh],
-            &mut scratch.quant_q16,
-            &mut scratch.quant_scales,
-        )?;
-        for (acc, &v) in scratch.mistral5.latent_acc[..latent]
-            .iter_mut()
-            .zip(&scratch.mistral5.latent_expert[..latent])
-        {
-            *acc += weight * v;
+    run_mistral5_experts_inner(
+        &moe.experts,
+        &scratch.mistral5.router_indices[..top_k],
+        &scratch.mistral5.router_weights[..top_k],
+        &scratch.mistral5.latent_in[..latent],
+        &mut scratch.mistral5.latent_acc[..latent],
+        &mut scratch.mistral5.expert_act,
+        &mut scratch.mistral5.latent_expert[..latent],
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+        clamp_scale,
+        crate::taps::is_active(),
+    )?;
+    if let LatentMoeExperts::Stacked(stacked) = &moe.experts
+        && (crate::taps::is_stacked_wanted(&stacked.w1_name)
+            || crate::taps::is_stacked_wanted(&stacked.w2_name))
+    {
+        let eh = stacked.expert_hidden;
+        let routed = &scratch.mistral5.router_indices[..top_k];
+        for expert in 0..num_experts {
+            if routed.contains(&expert) {
+                continue;
+            }
+            let wants_w1 = crate::taps::wants_stacked_off_route(&stacked.w1_name, expert);
+            let wants_w2 = crate::taps::wants_stacked_off_route(&stacked.w2_name, expert);
+            if !(wants_w1 || wants_w2) {
+                continue;
+            }
+            let _tier = crate::taps::OffRoute::begin();
+            crate::taps::record_stacked(
+                &stacked.w1_name,
+                expert,
+                &scratch.mistral5.latent_in[..latent],
+            );
+            if wants_w2 {
+                stacked_matvec(
+                    &mut scratch.mistral5.expert_act[..eh],
+                    &stacked.w1,
+                    expert,
+                    &scratch.mistral5.latent_in[..latent],
+                    &stacked.w1_name,
+                    &mut scratch.quant_q16,
+                    &mut scratch.quant_scales,
+                )?;
+                for v in &mut scratch.mistral5.expert_act[..eh] {
+                    *v = clamped_relu2_val(*v, clamp_scale);
+                }
+                crate::taps::record_stacked(
+                    &stacked.w2_name,
+                    expert,
+                    &scratch.mistral5.expert_act[..eh],
+                );
+            }
         }
     }
     if let Some(ln) = &moe.latent_norm {
@@ -1285,4 +1358,115 @@ pub(crate) fn route_mistral5_experts(
     for w in &mut out_weights[..top_k] {
         *w *= scale;
     }
+}
+
+/// Evaluates routed Mistral 5 latent-space experts on the host and accumulates
+/// `sum_slot weights[slot] * w2(clamped_relu2(w1(latent_in)))` into `latent_acc`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mistral5_host_experts(
+    experts: &LatentMoeExperts,
+    indices: &[usize],
+    weights: &[f32],
+    latent_in: &[f32],
+    latent_acc: &mut [f32],
+    expert_act: &mut [f32],
+    latent_expert: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    clamp_scale: f32,
+) -> Result<(), ForwardError> {
+    run_mistral5_experts_inner(
+        experts,
+        indices,
+        weights,
+        latent_in,
+        latent_acc,
+        expert_act,
+        latent_expert,
+        quant_q16,
+        quant_scales,
+        clamp_scale,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mistral5_experts_inner(
+    experts: &LatentMoeExperts,
+    indices: &[usize],
+    weights: &[f32],
+    latent_in: &[f32],
+    latent_acc: &mut [f32],
+    expert_act: &mut [f32],
+    latent_expert: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    clamp_scale: f32,
+    record_taps: bool,
+) -> Result<(), ForwardError> {
+    let num_experts = experts.len();
+    let latent = latent_acc.len();
+    latent_acc.fill(0.0);
+    for (&expert_id, &weight) in indices.iter().zip(weights) {
+        if weight == 0.0 || expert_id >= num_experts {
+            continue;
+        }
+        match experts {
+            LatentMoeExperts::Separate(list) => {
+                let expert = &list[expert_id];
+                let eh = expert.w1.rows();
+                matvec(
+                    &mut expert_act[..eh],
+                    &expert.w1,
+                    &latent_in[..latent],
+                    quant_q16,
+                    quant_scales,
+                )?;
+                for v in &mut expert_act[..eh] {
+                    *v = clamped_relu2_val(*v, clamp_scale);
+                }
+                matvec(
+                    &mut latent_expert[..latent],
+                    &expert.w2,
+                    &expert_act[..eh],
+                    quant_q16,
+                    quant_scales,
+                )?;
+            }
+            LatentMoeExperts::Stacked(stacked) => {
+                let eh = stacked.expert_hidden;
+                if record_taps {
+                    crate::taps::record_stacked(&stacked.w1_name, expert_id, &latent_in[..latent]);
+                }
+                stacked_matvec(
+                    &mut expert_act[..eh],
+                    &stacked.w1,
+                    expert_id,
+                    &latent_in[..latent],
+                    &stacked.w1_name,
+                    quant_q16,
+                    quant_scales,
+                )?;
+                for v in &mut expert_act[..eh] {
+                    *v = clamped_relu2_val(*v, clamp_scale);
+                }
+                if record_taps {
+                    crate::taps::record_stacked(&stacked.w2_name, expert_id, &expert_act[..eh]);
+                }
+                stacked_matvec(
+                    &mut latent_expert[..latent],
+                    &stacked.w2,
+                    expert_id,
+                    &expert_act[..eh],
+                    &stacked.w2_name,
+                    quant_q16,
+                    quant_scales,
+                )?;
+            }
+        }
+        for (acc, &v) in latent_acc.iter_mut().zip(&latent_expert[..latent]) {
+            *acc += weight * v;
+        }
+    }
+    Ok(())
 }

@@ -20,7 +20,7 @@ use mantle_engine::loader::{LoadOptions, load_model_from_set};
 use mantle_engine::multimodal::MediaInput;
 use mantle_engine::session::Encoder as GenEncoder;
 use mantle_tokenizer::Tokenizer;
-use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_source};
 use mcf::{ContainerSet, File, SectionType};
 
 mod agent;
@@ -540,6 +540,10 @@ struct RunArgs {
     /// Override the tiktoken.model rank file path
     #[arg(long = "tiktoken-model", help_heading = ADVANCED)]
     tiktoken_model: Option<PathBuf>,
+
+    /// Override the tekken.json file path
+    #[arg(long = "tekken-json", help_heading = ADVANCED)]
+    tekken_json: Option<PathBuf>,
 
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config", help_heading = ADVANCED)]
@@ -1404,22 +1408,8 @@ pub(crate) fn prepare_model_verified(
     let arch = engine.arch().to_string();
     let primary = container.primary();
     let source = load_tokenizer_source(primary, req.tokenizer_paths)?;
-    let (tokenizer, tok_cfg) = match source {
-        TokenizerSource::Hf {
-            tokenizer_json,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)?,
-            tokenizer_config,
-        ),
-        TokenizerSource::Tiktoken {
-            tiktoken_model,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)?,
-            tokenizer_config,
-        ),
-    };
+    let tok_cfg = source.tokenizer_config().to_vec();
+    let tokenizer = Tokenizer::from_source(&source)?;
     let gen_bytes = primary
         .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
         .unwrap_or_default();

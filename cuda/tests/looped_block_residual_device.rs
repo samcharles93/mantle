@@ -992,6 +992,7 @@ fn rewrite_inkling_native_experts(src_path: &Path, dst_path: &Path, format: Expe
                         .expect("encode mxfp8");
                         (DType::MXFP8, p)
                     }
+                    ExpertFormat::MxFp4 => unreachable!("loop uses NvFp4/MxFp8 only"),
                 };
                 td.write_all(&payload).expect("write native experts");
                 new_records.push(TensorIndexRecord {
@@ -1134,6 +1135,7 @@ fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
                     .expect("mx dn"),
                 )
             }
+            ExpertFormat::MxFp4 => unreachable!("loop uses NvFp4/MxFp8 only"),
         };
         let gu = NativeExpertWeights::from_payload(
             &cuda,

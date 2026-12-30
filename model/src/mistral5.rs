@@ -868,7 +868,19 @@ impl TensorInventory for Mistral5Inventory {
             return Vec::new();
         };
         let tower = Tower::new(cfg, &parsed);
-        text_names(&tower).unwrap_or_default()
+        collect_text_names(&tower, None).unwrap_or_default()
+    }
+
+    fn container_tensor_names(
+        &self,
+        cfg: &HFConfig,
+        has_tensor: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let Ok(parsed) = self.resolve(cfg) else {
+            return Vec::new();
+        };
+        let tower = Tower::new(cfg, &parsed);
+        collect_text_names(&tower, Some(has_tensor)).unwrap_or_default()
     }
 
     fn expected_shape(
@@ -980,10 +992,21 @@ impl TensorInventory for Mistral5Inventory {
     }
 }
 
-/// The complete list of text-tower tensor names a checkpoint stores.
-fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
+/// The complete list of text-tower tensor names a checkpoint or packed MCF
+/// container stores. When `has_tensor` is `Some`, stacked `experts.w{1,2}.weight`
+/// replace unstacked per-expert shards when present, and `.qscale_weight` /
+/// `.weight_scale` companions are included only if present in the container.
+fn collect_text_names(
+    tower: &Tower,
+    has_tensor: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<String>, String> {
     let cfg = tower.cfg;
     let pattern = tower.pattern();
+    let push_optional = |names: &mut Vec<String>, name: String| {
+        if has_tensor.is_none_or(|has| has(&name)) {
+            names.push(name);
+        }
+    };
     check_expert_bounds(pattern, cfg.num_experts)?;
     if cfg.num_shared_experts < 0 || cfg.num_shared_experts > 1 {
         return Err(format!(
@@ -1044,7 +1067,7 @@ fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
                         "attention.wv.qscale_weight",
                         "attention.wo.qscale_weight",
                     ] {
-                        names.push(format!("{base}.{leaf}"));
+                        push_optional(&mut names, format!("{base}.{leaf}"));
                     }
                 }
                 if tower.has_indexer(block) {
@@ -1060,7 +1083,10 @@ fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
                         names.push(format!("{base}.{leaf}"));
                     }
                     if tower.has_qscale() {
-                        names.push(format!("{base}.attention.indexer.wq_b.qscale_weight"));
+                        push_optional(
+                            &mut names,
+                            format!("{base}.attention.indexer.wq_b.qscale_weight"),
+                        );
                     }
                 }
             }
@@ -1084,7 +1110,7 @@ fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
                 }
                 if tower.has_qscale() {
                     for leaf in ["ffn.ffn.w1.qscale_weight", "ffn.ffn.w2.qscale_weight"] {
-                        names.push(format!("{ffn_base}.{leaf}"));
+                        push_optional(&mut names, format!("{ffn_base}.{leaf}"));
                     }
                 }
             }
@@ -1109,15 +1135,28 @@ fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
                             "shared_experts.w1.qscale_weight",
                             "shared_experts.w2.qscale_weight",
                         ] {
-                            names.push(format!("{ffn_base}.{leaf}"));
+                            push_optional(&mut names, format!("{ffn_base}.{leaf}"));
                         }
                     }
                 }
-                for expert in 0..cfg.num_experts {
-                    names.push(format!("{ffn_base}.experts.{expert}.w1.weight"));
-                    names.push(format!("{ffn_base}.experts.{expert}.w1.weight_scale"));
-                    names.push(format!("{ffn_base}.experts.{expert}.w2.weight"));
-                    names.push(format!("{ffn_base}.experts.{expert}.w2.weight_scale"));
+                let stacked_w1 = format!("{ffn_base}.experts.w1.weight");
+                let stacked_w2 = format!("{ffn_base}.experts.w2.weight");
+                if has_tensor.is_some_and(|has| has(&stacked_w1) || has(&stacked_w2)) {
+                    names.push(stacked_w1);
+                    names.push(stacked_w2);
+                } else {
+                    for expert in 0..cfg.num_experts {
+                        names.push(format!("{ffn_base}.experts.{expert}.w1.weight"));
+                        push_optional(
+                            &mut names,
+                            format!("{ffn_base}.experts.{expert}.w1.weight_scale"),
+                        );
+                        names.push(format!("{ffn_base}.experts.{expert}.w2.weight"));
+                        push_optional(
+                            &mut names,
+                            format!("{ffn_base}.experts.{expert}.w2.weight_scale"),
+                        );
+                    }
                 }
             }
             FfnKind::None => {}
@@ -1289,6 +1328,17 @@ fn moe_or_error(
         "shared_experts.w2.weight" if has_shared => vec![hidden, expert_hidden],
         "shared_experts.w2.qscale_weight" if has_shared => qscale(hidden, expert_hidden),
         other => {
+            if let Some((rows, cols)) = stacked_expert_dims(other, cfg) {
+                if width == TensorWidth::Mxfp4Packed {
+                    if !cols.is_multiple_of(2) {
+                        return Err(format!(
+                            "mistral5: {full_name} MXFP4 width {cols} must be even"
+                        ));
+                    }
+                    return Ok(vec![u64_of(cfg.num_experts), rows, cols / 2]);
+                }
+                return Ok(vec![u64_of(cfg.num_experts), rows, cols]);
+            }
             let Some((rows, cols, scale)) = expert_dims(other, cfg) else {
                 return Err(format!("mistral5: unknown tensor {full_name}"));
             };
@@ -1329,6 +1379,18 @@ fn expert_dims(tail: &str, cfg: &HFConfig) -> Option<(u64, u64, bool)> {
         "w2.weight" => Some((latent, expert_hidden, false)),
         "w1.weight_scale" => Some((expert_hidden, latent, true)),
         "w2.weight_scale" => Some((latent, expert_hidden, true)),
+        _ => None,
+    }
+}
+
+/// Logical `(rows_per_expert, cols)` of a stacked `experts.w1.weight` /
+/// `experts.w2.weight` tensor.
+fn stacked_expert_dims(tail: &str, cfg: &HFConfig) -> Option<(u64, u64)> {
+    let (_, expert_hidden) = ffn_widths(cfg);
+    let latent = latent_size(cfg);
+    match tail {
+        "experts.w1.weight" => Some((expert_hidden, latent)),
+        "experts.w2.weight" => Some((latent, expert_hidden)),
         _ => None,
     }
 }

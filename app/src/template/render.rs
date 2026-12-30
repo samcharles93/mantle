@@ -70,7 +70,7 @@ fn render_by_arch_default(opts: &RenderOptions<'_>) -> RenderResult {
         "gemma3_text" | "gemma3" | "gemma3n_text" | "gemma3n" => render_gemma3(opts),
         "gemma4" => render_gemma4(opts),
         "qwen3" | "qwen3_5" | "qwen3_5_moe" => render_qwen3(opts),
-        "mistral3" => render_mistral3(opts),
+        "mistral3" | "mistral_large5" => render_mistral3(opts),
         _ => Ok((String::new(), false)),
     }
 }

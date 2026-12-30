@@ -5,7 +5,7 @@
 #include "mma_utils.h"
 #include "pdl.h"
 
-// Native NVFP4 and MXFP8 matvec kernels: y[row] = dot(W[row, ..], x[..])
+// Native NVFP4, MXFP4, and MXFP8 matvec kernels: y[row] = dot(W[row, ..], x[..])
 //
 // Reads the packed weights and block scales directly from device memory in
 // registers, with no intermediate BF16/F16/F32 expansion.
@@ -83,8 +83,8 @@ __device__ __forceinline__ float ne_dot_u32_8(uint32_t packed4, const float4 x0,
   return ne_dot_w8(w, x0, x1);
 }
 
-template <int kRows>
-__device__ __forceinline__ void ne_nvfp4_rows_dot(
+template <bool kMxFp4, int kRows>
+__device__ __forceinline__ void ne_fp4_rows_dot(
     const uint8_t *__restrict__ codes,
     const uint8_t *__restrict__ scales,
     float factor,
@@ -98,35 +98,58 @@ __device__ __forceinline__ void ne_nvfp4_rows_dot(
   for (int r = 0; r < kRows; ++r) {
     sum[r] = 0.0f;
   }
-  int blocks_per_row = cols / 16;
+  constexpr int kBlockCols = kMxFp4 ? 32 : 16;
+  int blocks_per_row = cols / kBlockCols;
   int packed_cols = cols / 2;
   const uint8_t *cbase = codes + static_cast<size_t>(row0) * packed_cols;
   const uint8_t *sbase = scales + static_cast<size_t>(row0) * blocks_per_row;
   const int active = min(kRows, rows - row0);
 
   for (int b = lane; b < blocks_per_row; b += NE_WARP) {
-    const float4 *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(b) * 16);
+    const float4 *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(b) * kBlockCols);
     const float4 x0 = __ldg(xp);
     const float4 x1 = __ldg(xp + 1);
     const float4 x2 = __ldg(xp + 2);
     const float4 x3 = __ldg(xp + 3);
+    float4 x4{};
+    float4 x5{};
+    float4 x6{};
+    float4 x7{};
+    if constexpr (kMxFp4) {
+      x4 = __ldg(xp + 4);
+      x5 = __ldg(xp + 5);
+      x6 = __ldg(xp + 6);
+      x7 = __ldg(xp + 7);
+    }
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       if (r >= active) {
         break;
       }
       const uint8_t *crow = cbase + static_cast<size_t>(r) * packed_cols;
-      const uint2 packed8 = __ldg(reinterpret_cast<const uint2 *>(crow) + b);
-      float dot = ne_dot_u32_8(packed8.x, x0, x1);
-      dot += ne_dot_u32_8(packed8.y, x2, x3);
-      float scale = ne_decode_e4m3(__ldg(sbase + static_cast<size_t>(r) * blocks_per_row + b)) *
-          factor;
+      uint8_t sraw = __ldg(sbase + static_cast<size_t>(r) * blocks_per_row + b);
+      float dot;
+      float scale;
+      if constexpr (kMxFp4) {
+        const uint4 packed16 = __ldg(reinterpret_cast<const uint4 *>(crow) + b);
+        dot = ne_dot_u32_8(packed16.x, x0, x1);
+        dot += ne_dot_u32_8(packed16.y, x2, x3);
+        dot += ne_dot_u32_8(packed16.z, x4, x5);
+        dot += ne_dot_u32_8(packed16.w, x6, x7);
+        scale = ne_decode_e8m0(sraw);
+      } else {
+        const uint2 packed8 = __ldg(reinterpret_cast<const uint2 *>(crow) + b);
+        dot = ne_dot_u32_8(packed8.x, x0, x1);
+        dot += ne_dot_u32_8(packed8.y, x2, x3);
+        scale = ne_decode_e4m3(sraw) * factor;
+      }
       sum[r] = fmaf(scale, dot, sum[r]);
     }
   }
 }
 
-__device__ __forceinline__ float ne_nvfp4_row_dot(
+template <bool kMxFp4>
+__device__ __forceinline__ float ne_fp4_row_dot(
     const uint8_t *__restrict__ codes,
     const uint8_t *__restrict__ scales,
     float factor,
@@ -135,12 +158,12 @@ __device__ __forceinline__ float ne_nvfp4_row_dot(
     int cols,
     int lane) {
   float sum[1];
-  ne_nvfp4_rows_dot<1>(codes, scales, factor, x, row, row + 1, cols, lane, sum);
+  ne_fp4_rows_dot<kMxFp4, 1>(codes, scales, factor, x, row, row + 1, cols, lane, sum);
   return ne_warp_reduce_sum(sum[0]);
 }
 
-template <int TILE_M>
-__device__ __forceinline__ void ne_nvfp4_row_dot_tile(
+template <bool kMxFp4, int TILE_M>
+__device__ __forceinline__ void ne_fp4_row_dot_tile(
     const uint8_t *__restrict__ codes,
     const uint8_t *__restrict__ scales,
     float factor,
@@ -155,25 +178,43 @@ __device__ __forceinline__ void ne_nvfp4_row_dot_tile(
   for (int j = 0; j < TILE_M; ++j) {
     sum[j] = 0.0f;
   }
-  int blocks_per_row = cols / 16;
+  constexpr int kBlockCols = kMxFp4 ? 32 : 16;
+  int blocks_per_row = cols / kBlockCols;
   int packed_cols = cols / 2;
   const uint8_t *crow = codes + static_cast<size_t>(row) * packed_cols;
   const uint8_t *srow = scales + static_cast<size_t>(row) * blocks_per_row;
 
   for (int b = lane; b < blocks_per_row; b += NE_WARP) {
-    const uint2 packed8 = reinterpret_cast<const uint2 *>(crow)[b];
     float w0[8];
     float w1[8];
-    ne_decode_u32_8(packed8.x, w0);
-    ne_decode_u32_8(packed8.y, w1);
-    float scale = ne_decode_e4m3(__ldg(srow + b)) * factor;
-    const size_t col_off = static_cast<size_t>(b) * 16;
+    float w2[8];
+    float w3[8];
+    float scale;
+    uint8_t sraw = __ldg(srow + b);
+    if constexpr (kMxFp4) {
+      const uint4 packed16 = __ldg(reinterpret_cast<const uint4 *>(crow) + b);
+      ne_decode_u32_8(packed16.x, w0);
+      ne_decode_u32_8(packed16.y, w1);
+      ne_decode_u32_8(packed16.z, w2);
+      ne_decode_u32_8(packed16.w, w3);
+      scale = ne_decode_e8m0(sraw);
+    } else {
+      const uint2 packed8 = reinterpret_cast<const uint2 *>(crow)[b];
+      ne_decode_u32_8(packed8.x, w0);
+      ne_decode_u32_8(packed8.y, w1);
+      scale = ne_decode_e4m3(sraw) * factor;
+    }
+    const size_t col_off = static_cast<size_t>(b) * kBlockCols;
     if (m == TILE_M) {
 #pragma unroll
       for (int j = 0; j < TILE_M; ++j) {
         const float4 *xp = reinterpret_cast<const float4 *>(x + sXOff[j] + col_off);
         float dot = ne_dot_w8(w0, __ldg(xp), __ldg(xp + 1));
         dot += ne_dot_w8(w1, __ldg(xp + 2), __ldg(xp + 3));
+        if constexpr (kMxFp4) {
+          dot += ne_dot_w8(w2, __ldg(xp + 4), __ldg(xp + 5));
+          dot += ne_dot_w8(w3, __ldg(xp + 6), __ldg(xp + 7));
+        }
         sum[j] = fmaf(scale, dot, sum[j]);
       }
     } else {
@@ -185,6 +226,10 @@ __device__ __forceinline__ void ne_nvfp4_row_dot_tile(
         const float4 *xp = reinterpret_cast<const float4 *>(x + sXOff[j] + col_off);
         float dot = ne_dot_w8(w0, __ldg(xp), __ldg(xp + 1));
         dot += ne_dot_w8(w1, __ldg(xp + 2), __ldg(xp + 3));
+        if constexpr (kMxFp4) {
+          dot += ne_dot_w8(w2, __ldg(xp + 4), __ldg(xp + 5));
+          dot += ne_dot_w8(w3, __ldg(xp + 6), __ldg(xp + 7));
+        }
         sum[j] = fmaf(scale, dot, sum[j]);
       }
     }
@@ -301,7 +346,7 @@ struct Nvfp4Format {
       int row,
       int cols,
       int lane) {
-    return ne_nvfp4_row_dot(codes, scales, factor, x, row, cols, lane);
+    return ne_fp4_row_dot<false>(codes, scales, factor, x, row, cols, lane);
   }
 
   template <int kRows>
@@ -315,7 +360,7 @@ struct Nvfp4Format {
       int cols,
       int lane,
       float sum[kRows]) {
-    ne_nvfp4_rows_dot<kRows>(codes, scales, factor, x, row0, rows, cols, lane, sum);
+    ne_fp4_rows_dot<false, kRows>(codes, scales, factor, x, row0, rows, cols, lane, sum);
   }
 
   template <int TILE_M>
@@ -330,7 +375,57 @@ struct Nvfp4Format {
       int cols,
       int lane,
       float sum[TILE_M]) {
-    ne_nvfp4_row_dot_tile<TILE_M>(codes, scales, factor, x, sXOff, m, row, cols, lane, sum);
+    ne_fp4_row_dot_tile<false, TILE_M>(codes, scales, factor, x, sXOff, m, row, cols, lane, sum);
+  }
+};
+
+struct Mxfp4Format {
+  static constexpr int kBlockCols = 32;
+  static constexpr int kStrideAlign = 4;
+  static constexpr bool kHasFactors = false;
+
+  static __device__ __forceinline__ size_t packed_cols(int cols) {
+    return static_cast<size_t>(cols / 2);
+  }
+
+  static __device__ __forceinline__ float row_dot(
+      const uint8_t *codes,
+      const uint8_t *scales,
+      float /*factor*/,
+      const float *x,
+      int row,
+      int cols,
+      int lane) {
+    return ne_fp4_row_dot<true>(codes, scales, 1.0f, x, row, cols, lane);
+  }
+
+  template <int kRows>
+  static __device__ __forceinline__ void rows_dot(
+      const uint8_t *codes,
+      const uint8_t *scales,
+      float /*factor*/,
+      const float *x,
+      int row0,
+      int rows,
+      int cols,
+      int lane,
+      float sum[kRows]) {
+    ne_fp4_rows_dot<true, kRows>(codes, scales, 1.0f, x, row0, rows, cols, lane, sum);
+  }
+
+  template <int TILE_M>
+  static __device__ __forceinline__ void row_dot_tile(
+      const uint8_t *codes,
+      const uint8_t *scales,
+      float /*factor*/,
+      const float *x,
+      const size_t *sXOff,
+      int m,
+      int row,
+      int cols,
+      int lane,
+      float sum[TILE_M]) {
+    ne_fp4_row_dot_tile<true, TILE_M>(codes, scales, 1.0f, x, sXOff, m, row, cols, lane, sum);
   }
 };
 
@@ -772,6 +867,17 @@ extern "C" int mantleCudaMxfp8MatVecF32(
     int cols,
     cudaStream_t stream) {
   return launch_native_matvec<Mxfp8Format>(codes, scales, 1.0f, x, y, rows, cols, stream);
+}
+
+extern "C" int mantleCudaMxfp4MatVecF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *x,
+    float *y,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  return launch_native_matvec<Mxfp4Format>(codes, scales, 1.0f, x, y, rows, cols, stream);
 }
 
 extern "C" int mantleCudaNvfp4RoutedMatVecF32(

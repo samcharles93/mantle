@@ -95,8 +95,8 @@ pub use experts::{
 };
 pub use fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
 pub use fp8::{
-    E2M1_VALUES, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, dequantize_mxfp8_2d_to_bf16,
-    dequantize_nvfp4_2d_to_bf16, e4m3_to_f32, e8m0_to_f32,
+    E2M1_VALUES, MXFP4_BLOCK_SIZE, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, dequantize_mxfp4_2d_to_bf16,
+    dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16, e4m3_to_f32, e8m0_to_f32,
 };
 pub use gptq::{DEFAULT_DAMP, HessianFactor, SECOND_MOMENT_BATCH, SecondMoment};
 pub use gq::{
@@ -120,14 +120,16 @@ pub use modelinfo::{
     encode_model_info,
 };
 pub use native_experts::{
-    MXFP8, NVFP4, NativeExpertLayout, decode_to_bf16 as decode_native_experts_to_bf16,
-    decode_to_f32 as decode_native_experts_to_f32, encode as encode_native_experts,
-    layout_for as native_experts_layout,
+    MXFP4, MXFP8, NVFP4, NativeExpertLayout,
+    decode_expert_slice_to_f32 as decode_native_expert_slice_to_f32,
+    decode_to_bf16 as decode_native_experts_to_bf16, decode_to_f32 as decode_native_experts_to_f32,
+    encode as encode_native_experts, layout_for as native_experts_layout,
+    layout_for_shape as native_experts_layout_for_shape,
 };
 pub use nq::{
     NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, encode_nq_tensor_calibrated,
-    encode_nq_tensor_stacked, encode_nq_tensor_weighted, is_nq_dtype, nq_dtype, nq_group, nq_name,
-    nq_payload_layout_for,
+    encode_nq_tensor_stacked, encode_nq_tensor_stacked_from_slices, encode_nq_tensor_weighted,
+    is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, pack_q8_packed, q_dtype_for_bits,
@@ -143,8 +145,8 @@ pub use quantinfo::{
 };
 pub use reader::{File, MAX_SECTION_COUNT, SECTION_ALIGN, section_size_limit};
 pub use safetensors::{
-    SAFETENSORS_INDEX_FILE, SafetensorsFile, SafetensorsModel, SafetensorsTensorInfo,
-    SafetensorsTensorRef,
+    CONSOLIDATED_SAFETENSORS_INDEX_FILE, SAFETENSORS_INDEX_FILE, SafetensorsFile, SafetensorsModel,
+    SafetensorsTensorInfo, SafetensorsTensorRef,
 };
 pub use section::{SECTION_SIZE, Section, SectionType};
 pub use sign::{
@@ -161,10 +163,10 @@ pub use split::{
 pub use tc::{
     TC_BLOCK_SIZE, TC_LUT_I8, TC_LUT_SIZE, TC_RHT_SIGNS, TCPayloadLayout, apply_rht64_signs,
     decode_tc_block_codes, decode_tc_row, encode_tc_tensor, encode_tc_tensor_calibrated,
-    encode_tc_tensor_stacked, encode_tc_tensor_weighted, fwht64_in_place, is_tc_dtype,
-    rht64_forward_in_place, rht64_forward_slice_in_place, rht64_inverse_in_place, tc_block_bytes,
-    tc_dtype, tc_name, tc_params, tc_payload_layout_for, transform_hessian_fwht64,
-    transform_hessian_fwht64_in_place,
+    encode_tc_tensor_stacked, encode_tc_tensor_stacked_from_slices, encode_tc_tensor_weighted,
+    fwht64_in_place, is_tc_dtype, rht64_forward_in_place, rht64_forward_slice_in_place,
+    rht64_inverse_in_place, tc_block_bytes, tc_dtype, tc_name, tc_params, tc_payload_layout_for,
+    transform_hessian_fwht64, transform_hessian_fwht64_in_place,
 };
 pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
@@ -175,7 +177,8 @@ pub use tensor_index::{
 pub use tq::{
     TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
     decode_tq_super, encode_tq_tensor, encode_tq_tensor_calibrated, encode_tq_tensor_stacked,
-    encode_tq_tensor_weighted, is_tq_dtype, tq_dtype, tq_group, tq_name, tq_payload_layout_for,
+    encode_tq_tensor_stacked_from_slices, encode_tq_tensor_weighted, is_tq_dtype, tq_dtype,
+    tq_group, tq_name, tq_payload_layout_for,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

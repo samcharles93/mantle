@@ -7064,8 +7064,9 @@ fn synthetic_mistral5_instance(
 ) -> Instance {
     use mantle_engine::runtime::{
         ConvKernel, DsaIndexer, DsaIndexerMode, GdpChannelOrder, GdpLayer, HeadInput,
-        LatentShortcutMoeExpert, LatentShortcutMoeLayer, LatentShortcutSharedExpert,
-        Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, Residual, WideResidualConn,
+        LatentMoeExperts, LatentShortcutMoeExpert, LatentShortcutMoeLayer,
+        LatentShortcutSharedExpert, Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer,
+        Residual, WideResidualConn,
     };
     use mcf::DType;
 
@@ -7375,7 +7376,7 @@ fn synthetic_mistral5_instance(
                 top_k,
                 routed_scale: 2.5,
                 router_bias_in_logit_space: bias_in_logit_space,
-                experts,
+                experts: LatentMoeExperts::Separate(experts),
                 shared: Some(LatentShortcutSharedExpert {
                     w1: g.mat(&format!("{label}.sw1"), expert_hidden, hidden, 0.18),
                     w2: g.mat(&format!("{label}.sw2"), hidden, expert_hidden, 0.18),
@@ -7538,6 +7539,7 @@ fn synthetic_mistral5_instance(
 #[test]
 fn mistral5_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
     use mantle_engine::forward::Model as CpuModel;
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let max_abs = |a: &[f32], b: &[f32]| -> f32 {
         a.iter()
             .zip(b)
@@ -7684,6 +7686,262 @@ fn mistral5_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
             );
         }
     }
+}
+
+fn synthetic_mistral5_stacked_instance(use_tc2: bool) -> Instance {
+    use mantle_engine::model::{Mat, NativeExpertMat};
+    use mantle_engine::runtime::{
+        LatentMoeExperts, LatentShortcutSharedExpert, Mistral5Ffn, StackedLatentExperts, StackedMat,
+    };
+    use mcf::{DType, ExpertFormat};
+
+    let mut inst = synthetic_mistral5_instance(true, false, None);
+    let hidden = inst.config.embedding_length;
+    let num_experts = 4usize;
+    let expert_hidden = 64usize;
+    let latent = 64usize;
+    inst.config
+        .mistral5
+        .as_mut()
+        .expect("m5 cfg")
+        .moe_latent_size = latent;
+
+    let det_f32_weight = |name: &str, rows: usize, cols: usize, seed: u64, scale: f32| -> Weight {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut bytes = Vec::with_capacity(rows * cols * 4);
+        for _ in 0..rows * cols {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = ((s >> 40) as f32) / ((1u64 << 24) as f32);
+            bytes.extend_from_slice(&((u * 2.0 - 1.0) * scale).to_le_bytes());
+        }
+        Weight::Dense {
+            name: name.to_string(),
+            mat: Mat::from_owned_raw(rows, cols, DType::F32, bytes).expect("f32 mat"),
+        }
+    };
+
+    for (k_idx, layer_idx) in [2usize, 3usize].into_iter().enumerate() {
+        let m5 = inst.layers[layer_idx].mistral5.as_deref_mut().expect("m5");
+        let Mistral5Ffn::Moe { moe, .. } = &mut m5.ffn else {
+            panic!("expected MoE layer");
+        };
+        let seed_base = (k_idx as u64 + 1) * 100;
+        moe.down_proj = det_f32_weight(
+            &format!("l{layer_idx}.down"),
+            latent,
+            hidden,
+            seed_base + 1,
+            0.12,
+        );
+        moe.up_proj = det_f32_weight(
+            &format!("l{layer_idx}.up"),
+            hidden,
+            latent,
+            seed_base + 2,
+            0.12,
+        );
+        if let Some(ln) = &mut moe.latent_norm {
+            ln.values = vec![1.0; latent];
+        }
+        moe.shared = Some(LatentShortcutSharedExpert {
+            w1: det_f32_weight(
+                &format!("l{layer_idx}.sw1"),
+                expert_hidden,
+                hidden,
+                seed_base + 3,
+                0.12,
+            ),
+            w2: det_f32_weight(
+                &format!("l{layer_idx}.sw2"),
+                hidden,
+                expert_hidden,
+                seed_base + 4,
+                0.12,
+            ),
+        });
+
+        let make_stack = |proj: &str, rows: usize, cols: usize, s_seed: usize| -> StackedMat {
+            let codes: Vec<u8> = (0..num_experts * rows * cols / 2)
+                .map(|i| {
+                    let lo = ((i.wrapping_mul(5) + s_seed) & 0x0F) as u8;
+                    let hi = ((i.wrapping_mul(3) + 1) & 0x0F) as u8;
+                    lo | (hi << 4)
+                })
+                .collect();
+            let scales: Vec<u8> = (0..num_experts * rows * cols / 32)
+                .map(|i| 125 + (i % 5) as u8)
+                .collect();
+            let shape = [num_experts as u64, rows as u64, cols as u64];
+            let mx_payload =
+                mcf::encode_native_experts(ExpertFormat::MxFp4, &shape, &codes, &scales, None)
+                    .expect("encode mxfp4");
+            if !use_tc2 {
+                let _ = proj;
+                StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        DType::MXFP4,
+                        [num_experts, rows, cols],
+                        mx_payload,
+                    )
+                    .expect("native expert mat"),
+                )
+            } else {
+                let layout =
+                    mcf::native_experts_layout(ExpertFormat::MxFp4, &shape, mx_payload.len())
+                        .expect("mx layout");
+                let mut f32_vals = vec![0.0f32; num_experts * rows * cols];
+                mcf::decode_native_experts_to_f32(&mx_payload, &layout, &mut f32_vals)
+                    .expect("decode mxfp4");
+                let (dt, tc_payload) = mcf::encode_tc_tensor_stacked(
+                    &f32_vals,
+                    num_experts,
+                    rows,
+                    cols,
+                    2,
+                    64,
+                    |_| Ok(mcf::SliceCalibration::default()),
+                )
+                .expect("encode tc2");
+                StackedMat::Quant(
+                    Mat::from_owned_raw(num_experts * rows, cols, dt, tc_payload).expect("tc2 mat"),
+                )
+            }
+        };
+
+        moe.experts = LatentMoeExperts::Stacked(Box::new(StackedLatentExperts {
+            w1_name: format!("layers.{layer_idx}.experts.w1.weight"),
+            w2_name: format!("layers.{layer_idx}.experts.w2.weight"),
+            w1: make_stack("w1", expert_hidden, latent, (k_idx + 1) * 17),
+            w2: make_stack("w2", latent, expert_hidden, (k_idx + 1) * 29),
+            experts: num_experts,
+            expert_hidden,
+            latent,
+        }));
+    }
+    inst
+}
+
+#[test]
+fn mistral5_stacked_mxfp4_host_hybrid_and_tc2_match_cpu() {
+    use mantle_engine::forward::Model as CpuModel;
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let prompt = [3u32, 11, 7, 19, 2];
+
+    let check_mode = |label: &str,
+                      use_tc2: bool,
+                      tol: f32,
+                      opts: DeviceOptions|
+     -> (usize, usize, usize, usize) {
+        let mut cpu =
+            CpuModel::new(synthetic_mistral5_stacked_instance(use_tc2)).expect("cpu mistral5");
+        let mut gpu = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_mistral5_stacked_instance(use_tc2),
+            &opts,
+        )
+        .expect("gpu mistral5");
+        let mut cpu_last = Vec::new();
+        let mut gpu_last = Vec::new();
+        for (step, &tok) in prompt.iter().enumerate() {
+            let want = cpu.forward_token(tok as i32).expect("cpu token");
+            let got = gpu.forward_token(tok).expect("gpu token");
+            let diff = max_abs(&got, &want);
+            assert!(diff < tol, "{label}: decode step {step} diff={diff:.3e}");
+            cpu_last = want;
+            gpu_last = got;
+        }
+        gpu.reset().expect("reset");
+        let pf = gpu.prefill(&prompt).expect("prefill");
+        assert!(
+            gpu.last_prefill().batched,
+            "{label}: expected batched prefill"
+        );
+        let pf_diff = max_abs(&pf, &cpu_last);
+        let pf_self = max_abs(&pf, &gpu_last);
+        assert!(
+            pf_diff < tol && pf_self < 1e-4,
+            "{label}: prefill cpu_diff={pf_diff:.3e} self_diff={pf_self:.3e}"
+        );
+        let r = gpu.residency();
+        (
+            r.device_expert_layers,
+            r.host_expert_layers,
+            r.host_weight_bytes,
+            r.weight_bytes + r.kv_bytes + r.scratch_bytes,
+        )
+    };
+
+    // 1. Stacked MXFP4 DeviceNative (DeviceOnly)
+    let (dev_e, host_e, _, dev_total) = check_mode(
+        "mxfp4_device",
+        false,
+        5e-3,
+        DeviceOptions {
+            kv_type: DeviceKvType::F16,
+            max_context: 64,
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            ..DeviceOptions::default()
+        },
+    );
+    assert_eq!(dev_e, 2);
+    assert_eq!(host_e, 0);
+
+    // 2. Stacked MXFP4 HostOnly
+    let (dev_e, host_e, host_wb, host_total) = check_mode(
+        "mxfp4_host",
+        false,
+        5e-3,
+        DeviceOptions {
+            kv_type: DeviceKvType::F16,
+            max_context: 64,
+            moe_placement: Some(MoePlacement::HostOnly),
+            ..DeviceOptions::default()
+        },
+    );
+    assert_eq!(dev_e, 0);
+    assert_eq!(host_e, 2);
+    assert!(host_wb > 0);
+
+    // 3. Hybrid split (Auto with budget midway between 0 and 2 device MoE layers -> 1 GPU + 1 Host)
+    let mid_budget = (host_total + dev_total) / 2;
+    let (dev_e, host_e, host_wb, _) = check_mode(
+        "mxfp4_hybrid",
+        false,
+        5e-3,
+        DeviceOptions {
+            kv_type: DeviceKvType::F16,
+            max_context: 64,
+            moe_placement: Some(MoePlacement::Auto),
+            vram_budget: Some(mid_budget),
+            ..DeviceOptions::default()
+        },
+    );
+    assert_eq!(dev_e, 1);
+    assert_eq!(host_e, 1);
+    assert!(host_wb > 0);
+
+    // 4. Stacked tc2-64 DeviceTable (DeviceOnly; CPU uses int8 activations, GPU F32 exact -> 2e-2 tol, GPU self < 1e-4)
+    let (dev_e, host_e, _, _) = check_mode(
+        "tc2_device",
+        true,
+        2e-2,
+        DeviceOptions {
+            kv_type: DeviceKvType::F16,
+            max_context: 64,
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            ..DeviceOptions::default()
+        },
+    );
+    assert_eq!(dev_e, 2);
+    assert_eq!(host_e, 0);
 }
 
 #[test]

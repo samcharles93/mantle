@@ -58,6 +58,7 @@ pub use self::config::*;
 pub use self::ffn::*;
 pub(crate) use self::math::*;
 pub(crate) use self::matvec::*;
+pub use self::mistral5::run_mistral5_host_experts;
 pub use self::model::*;
 pub use self::moe::*;
 pub(crate) use self::recurrent::*;

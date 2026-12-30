@@ -91,6 +91,7 @@ pub struct TableExpertMatrix {
     pub(super) q: DeviceBuffer,
     pub(super) scales: DeviceBuffer,
     pub(super) desc: DeviceBuffer,
+    pub(super) host_descs: Vec<ffi::QuantTableExpertDesc>,
     pub(super) experts: usize,
     pub(super) rows: usize,
     pub(super) cols: usize,
@@ -219,6 +220,7 @@ impl TableExpertMatrix {
             q,
             scales,
             desc,
+            host_descs: descs,
             experts: mats.len(),
             rows,
             cols,
@@ -268,6 +270,7 @@ impl TableExpertMatrix {
             q,
             scales,
             desc,
+            host_descs: descs,
             experts,
             rows: rows_per_expert,
             cols: reg.cols,
@@ -298,6 +301,60 @@ impl TableExpertMatrix {
 
     pub fn byte_len(&self) -> usize {
         self.q.byte_len() + self.scales.byte_len() + self.desc.byte_len()
+    }
+
+    /// `y = W[expert] * x` using the exact table F32 matvec kernel (which
+    /// applies block-64 RHT in registers for `tc2`/`tc3` formats).
+    pub fn matvec(
+        &self,
+        cuda: &Cuda,
+        expert: usize,
+        x: &DeviceBuffer,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertMatrix::matvec";
+        let d = self.host_descs.get(expert).ok_or_else(|| {
+            CudaError::invalid(OP, format!("expert {expert} outside {}", self.experts))
+        })?;
+        if x.dtype() != crate::DType::F32 || x.len() < self.cols {
+            return Err(CudaError::invalid(
+                OP,
+                format!("x must hold {} f32 values", self.cols),
+            ));
+        }
+        if y.dtype() != crate::DType::F32 || y.len() < self.rows {
+            return Err(CudaError::invalid(
+                OP,
+                format!("y must hold {} f32 values", self.rows),
+            ));
+        }
+        let group = 32usize
+            .checked_shl(d.gshift as u32)
+            .ok_or_else(|| CudaError::invalid(OP, "table group shift overflows"))?;
+        let blocks_per_row = self.cols.div_ceil(32);
+        let q_off = usize::try_from(d.q_off)
+            .map_err(|_| CudaError::invalid(OP, "table q_off overflows usize"))?;
+        let scale_off = usize::try_from(d.scale_off)
+            .map_err(|_| CudaError::invalid(OP, "table scale_off overflows usize"))?;
+        // SAFETY: `d` was built from verified expert bounds inside `self.q` and
+        // `self.scales`, and `x`/`y` lengths were checked above.
+        let status = unsafe {
+            let q_ptr = self.q.u8_const(OP)?.add(q_off);
+            let s_ptr = self.scales.u16_const(OP)?.add(scale_off);
+            ffi::mantleCudaQuantMatVecTableF32(
+                q_ptr,
+                s_ptr,
+                d.format,
+                crate::dim(OP, "group", group)?,
+                x.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                crate::dim(OP, "rows", self.rows)?,
+                crate::dim(OP, "blocks_per_row", blocks_per_row)?,
+                crate::dim(OP, "cols", self.cols)?,
+                cuda.stream,
+            )
+        };
+        crate::check(status, OP)
     }
 
     pub(super) fn as_ptrs(&self, op: &'static str) -> Result<TableMatrixPtrs, CudaError> {
@@ -626,6 +683,7 @@ impl TableExpertMatrix {
                 q,
                 scales,
                 desc,
+                host_descs: descs,
                 experts,
                 rows: rows_per_expert,
                 cols: geo.cols,
@@ -804,6 +862,7 @@ impl TableExpertMatrix {
                 q,
                 scales,
                 desc,
+                host_descs: descs,
                 experts,
                 rows,
                 cols: geo.cols,
@@ -856,5 +915,69 @@ impl TableExpertMatrix {
                 .upload_bytes_at(cuda, slot * geo.slot_scale_elems, reg.scales)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_table_expert_matrix_matvec_matches_cpu_dequant_for_tc2_and_tc3() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let cuda = Cuda::new().expect("cuda device");
+        let experts = 3usize;
+        let rows = 33usize;
+        let cols = 128usize;
+        let x: Vec<f32> = (0..cols)
+            .map(|c| ((c * 11 % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let d_x = cuda.alloc_from(&x).expect("upload x");
+        let mut d_y = cuda.alloc_f32(rows).expect("alloc y");
+
+        let weights: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.04)
+            .collect();
+
+        for (bits, group) in [(2u32, 64u32), (3u32, 128u32)] {
+            let (dtype, payload) =
+                mcf::encode_tc_tensor_stacked(&weights, experts, rows, cols, bits, group, |_| {
+                    Ok(mcf::SliceCalibration::default())
+                })
+                .expect("encode tc stacked");
+            let mat = Mat::from_owned_raw(experts * rows, cols, dtype, payload).expect("mat");
+            let tex = TableExpertMatrix::from_stacked(&cuda, &mat, experts, rows).expect("tex");
+            let reg = table_mat_regions(&mat).expect("regions");
+            let scale_bytes = rows * reg.groups_per_row * 2;
+            let data_bytes = reg
+                .format
+                .data_bytes(rows, reg.blocks_per_row)
+                .expect("data bytes");
+
+            for e in 0..experts {
+                tex.matvec(&cuda, e, &d_x, &mut d_y).expect("tex matvec");
+                let mut got = vec![0.0f32; rows];
+                d_y.download(&cuda, &mut got).expect("download y");
+
+                // Build single-expert f32 reference by decoding via quant_payload.
+                let mut single_payload = Vec::new();
+                single_payload
+                    .extend_from_slice(&reg.scales[e * scale_bytes..(e + 1) * scale_bytes]);
+                single_payload.resize(align64(scale_bytes).expect("align"), 0);
+                single_payload.extend_from_slice(&reg.data[e * data_bytes..(e + 1) * data_bytes]);
+                let layout = mcf::tc_payload_layout_for(&[rows as u64, cols as u64], dtype)
+                    .expect("tc layout");
+                let mut row_w = vec![0.0f32; cols];
+                for (r, &g) in got.iter().enumerate() {
+                    mcf::decode_tc_row(&single_payload, &layout, r, cols, &mut row_w)
+                        .expect("decode");
+                    let want: f32 = row_w.iter().zip(&x).map(|(w, xv)| w * xv).sum();
+                    assert!(
+                        (g - want).abs() <= 1e-4,
+                        "tc{bits}-{group} expert {e} row {r}: got {g}, want {want}"
+                    );
+                }
+            }
+        }
     }
 }

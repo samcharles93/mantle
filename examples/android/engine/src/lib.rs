@@ -33,7 +33,7 @@ use mantle_engine::loader::{LoadOptions, load_model_from_set, open_container_set
 use mantle_engine::runner::Runner;
 use mantle_engine::session::{Encoder, Session};
 use mantle_tokenizer::Tokenizer;
-use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_source};
 use mcf::SectionType;
 
 /// Tokenizer-backed codec for the engine's streaming decoder and prompt encoder.
@@ -229,26 +229,10 @@ fn load_engine(path: &str, max_context: usize) -> Result<Engine, String> {
     let primary = set.primary();
     let opened = open_container_set(&set, &label).map_err(|err| format!("open {path}: {err}"))?;
     let arch = opened.spec.name.clone();
-    let (tokenizer, tok_cfg) = match load_tokenizer_source(primary, &TokenizerPaths::default())
-        .map_err(|e| e.to_string())?
-    {
-        TokenizerSource::Hf {
-            tokenizer_json,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)
-                .map_err(|e| e.to_string())?,
-            tokenizer_config,
-        ),
-        TokenizerSource::Tiktoken {
-            tiktoken_model,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)
-                .map_err(|e| e.to_string())?,
-            tokenizer_config,
-        ),
-    };
+    let source = load_tokenizer_source(primary, &TokenizerPaths::default())
+        .map_err(|e| e.to_string())?;
+    let tok_cfg = source.tokenizer_config().to_vec();
+    let tokenizer = Tokenizer::from_source(&source).map_err(|e| e.to_string())?;
     let gen_bytes = primary
         .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)
         .map_err(|e| e.to_string())?

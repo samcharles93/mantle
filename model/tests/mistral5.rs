@@ -707,3 +707,62 @@ fn validate_config_rejects_huge_experts_overflow_and_bad_dims() {
         );
     }
 }
+
+#[test]
+fn nano_container_inventory_supports_stacked_experts_and_omitted_qscales() {
+    let mut cfg = parse(NANO);
+    let spec = detect_arch(&mut cfg).expect("detect");
+    let inventory = spec.inventory.as_ref().expect("inventory");
+
+    // Simulate a packed MCF container: stacked `experts.w{1,2}.weight`, no
+    // `.weight_scale`, no `.qscale_weight`.
+    let stacked = inventory.container_tensor_names(&cfg, &|name| {
+        name.ends_with(".experts.w1.weight") || name.ends_with(".experts.w2.weight")
+    });
+    assert!(stacked.contains(&"layers.5.experts.w1.weight".to_string()));
+    assert!(stacked.contains(&"layers.5.experts.w2.weight".to_string()));
+    assert!(!stacked.iter().any(|n| n.ends_with(".weight_scale")));
+    assert!(!stacked.iter().any(|n| n.ends_with(".qscale_weight")));
+    assert!(!stacked.iter().any(|n| n.contains(".experts.0.")));
+    assert_eq!(
+        stacked
+            .iter()
+            .filter(|n| n.ends_with(".experts.w1.weight"))
+            .count(),
+        28
+    );
+
+    assert_eq!(
+        inventory
+            .expected_shape(
+                &cfg,
+                &[],
+                "layers.5.experts.w1.weight",
+                TensorWidth::Logical
+            )
+            .expect("stacked w1 logical"),
+        vec![512, 4096, 768]
+    );
+    assert_eq!(
+        inventory
+            .expected_shape(
+                &cfg,
+                &[],
+                "layers.5.experts.w2.weight",
+                TensorWidth::Logical
+            )
+            .expect("stacked w2 logical"),
+        vec![512, 768, 4096]
+    );
+    assert_eq!(
+        inventory
+            .expected_shape(
+                &cfg,
+                &[],
+                "layers.5.experts.w1.weight",
+                TensorWidth::Mxfp4Packed
+            )
+            .expect("stacked w1 mxfp4"),
+        vec![512, 4096, 384]
+    );
+}

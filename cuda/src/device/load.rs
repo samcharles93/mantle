@@ -501,7 +501,10 @@ impl DeviceModel {
         };
         let mistral5_static = if is_mistral5 {
             Some(mistral5::Mistral5Static::build(
-                &cuda, &instance, &mut cache,
+                &cuda,
+                &instance,
+                &moe_on_device,
+                &mut cache,
             )?)
         } else {
             None
@@ -1132,9 +1135,11 @@ impl DeviceModel {
             host_dense_ffn_layers = host;
             host_weight_bytes = bytes;
         } else if let Some(m5) = mistral5_state.as_deref() {
-            let (dense, moe) = m5.ffn_residency_stats();
+            let (dense, dev_moe, host_moe, host_bytes) = m5.ffn_residency_stats();
             device_dense_ffn_layers = dense;
-            device_expert_layers = moe;
+            device_expert_layers = dev_moe;
+            host_expert_layers = host_moe;
+            host_weight_bytes = host_bytes;
         } else {
             for (index, layer) in instance.layers.iter().enumerate() {
                 if layer.moe.is_some() {

@@ -184,6 +184,15 @@ impl NativeExpertWeights {
                     cols,
                     cuda.stream,
                 ),
+                ExpertFormat::MxFp4 => ffi::mantleCudaMxfp4MatVecF32(
+                    codes,
+                    scales,
+                    x_ptr,
+                    y_ptr,
+                    rows,
+                    cols,
+                    cuda.stream,
+                ),
             }
         };
         check(status, OP)
@@ -243,8 +252,10 @@ impl NativeExpertWeights {
         } else {
             x_stride
         };
-        if self.layout.format == ExpertFormat::NvFp4
-            && (!x.address().is_multiple_of(16) || !stride_check.is_multiple_of(4))
+        if matches!(
+            self.layout.format,
+            ExpertFormat::NvFp4 | ExpertFormat::MxFp4
+        ) && (!x.address().is_multiple_of(16) || !stride_check.is_multiple_of(4))
         {
             return Err(CudaError::invalid(
                 op,
@@ -298,6 +309,12 @@ impl NativeExpertWeights {
         let w_ptr = weights.f32_const(OP)?;
         let x_ptr = x.f32_const(OP)?;
         let y_ptr = y.f32_ptr(OP)?;
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by routed MoE kernels",
+            ));
+        }
         // SAFETY: buffer dtypes, alignment, and spans were validated above to
         // cover all `experts` stacked weights and `n_tokens * top_k` slots.
         let status = unsafe {
@@ -362,6 +379,7 @@ impl NativeExpertWeights {
                     x_stride_i32,
                     cuda.stream,
                 ),
+                (ExpertFormat::MxFp4, _) => unreachable!(),
             }
         };
         check(status, OP)
@@ -449,6 +467,12 @@ impl NativeExpertWeights {
         let w_ptr = weights.f32_const(OP)?;
         let x_ptr = x.f32_const(OP)?;
         let act_ptr = act_out.f32_ptr(OP)?;
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by routed gate_up_act kernels",
+            ));
+        }
         // SAFETY: buffer dtypes, alignment, and spans were validated above to
         // cover all `experts` stacked weights and `n_tokens * top_k` slots.
         let status = unsafe {
@@ -490,6 +514,7 @@ impl NativeExpertWeights {
                     up_cap,
                     cuda.stream,
                 ),
+                ExpertFormat::MxFp4 => unreachable!(),
             }
         };
         check(status, OP)
@@ -539,6 +564,12 @@ impl NativeExpertWeights {
         let w_ptr = weights.f32_const(OP)?;
         let x_ptr = x.f32_const(OP)?;
         let out_ptr = out.f32_ptr(OP)?;
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by routed down_accum kernels",
+            ));
+        }
         // SAFETY: buffer dtypes, alignment, and spans were validated above to
         // cover all `experts` stacked weights and `n_tokens * top_k` slots.
         let status = unsafe {
@@ -607,6 +638,7 @@ impl NativeExpertWeights {
                     x_stride_i32,
                     cuda.stream,
                 ),
+                (ExpertFormat::MxFp4, _) => unreachable!(),
             }
         };
         check(status, OP)
@@ -677,8 +709,10 @@ impl NativeExpertWeights {
         if x.dtype() != DType::F32 || y.dtype() != DType::F32 {
             return Err(CudaError::invalid(OP, "x and y must be F32"));
         }
-        if self.layout.format == ExpertFormat::NvFp4
-            && (!x.address().is_multiple_of(16) || !self.cols().is_multiple_of(16))
+        if matches!(
+            self.layout.format,
+            ExpertFormat::NvFp4 | ExpertFormat::MxFp4
+        ) && (!x.address().is_multiple_of(16) || !self.cols().is_multiple_of(16))
         {
             return Err(CudaError::invalid(
                 OP,
@@ -699,6 +733,12 @@ impl NativeExpertWeights {
         let out_ptr = out_indices.unwrap_or(std::ptr::null());
         let x_ptr = x.f32_const(OP)?;
         let y_ptr = y.f32_ptr(OP)?;
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by grouped matvec kernels",
+            ));
+        }
         // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
         // whose indices stay within `x` and `y` rows, on a live stream.
         let status = unsafe {
@@ -736,6 +776,7 @@ impl NativeExpertWeights {
                     cols,
                     cuda.stream,
                 ),
+                ExpertFormat::MxFp4 => unreachable!(),
             }
         };
         check(status, OP)
@@ -782,6 +823,12 @@ impl NativeExpertWeights {
         let out_ptr = out_indices.unwrap_or(std::ptr::null());
         let x_ptr = x_bf16.u16_const(OP)?;
         let y_ptr = y.f32_ptr(OP)?;
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by grouped MMA kernels",
+            ));
+        }
         // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
         // whose indices stay within `x_bf16` and `y` rows, on a live stream.
         let status = unsafe {
@@ -819,6 +866,7 @@ impl NativeExpertWeights {
                     cols,
                     cuda.stream,
                 ),
+                ExpertFormat::MxFp4 => unreachable!(),
             }
         };
         check(status, OP)
@@ -874,6 +922,12 @@ impl NativeExpertWeights {
         let x_ptr = x_bf16.u16_const(OP)?;
         let act_ptr = act_out.u16_ptr(OP)?;
         let (gate_cap, up_cap) = activation.caps();
+        if self.layout.format == ExpertFormat::MxFp4 {
+            return Err(CudaError::invalid(
+                OP,
+                "MXFP4 is not supported by grouped gate_up_act MMA kernels",
+            ));
+        }
         // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
         // whose indices stay within `x_bf16` and `act_out` rows, on a live stream.
         let status = unsafe {
@@ -919,6 +973,7 @@ impl NativeExpertWeights {
                     up_cap,
                     cuda.stream,
                 ),
+                ExpertFormat::MxFp4 => unreachable!(),
             }
         };
         check(status, OP)

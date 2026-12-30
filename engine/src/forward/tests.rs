@@ -1303,7 +1303,7 @@ fn dequant_native_expert_f32(
 ) -> Vec<f32> {
     let [rows, cols] = shape;
     let packed_cols = match format {
-        ExpertFormat::NvFp4 => cols / 2,
+        ExpertFormat::NvFp4 | ExpertFormat::MxFp4 => cols / 2,
         ExpertFormat::MxFp8 => cols,
     };
     let codes_per_expert = rows * packed_cols;
@@ -1315,7 +1315,7 @@ fn dequant_native_expert_f32(
         scale: &scales[expert * scales_per_expert..(expert + 1) * scales_per_expert],
         amax: match format {
             ExpertFormat::NvFp4 => Some(&factor[..]),
-            ExpertFormat::MxFp8 => None,
+            ExpertFormat::MxFp8 | ExpertFormat::MxFp4 => None,
         },
         denominator: 1.0,
         experts: 1,
@@ -1337,6 +1337,7 @@ fn native_expert_matvec_matches_f32_dequant_for_nvfp4_and_mxfp8() {
         for (format, dtype) in [
             (ExpertFormat::NvFp4, DType::NVFP4),
             (ExpertFormat::MxFp8, DType::MXFP8),
+            (ExpertFormat::MxFp4, DType::MXFP4),
         ] {
             let (codes, scales, factors) = match format {
                 ExpertFormat::NvFp4 => (
@@ -1359,6 +1360,21 @@ fn native_expert_matvec_matches_f32_dequant_for_nvfp4_and_mxfp8() {
                         .collect::<Vec<u8>>(),
                     (0..experts * rows * cols / 32)
                         .map(|i| 125 + (i % 5) as u8)
+                        .collect::<Vec<u8>>(),
+                    None,
+                ),
+                ExpertFormat::MxFp4 => (
+                    (0..experts * rows * cols / 2)
+                        .map(|i| (((i * 3 + 2) & 0x0F) << 4) as u8 | ((i * 7 + 1) & 0x0F) as u8)
+                        .collect::<Vec<u8>>(),
+                    (0..experts * rows * cols / 32)
+                        .map(|i| {
+                            if i % 7 == 0 {
+                                0x00
+                            } else {
+                                125 + (i % 5) as u8
+                            }
+                        })
                         .collect::<Vec<u8>>(),
                     None,
                 ),
@@ -1728,6 +1744,25 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
                 },
                 DType::MXFP8,
             ),
+            ExpertFormat::MxFp4 => (
+                {
+                    let codes: Vec<u8> = (0..experts * hidden * moe / 2)
+                        .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8)
+                        .collect();
+                    let scales: Vec<u8> = (0..experts * hidden * moe / 32)
+                        .map(|i| 125 + (i % 5) as u8)
+                        .collect();
+                    mcf::encode_native_experts(
+                        ExpertFormat::MxFp4,
+                        &[experts as u64, hidden as u64, moe as u64],
+                        &codes,
+                        &scales,
+                        None,
+                    )
+                    .expect("encode down")
+                },
+                DType::MXFP4,
+            ),
         };
 
         let shared = with_shared.then(|| {
@@ -1962,6 +1997,7 @@ fn bench_native_expert_matvec() {
     for (format, dtype) in [
         (ExpertFormat::NvFp4, DType::NVFP4),
         (ExpertFormat::MxFp8, DType::MXFP8),
+        (ExpertFormat::MxFp4, DType::MXFP4),
     ] {
         let (codes, scales, factors) = match format {
             ExpertFormat::NvFp4 => (
@@ -1971,6 +2007,11 @@ fn bench_native_expert_matvec() {
             ),
             ExpertFormat::MxFp8 => (
                 vec![0x38u8; experts * rows * cols],
+                vec![127u8; experts * rows * cols / 32],
+                None,
+            ),
+            ExpertFormat::MxFp4 => (
+                vec![0x31u8; experts * rows * cols / 2],
                 vec![127u8; experts * rows * cols / 32],
                 None,
             ),

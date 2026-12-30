@@ -909,6 +909,7 @@ pub(crate) fn load(
             tokenizer_json: cli.tokenizer_json.clone(),
             tokenizer_config: cli.tokenizer_config.clone(),
             tiktoken_model: cli.tiktoken_model.clone(),
+            tekken_json: cli.tekken_json.clone(),
         },
         chat_template: cli.chat_template.clone(),
         verify: cli.verify.clone(),

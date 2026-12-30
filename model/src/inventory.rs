@@ -39,6 +39,17 @@ pub trait TensorInventory: Send + Sync {
     /// Every tensor name the forward reads, sorted and deduplicated.
     fn tensor_names(&self, cfg: &HFConfig) -> Vec<String>;
 
+    /// Tensor names expected inside a packed MCF container, allowing stacked
+    /// payloads or folded metadata companions to replace raw safetensors names.
+    fn container_tensor_names(
+        &self,
+        cfg: &HFConfig,
+        has_tensor: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let _ = has_tensor;
+        self.tensor_names(cfg)
+    }
+
     /// The shape a checkpoint tensor must have.
     ///
     /// `layers` is the per-layer geometry the loader resolved. `width` says

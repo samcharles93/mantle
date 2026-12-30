@@ -23,7 +23,7 @@ use mantle_engine::generate::Stats;
 use mantle_engine::multimodal::MediaInput;
 use mantle_engine::session::TurnResult;
 use mantle_tokenizer::Tokenizer;
-use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_source};
 use mcf::SectionType;
 
 use crate::paths;
@@ -638,25 +638,8 @@ pub(crate) fn load_prepared(
     validate_device_request(backend, cache_type)?;
 
     let source = load_tokenizer_source(container.primary(), tokenizer_paths)?;
-    let (tokenizer, tok_cfg) = match source {
-        TokenizerSource::Hf {
-            tokenizer_json,
-            tokenizer_config,
-        } => (
-            Arc::new(Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)?),
-            tokenizer_config,
-        ),
-        TokenizerSource::Tiktoken {
-            tiktoken_model,
-            tokenizer_config,
-        } => (
-            Arc::new(Tokenizer::from_tiktoken(
-                &tiktoken_model,
-                &tokenizer_config,
-            )?),
-            tokenizer_config,
-        ),
-    };
+    let tok_cfg = source.tokenizer_config().to_vec();
+    let tokenizer = Arc::new(Tokenizer::from_source(&source)?);
     let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
     let stop_tokens = stop_tokens_for_resolved(
         &tokenizer,

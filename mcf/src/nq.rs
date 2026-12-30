@@ -14,7 +14,9 @@ use crate::gptq::HessianFactor;
 use crate::gq::{GQPayloadLayout, group_layout};
 use crate::le;
 use crate::quant_encode::{check_encode_shape, pack_codes};
-use crate::quant_payload::{SliceCalibration, encode_stacked_chunks, to_usize};
+use crate::quant_payload::{
+    SliceCalibration, encode_stacked_chunks, encode_stacked_chunks_from_slices, to_usize,
+};
 
 const NQ_BASE: u16 = 0x0090;
 
@@ -308,14 +310,66 @@ pub fn encode_nq_tensor_stacked<'a, F>(
 where
     F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
 {
-    let dtype = nq_dtype(group)?;
-    if experts == 0 || rows_per_expert == 0 {
-        return Err(McfError::InvalidInput("mcf: invalid nq4 stacked shape"));
-    }
     let rows = experts
         .checked_mul(rows_per_expert)
         .ok_or(McfError::InvalidInput("mcf: nq4 tensor too large"))?;
     check_encode_shape(src, rows, cols)?;
+    encode_nq_stacked_impl(
+        Some(src),
+        |_, _| unreachable!(),
+        experts,
+        rows_per_expert,
+        cols,
+        group,
+        slice,
+    )
+}
+
+/// Like [`encode_nq_tensor_stacked`], loading one `[rows_per_expert, cols]` slice
+/// at a time from `load_slice`.
+pub fn encode_nq_tensor_stacked_from_slices<'a, L, F>(
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    group: u32,
+    load_slice: L,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
+    if cols == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid nq4 shape"));
+    }
+    encode_nq_stacked_impl(
+        None,
+        load_slice,
+        experts,
+        rows_per_expert,
+        cols,
+        group,
+        slice,
+    )
+}
+
+fn encode_nq_stacked_impl<'a, L, F>(
+    src: Option<&[f32]>,
+    load_slice: L,
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    group: u32,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
+    let dtype = nq_dtype(group)?;
+    if experts == 0 || rows_per_expert == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid nq4 stacked shape"));
+    }
     let layout = nq_payload_layout_for(
         &[experts as u64, rows_per_expert as u64, cols as u64],
         dtype,
@@ -326,31 +380,52 @@ where
     let groups = to_usize(layout.groups_per_row)?;
     let blocks = to_usize(layout.blocks_per_row)?;
     let group = group as usize;
-    encode_stacked_chunks(
-        src,
-        experts,
-        rows_per_expert,
-        cols,
-        groups,
-        blocks * 16,
-        &mut payload,
-        scale_len,
-        data_off,
-        slice,
-        |src, rows, calibration, scales, data| {
-            encode_nq_rows(
-                src,
-                rows,
-                cols,
-                group,
-                groups,
-                blocks,
-                calibration,
-                scales,
-                data,
-            )
-        },
-    )?;
+    let encode_rows_fn = |slice_src: &[f32],
+                          rows: usize,
+                          calibration: &SliceCalibration<'_>,
+                          scales: &mut [u8],
+                          data: &mut [u8]| {
+        encode_nq_rows(
+            slice_src,
+            rows,
+            cols,
+            group,
+            groups,
+            blocks,
+            calibration,
+            scales,
+            data,
+        )
+    };
+    if let Some(src) = src {
+        encode_stacked_chunks(
+            src,
+            experts,
+            rows_per_expert,
+            cols,
+            groups,
+            blocks * 16,
+            &mut payload,
+            scale_len,
+            data_off,
+            slice,
+            encode_rows_fn,
+        )?;
+    } else {
+        encode_stacked_chunks_from_slices(
+            load_slice,
+            experts,
+            rows_per_expert,
+            cols,
+            groups,
+            blocks * 16,
+            &mut payload,
+            scale_len,
+            data_off,
+            slice,
+            encode_rows_fn,
+        )?;
+    }
     Ok((dtype, payload))
 }
 

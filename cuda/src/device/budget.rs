@@ -370,7 +370,7 @@ pub(super) fn planned_weight_bytes_and_footprint_inner(
         return Ok((total, weight_seen_footprint(&seen, total)));
     }
     if mistral5::is_mistral5_model(instance) {
-        mistral5::account_mistral5_weights(instance, &mut seen, &mut total)?;
+        mistral5::account_mistral5_weights(instance, moe_on_device, &mut seen, &mut total)?;
         return Ok((total, weight_seen_footprint(&seen, total)));
     }
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -717,7 +717,7 @@ pub(super) fn planned_aux_bytes_full(
         return Ok((bytes, count));
     }
     if mistral5::is_mistral5_model(instance) {
-        let (m5_aux, m5_count) = mistral5::planned_mistral5_aux_bytes(instance)?;
+        let (m5_aux, m5_count) = mistral5::planned_mistral5_aux_bytes(instance, moe_on_device)?;
         bytes = bytes
             .checked_add(m5_aux)
             .ok_or_else(|| shape("residency", "mistral5 auxiliary size overflows usize"))?;

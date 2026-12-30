@@ -81,14 +81,18 @@ type TiktokenTables = (HashMap<String, u32>, Vec<String>, BpeRanks);
 pub fn build_tables(entries: &[RankEntry]) -> Result<TiktokenTables, Error> {
     let byte_maps = ByteMaps::new();
     let mut encoder: HashMap<String, u32> = HashMap::with_capacity(entries.len());
+    let mut encoded: Vec<String> = Vec::with_capacity(entries.len());
+    let mut bytes_to_idx: HashMap<&[u8], usize> = HashMap::with_capacity(entries.len());
     let mut max_rank: u32 = 0;
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let token = byte_maps.byte_encode(&entry.bytes);
-        if encoder.insert(token, entry.rank).is_some() {
+        if encoder.insert(token.clone(), entry.rank).is_some() {
             return Err(Error::LimitExceeded(
                 "duplicate token in tiktoken rank file",
             ));
         }
+        bytes_to_idx.insert(entry.bytes.as_slice(), idx);
+        encoded.push(token);
         max_rank = max_rank.max(entry.rank);
     }
 
@@ -104,9 +108,8 @@ pub fn build_tables(entries: &[RankEntry]) -> Result<TiktokenTables, Error> {
         .try_reserve_exact(decoder_len)
         .map_err(|_| Error::AllocationFailed)?;
     decoder.resize(decoder_len, String::new());
-    for entry in entries {
-        let token = byte_maps.byte_encode(&entry.bytes);
-        decoder[entry.rank as usize] = token;
+    for (entry, token) in entries.iter().zip(&encoded) {
+        decoder[entry.rank as usize] = token.clone();
     }
 
     // Build BPE merge ranks. For every token of length >= 2, every split into
@@ -118,21 +121,17 @@ pub fn build_tables(entries: &[RankEntry]) -> Result<TiktokenTables, Error> {
     // present in the encoder. The number of such splits per token is bounded
     // by the token length, so the total work is O(total_bytes * avg_token_len).
     let mut bpe_ranks = BpeRanks::new();
-    let mut rank_of: HashMap<&[u8], u32> = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        rank_of.insert(&entry.bytes, entry.rank);
-    }
     for entry in entries {
         let bytes = &entry.bytes;
         if bytes.len() < 2 {
             continue;
         }
         for split in 1..bytes.len() {
-            let (a, b) = (&bytes[..split], &bytes[split..]);
-            if rank_of.contains_key(a) && rank_of.contains_key(b) {
-                let a_str = byte_maps.byte_encode(a);
-                let b_str = byte_maps.byte_encode(b);
-                bpe_ranks.insert(&a_str, &b_str, entry.rank);
+            if let (Some(&ai), Some(&bi)) = (
+                bytes_to_idx.get(&bytes[..split]),
+                bytes_to_idx.get(&bytes[split..]),
+            ) {
+                bpe_ranks.insert(&encoded[ai], &encoded[bi], entry.rank);
             }
         }
     }
@@ -142,7 +141,7 @@ pub fn build_tables(entries: &[RankEntry]) -> Result<TiktokenTables, Error> {
 
 /// Decodes standard base64 (RFC 4648, with padding) into raw bytes.
 /// Returns `None` on invalid input.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(byte: u8) -> Option<u32> {
         match byte {
             b'A'..=b'Z' => Some(u32::from(byte - b'A')),

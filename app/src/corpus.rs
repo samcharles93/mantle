@@ -10,7 +10,7 @@ use std::error::Error;
 use mantle_engine::detect_arch;
 use mantle_engine::load_hf_config_bytes;
 use mantle_tokenizer::Tokenizer;
-use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_source};
 use mcf::{File, SectionType};
 
 use mantle_app::template::resolve::prompt_template;
@@ -376,22 +376,8 @@ pub(crate) fn render_corpus_for_path(
 ) -> Result<String, Box<dyn Error>> {
     let file = File::open(model)?;
     let source = load_tokenizer_source(&file, paths)?;
-    let (tokenizer, tok_cfg) = match source {
-        TokenizerSource::Hf {
-            tokenizer_json,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)?,
-            tokenizer_config,
-        ),
-        TokenizerSource::Tiktoken {
-            tiktoken_model,
-            tokenizer_config,
-        } => (
-            Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)?,
-            tokenizer_config,
-        ),
-    };
+    let tok_cfg = source.tokenizer_config().to_vec();
+    let tokenizer = Tokenizer::from_source(&source)?;
     let hf_cfg = file
         .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();

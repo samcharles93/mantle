@@ -1,6 +1,6 @@
 //! Per-token MoE expert batching and activation.
 
-use super::{mxfp8_matvec_rows, nvfp4_matvec_rows};
+use super::{mxfp4_matvec_rows, mxfp8_matvec_rows, nvfp4_matvec_rows};
 use crate::forward::{
     ForwardError, activated, decodes_in_matvec, decodes_in_stacked_matvec, matvec,
     prepare_quant_vec, prepare_quant_vec_rht64, raw_decoded_weights, shape_error,
@@ -185,6 +185,9 @@ pub(crate) fn moe_stacked_native_batch(
                         mcf::ExpertFormat::MxFp8 => {
                             mxfp8_matvec_rows(dst, c_sub, s_sub, hidden, x);
                         }
+                        mcf::ExpertFormat::MxFp4 => {
+                            mxfp4_matvec_rows(dst, c_sub, s_sub, hidden, x);
+                        }
                     }
                 },
                 |s| {
@@ -209,6 +212,9 @@ pub(crate) fn moe_stacked_native_batch(
                             }
                             mcf::ExpertFormat::MxFp8 => {
                                 mxfp8_matvec_rows(dst, c_sub, s_sub, width, act_s);
+                            }
+                            mcf::ExpertFormat::MxFp4 => {
+                                mxfp4_matvec_rows(dst, c_sub, s_sub, width, act_s);
                             }
                         }
                     }

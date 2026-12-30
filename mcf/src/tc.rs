@@ -24,7 +24,7 @@ use crate::le;
 use crate::quant_encode::check_encode_shape;
 use crate::quant_payload::{
     QUANT_BLOCK_SIZE, SliceCalibration, align64, checked_add, checked_mul, encode_stacked_chunks,
-    to_usize,
+    encode_stacked_chunks_from_slices, to_usize,
 };
 use rayon::prelude::*;
 
@@ -949,14 +949,71 @@ pub fn encode_tc_tensor_stacked<'a, F>(
 where
     F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
 {
-    let dtype = tc_dtype(bits, group)?;
-    if experts == 0 || rows_per_expert == 0 {
-        return Err(McfError::InvalidInput("mcf: invalid tc stacked shape"));
-    }
     let rows = experts
         .checked_mul(rows_per_expert)
         .ok_or(McfError::InvalidInput("mcf: tc tensor too large"))?;
     check_encode_shape(src, rows, cols)?;
+    encode_tc_stacked_impl(
+        Some(src),
+        |_, _| unreachable!(),
+        experts,
+        rows_per_expert,
+        cols,
+        bits,
+        group,
+        slice,
+    )
+}
+
+/// Like [`encode_tc_tensor_stacked`], streaming each expert's `[rows_per_expert, cols]`
+/// `f32` values from `load_slice` instead of taking the entire rank-3 tensor upfront.
+pub fn encode_tc_tensor_stacked_from_slices<'a, L, F>(
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    bits: u32,
+    group: u32,
+    load_slice: L,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
+    if cols == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid tc shape"));
+    }
+    encode_tc_stacked_impl(
+        None,
+        load_slice,
+        experts,
+        rows_per_expert,
+        cols,
+        bits,
+        group,
+        slice,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tc_stacked_impl<'a, L, F>(
+    src: Option<&[f32]>,
+    load_slice: L,
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    bits: u32,
+    group: u32,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    L: Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
+    let dtype = tc_dtype(bits, group)?;
+    if experts == 0 || rows_per_expert == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid tc stacked shape"));
+    }
     let layout = tc_payload_layout_for(
         &[experts as u64, rows_per_expert as u64, cols as u64],
         dtype,
@@ -968,33 +1025,54 @@ where
     let blocks64 = to_usize(layout.blocks64_per_row)?;
     let block_bytes = to_usize(layout.block64_bytes)?;
     let group = group as usize;
-    encode_stacked_chunks(
-        src,
-        experts,
-        rows_per_expert,
-        cols,
-        groups,
-        blocks64 * block_bytes,
-        &mut payload,
-        scale_len,
-        data_off,
-        slice,
-        |src, rows, calibration, scales, data| {
-            encode_tc_rows(
-                src,
-                rows,
-                cols,
-                bits,
-                group,
-                groups,
-                blocks64,
-                block_bytes,
-                calibration,
-                scales,
-                data,
-            )
-        },
-    )?;
+    let encode_rows_fn = |slice_src: &[f32],
+                          rows: usize,
+                          calibration: &SliceCalibration<'_>,
+                          scales: &mut [u8],
+                          data: &mut [u8]| {
+        encode_tc_rows(
+            slice_src,
+            rows,
+            cols,
+            bits,
+            group,
+            groups,
+            blocks64,
+            block_bytes,
+            calibration,
+            scales,
+            data,
+        )
+    };
+    if let Some(src) = src {
+        encode_stacked_chunks(
+            src,
+            experts,
+            rows_per_expert,
+            cols,
+            groups,
+            blocks64 * block_bytes,
+            &mut payload,
+            scale_len,
+            data_off,
+            slice,
+            encode_rows_fn,
+        )?;
+    } else {
+        encode_stacked_chunks_from_slices(
+            load_slice,
+            experts,
+            rows_per_expert,
+            cols,
+            groups,
+            blocks64 * block_bytes,
+            &mut payload,
+            scale_len,
+            data_off,
+            slice,
+            encode_rows_fn,
+        )?;
+    }
     Ok((dtype, payload))
 }
 
@@ -1486,5 +1564,45 @@ mod tests {
             }
         }
         assert!(changed, "different factor changed no row of expert 1");
+    }
+
+    #[test]
+    fn stacked_from_slices_is_byte_identical_to_full_stacked() {
+        let (experts, rows, cols) = (3usize, 4usize, 128usize);
+        let src: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| (((i as f32) * 0.13).sin()) * 1.5)
+            .collect();
+        let imp: Vec<f32> = (0..experts * cols)
+            .map(|i| 0.5 + ((i % cols) as f32) * 0.01)
+            .collect();
+        let slice_len = rows * cols;
+        let full = encode_tc_tensor_stacked(&src, experts, rows, cols, 2, 64, |e| {
+            Ok(SliceCalibration {
+                importance: Some(&imp[e * cols..(e + 1) * cols]),
+                own_importance: None,
+                factor: None,
+            })
+        })
+        .unwrap();
+        let streamed = encode_tc_tensor_stacked_from_slices(
+            experts,
+            rows,
+            cols,
+            2,
+            64,
+            |e, dst| {
+                dst.copy_from_slice(&src[e * slice_len..(e + 1) * slice_len]);
+                Ok(())
+            },
+            |e| {
+                Ok(SliceCalibration {
+                    importance: Some(&imp[e * cols..(e + 1) * cols]),
+                    own_importance: None,
+                    factor: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(full, streamed);
     }
 }

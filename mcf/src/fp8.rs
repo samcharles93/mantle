@@ -15,6 +15,8 @@ use crate::parallel;
 pub const NVFP4_BLOCK_SIZE: usize = 16;
 /// Number of elements sharing one E8M0 scale byte in MXFP8.
 pub const MXFP8_BLOCK_SIZE: usize = 32;
+/// Number of elements sharing one E8M0 scale byte in MXFP4.
+pub const MXFP4_BLOCK_SIZE: usize = 32;
 
 /// The 256 `e4m3` byte values, decoded once at compile time.
 ///
@@ -107,6 +109,26 @@ pub(crate) fn decode_mxfp8_row(prow: &[u8], srow: &[u8], cols: usize, mut emit: 
         let scale = e8m0_to_f32(srow[blk]);
         for &bits in chunk {
             emit(e4m3_to_f32(bits) * scale);
+        }
+    }
+}
+
+/// Decodes one MXFP4 row (`packed_cols` bytes -> `packed_cols * 2` values):
+/// low nibble is the even column, high nibble is the odd column, one E8M0 scale
+/// per 32 values.
+#[inline]
+pub(crate) fn decode_mxfp4_row(
+    prow: &[u8],
+    srow: &[u8],
+    packed_cols: usize,
+    mut emit: impl FnMut(f32),
+) {
+    let bytes_per_block = MXFP4_BLOCK_SIZE / 2;
+    for (blk, chunk) in prow[..packed_cols].chunks(bytes_per_block).enumerate() {
+        let scale = e8m0_to_f32(srow[blk]);
+        for &byte in chunk {
+            emit(E2M1_VALUES[usize::from(byte & 0x0F)] * scale);
+            emit(E2M1_VALUES[usize::from(byte >> 4)] * scale);
         }
     }
 }
@@ -236,6 +258,33 @@ pub fn dequantize_nvfp4_2d_to_bf16(
     dequantize_2d_rows_bf16(shape, codes, scales, out, |prow, srow, dst| {
         let mut it = dst.iter_mut();
         decode_nvfp4_row(prow, srow, packed_cols, scale_2, |v| {
+            *it.next().expect("row length checked") = bf16_from_f32(v).to_le_bytes();
+        });
+    })
+}
+
+/// Dequantises a rank-2 MXFP4 tensor (`[rows, packed_cols]` packed E2M1 pairs +
+/// `[rows, ceil(cols/32)]` E8M0 scales) into little-endian bf16 bytes
+/// (`rows * packed_cols * 2 * 2` bytes).
+pub fn dequantize_mxfp4_2d_to_bf16(
+    codes: &[u8],
+    scales: &[u8],
+    rows: usize,
+    packed_cols: usize,
+    out: &mut [u8],
+) -> Result<()> {
+    let cols = packed_cols.checked_mul(2).ok_or(McfError::InvalidInput(
+        "mcf: quantized 2-D tensor too large",
+    ))?;
+    let shape = Block2dShape {
+        rows,
+        cols,
+        packed_cols,
+        scale_cols: cols.div_ceil(MXFP4_BLOCK_SIZE),
+    };
+    dequantize_2d_rows_bf16(shape, codes, scales, out, |prow, srow, dst| {
+        let mut it = dst.iter_mut();
+        decode_mxfp4_row(prow, srow, packed_cols, |v| {
             *it.next().expect("row length checked") = bf16_from_f32(v).to_le_bytes();
         });
     })
@@ -432,5 +481,62 @@ mod tests {
         assert!(dequantize_mxfp8_2d_to_bf16(&[0; 31], &[127], 1, 32, &mut mx_out).is_err());
         assert!(dequantize_mxfp8_2d_to_bf16(&[0; 32], &[127, 127], 1, 32, &mut mx_out).is_err());
         assert!(dequantize_mxfp8_2d_to_bf16(&[0; 32], &[127], 1, 32, &mut mx_out[..32]).is_err());
+    }
+
+    #[test]
+    fn mxfp4_2d_decodes_all_e2m1_nibbles_and_e8m0_scales_with_discrimination() {
+        use crate::fp::bf16_to_f32;
+
+        // 2 rows x 36 cols (packed_cols = 18, scale_cols = ceil(36/32) = 2).
+        let rows = 2usize;
+        let packed_cols = 18usize;
+        let cols = packed_cols * 2;
+        let mut codes = vec![0u8; rows * packed_cols];
+        for (i, slot) in codes.iter_mut().enumerate().take(8) {
+            *slot = (2 * i) as u8 | (((2 * i + 1) as u8) << 4);
+        }
+        for i in 8..packed_cols {
+            let lo = (i % 7 + 1) as u8;
+            let hi = (8 + (i % 7 + 1)) as u8;
+            codes[i] = lo | (hi << 4);
+            codes[packed_cols + i] = hi | (lo << 4);
+        }
+        for i in 0..8 {
+            let lo = (i % 7 + 1) as u8;
+            let hi = (8 + (i % 7 + 1)) as u8;
+            codes[packed_cols + i] = lo | (hi << 4);
+        }
+        // E8M0: 127 = 1.0, 128 = 2.0, 0x00 = 2^-127 (subnormal), 126 = 0.5.
+        let scales = [127u8, 128, 0x00, 126];
+        let mut out = vec![0u8; rows * cols * 2];
+        dequantize_mxfp4_2d_to_bf16(&codes, &scales, rows, packed_cols, &mut out)
+            .expect("dequantize mxfp4 2d");
+
+        let got: Vec<f32> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
+            .collect();
+
+        let mut max_swapped_err = 0.0f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let byte = codes[r * packed_cols + c / 2];
+                let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let swapped = if c % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                let blk = c / MXFP4_BLOCK_SIZE;
+                let s = e8m0_to_f32(scales[r * 2 + blk]);
+                let want = bf16_to_f32(bf16_from_f32(E2M1_VALUES[usize::from(code)] * s));
+                let wrong = E2M1_VALUES[usize::from(swapped)] * s;
+                let idx = r * cols + c;
+                assert_eq!(got[idx].to_bits(), want.to_bits(), "r{r} c{c}");
+                max_swapped_err = max_swapped_err.max((got[idx] - wrong).abs());
+            }
+        }
+        assert!(
+            max_swapped_err > 1.0,
+            "swapped nibble order must fail discrimination: {max_swapped_err}"
+        );
     }
 }

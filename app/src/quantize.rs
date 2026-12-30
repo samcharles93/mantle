@@ -486,16 +486,20 @@ fn container_rank3_tensors(path: &Path, args: &QuantizeArgs) -> Result<Vec<Strin
 
 fn tokenizer_paths_from_dir(dir: &Path) -> mantle_tokenizer::from_mcf::TokenizerPaths {
     let has_primary = |path: &Path| {
-        path.join("tokenizer.json").is_file() || path.join("tiktoken.model").is_file()
+        path.join("tokenizer.json").is_file()
+            || path.join("tekken.json").is_file()
+            || path.join("tiktoken.model").is_file()
     };
     let resolved = crate::companion::tokenizer_dir(dir, has_primary);
     let json = resolved.join("tokenizer.json");
     let config = resolved.join("tokenizer_config.json");
     let tiktoken = resolved.join("tiktoken.model");
+    let tekken = resolved.join("tekken.json");
     mantle_tokenizer::from_mcf::TokenizerPaths {
         tokenizer_json: json.is_file().then_some(json),
         tokenizer_config: config.is_file().then_some(config),
         tiktoken_model: tiktoken.is_file().then_some(tiktoken),
+        tekken_json: tekken.is_file().then_some(tekken),
     }
 }
 
@@ -862,6 +866,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
             tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
             tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
+            tekken_json: tokenizer_paths.tekken_json.clone(),
         };
         crate::probe::run(probe_args)
             .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
@@ -1352,7 +1357,7 @@ fn parse_table_method(name: &str) -> Result<QuantMethod, QuantizeError> {
 pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8
+        DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8 | DType::MXFP4
     ) || dtype.is_aq()
 }
 
@@ -1685,33 +1690,36 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Encodes one rank-3 `[experts, rows_per_expert, cols]` stacked tensor.
-///
-/// Per-expert importance and calibration factors are sliced from the supplied
-/// files by expert index; a shared 2-D calibration factor applies to every
-/// expert.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn quantize_stacked_tensor<'a>(
+fn resolve_shared_factor(
     name: &str,
-    source: &[f32],
-    experts: usize,
-    rows_per_expert: usize,
     cols: usize,
+    method: &QuantMethod,
+    calibration: Option<&crate::importance::Calibration>,
+) -> Result<Option<std::sync::Arc<HessianFactor>>, QuantizeError> {
+    match calibration {
+        Some(cal) if cal.has_shared_factor(name) => match method.family {
+            'n' | 't' => cal
+                .factor_slice(name, 0, cols)
+                .map_err(|err| QuantizeError::tensor(name, err.to_string())),
+            'c' => cal
+                .factor_fwht64_slice(name, 0, cols)
+                .map_err(|err| QuantizeError::tensor(name, err.to_string())),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn validate_stacked_shape_and_importance(
+    name: &str,
+    [experts, rows_per_expert, cols]: [usize; 3],
     method: &QuantMethod,
     min_override: Option<f32>,
     max_override: Option<f32>,
-    importance: Option<&'a crate::importance::ImportanceTensor>,
-    calibration: Option<&'a crate::importance::Calibration>,
-) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    importance: Option<&crate::importance::ImportanceTensor>,
+) -> Result<(), QuantizeError> {
     if experts == 0 || rows_per_expert == 0 || cols == 0 {
         return Err(QuantizeError::invalid("invalid tensor shape"));
-    }
-    let expected = experts
-        .checked_mul(rows_per_expert)
-        .and_then(|n| n.checked_mul(cols))
-        .ok_or_else(|| QuantizeError::invalid("tensor too large"))?;
-    if source.len() != expected {
-        return Err(QuantizeError::invalid("tensor size mismatch"));
     }
     if method.keep || !mcf::is_stacked_quant_dtype(method.dtype) {
         return Err(QuantizeError::tensor(
@@ -1736,14 +1744,94 @@ pub(crate) fn quantize_stacked_tensor<'a>(
             ));
         }
     }
+    if let (Some(minimum), Some(maximum)) = (min_override, max_override)
+        && minimum > maximum
+    {
+        return Err(QuantizeError::invalid("min-clip greater than max-clip"));
+    }
+    Ok(())
+}
+
+fn build_stacked_slice_calibration<'a>(
+    name: &str,
+    cols: usize,
+    method: &QuantMethod,
+    importance: Option<&'a crate::importance::ImportanceTensor>,
+    calibration: Option<&'a crate::importance::Calibration>,
+    shared_factor: Option<&'a HessianFactor>,
+    expert: usize,
+) -> mcf::Result<mcf::SliceCalibration<'a>> {
+    let factor = if let Some(shared) = shared_factor {
+        Some(Cow::Borrowed(shared))
+    } else {
+        let per_expert = match calibration {
+            Some(cal) if matches!(method.family, 'n' | 't') => cal
+                .factor_slice(name, expert, cols)
+                .map_err(|err| mcf::McfError::Import(err.to_string()))?,
+            Some(cal) if method.family == 'c' => cal
+                .factor_fwht64_slice(name, expert, cols)
+                .map_err(|err| mcf::McfError::Import(err.to_string()))?,
+            _ => None,
+        };
+        per_expert
+            .map(|arc| Cow::Owned(std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())))
+    };
+    let importance = match importance {
+        Some(imp) => Some(
+            imp.slice(expert)
+                .ok_or(mcf::McfError::InvalidInput("importance slice out of range"))?,
+        ),
+        None => None,
+    };
+    let own_importance = match (importance, &factor) {
+        (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+        _ => None,
+    };
+    Ok(mcf::SliceCalibration {
+        importance,
+        own_importance,
+        factor,
+    })
+}
+
+/// Encodes one rank-3 `[experts, rows_per_expert, cols]` stacked tensor.
+///
+/// Per-expert importance and calibration factors are sliced from the supplied
+/// files by expert index; a shared 2-D calibration factor applies to every
+/// expert.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_stacked_tensor<'a>(
+    name: &str,
+    source: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    method: &QuantMethod,
+    min_override: Option<f32>,
+    max_override: Option<f32>,
+    importance: Option<&'a crate::importance::ImportanceTensor>,
+    calibration: Option<&'a crate::importance::Calibration>,
+) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    validate_stacked_shape_and_importance(
+        name,
+        [experts, rows_per_expert, cols],
+        method,
+        min_override,
+        max_override,
+        importance,
+    )?;
+    let expected = experts
+        .checked_mul(rows_per_expert)
+        .and_then(|n| n.checked_mul(cols))
+        .ok_or_else(|| QuantizeError::invalid("tensor too large"))?;
+    if source.len() != expected {
+        return Err(QuantizeError::invalid("tensor size mismatch"));
+    }
     let (minimum, maximum) = min_max_finite(source)?;
     let (mut min_clip, mut max_clip) = (minimum, maximum);
     if let (Some(minimum), Some(maximum)) = (min_override, max_override) {
         min_clip = minimum;
         max_clip = maximum;
-    }
-    if min_clip > max_clip {
-        return Err(QuantizeError::invalid("min-clip greater than max-clip"));
     }
     let clipped;
     let source = if min_override.is_none() || max_override.is_none() {
@@ -1760,54 +1848,17 @@ pub(crate) fn quantize_stacked_tensor<'a>(
     } else {
         source
     };
-    // Resolve a shared 2-D calibration factor once before the stacked encoder
-    // fans out on Rayon so sibling workers share it without re-entering the
-    // factor builder and drop it when the stacked tensor finishes.
-    let shared_factor: Option<std::sync::Arc<HessianFactor>> = match calibration {
-        Some(cal) if cal.has_shared_factor(name) => match method.family {
-            'n' | 't' => cal
-                .factor_slice(name, 0, cols)
-                .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-            'c' => cal
-                .factor_fwht64_slice(name, 0, cols)
-                .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-            _ => None,
-        },
-        _ => None,
-    };
+    let shared_factor = resolve_shared_factor(name, cols, method, calibration)?;
     let calibrated = |expert: usize| -> mcf::Result<mcf::SliceCalibration<'_>> {
-        let factor = if let Some(shared) = shared_factor.as_deref() {
-            Some(Cow::Borrowed(shared))
-        } else {
-            let per_expert = match calibration {
-                Some(cal) if matches!(method.family, 'n' | 't') => cal
-                    .factor_slice(name, expert, cols)
-                    .map_err(|err| mcf::McfError::Import(err.to_string()))?,
-                Some(cal) if method.family == 'c' => cal
-                    .factor_fwht64_slice(name, expert, cols)
-                    .map_err(|err| mcf::McfError::Import(err.to_string()))?,
-                _ => None,
-            };
-            per_expert.map(|arc| {
-                Cow::Owned(std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
-            })
-        };
-        let importance = match importance {
-            Some(imp) => Some(
-                imp.slice(expert)
-                    .ok_or(mcf::McfError::InvalidInput("importance slice out of range"))?,
-            ),
-            None => None,
-        };
-        let own_importance = match (importance, &factor) {
-            (None, Some(factor)) => crate::importance::normalised(factor.diag()),
-            _ => None,
-        };
-        Ok(mcf::SliceCalibration {
+        build_stacked_slice_calibration(
+            name,
+            cols,
+            method,
             importance,
-            own_importance,
-            factor,
-        })
+            calibration,
+            shared_factor.as_deref(),
+            expert,
+        )
     };
     let group = method.block_size;
     let encoded = match method.family {
@@ -1853,6 +1904,124 @@ pub(crate) fn quantize_stacked_tensor<'a>(
             method.name, dtype.0
         )));
     }
+    Ok((payload, min_clip, max_clip))
+}
+
+/// Streams a rank-3 native expert payload (`NVFP4`, `MXFP8`, or `MXFP4`) into a
+/// stacked `nq4`/`tq`/`tc` tensor one expert slice at a time without
+/// materializing the full `[experts, rows, cols]` f32 buffer in RAM.
+#[allow(clippy::too_many_arguments)]
+fn quantize_stacked_native_tensor(
+    name: &str,
+    raw: &[u8],
+    format: mcf::ExpertFormat,
+    shape: &[u64],
+    method: &QuantMethod,
+    min_override: Option<f32>,
+    max_override: Option<f32>,
+    importance: Option<&crate::importance::ImportanceTensor>,
+    calibration: Option<&crate::importance::Calibration>,
+) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    let experts = shape[0] as usize;
+    let rows_per_expert = shape[1] as usize;
+    let cols = shape[2] as usize;
+    validate_stacked_shape_and_importance(
+        name,
+        [experts, rows_per_expert, cols],
+        method,
+        min_override,
+        max_override,
+        importance,
+    )?;
+    let layout = mcf::native_experts_layout(format, shape, raw.len())
+        .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+    let shared_factor = resolve_shared_factor(name, cols, method, calibration)?;
+    let extrema = std::sync::Mutex::new((f32::INFINITY, f32::NEG_INFINITY));
+    let load_slice = |expert: usize, dst: &mut [f32]| -> mcf::Result<()> {
+        mcf::decode_native_expert_slice_to_f32(raw, &layout, expert, dst)?;
+        let (s_min, s_max) =
+            min_max_finite(dst).map_err(|e| mcf::McfError::Import(e.to_string()))?;
+        if let Ok(mut guard) = extrema.lock() {
+            guard.0 = guard.0.min(s_min);
+            guard.1 = guard.1.max(s_max);
+        }
+        if let (Some(lo), Some(hi)) = (min_override, max_override)
+            && (s_min < lo || s_max > hi)
+        {
+            for value in dst.iter_mut() {
+                *value = clamp_value(*value, lo, hi);
+            }
+        }
+        Ok(())
+    };
+    let slice_cal = |expert: usize| -> mcf::Result<mcf::SliceCalibration<'_>> {
+        build_stacked_slice_calibration(
+            name,
+            cols,
+            method,
+            importance,
+            calibration,
+            shared_factor.as_deref(),
+            expert,
+        )
+    };
+    let group = method.block_size;
+    let encoded = match method.family {
+        'n' => mcf::encode_nq_tensor_stacked_from_slices(
+            experts,
+            rows_per_expert,
+            cols,
+            group,
+            load_slice,
+            slice_cal,
+        ),
+        't' => mcf::encode_tq_tensor_stacked_from_slices(
+            experts,
+            rows_per_expert,
+            cols,
+            group,
+            load_slice,
+            slice_cal,
+        ),
+        'c' => mcf::encode_tc_tensor_stacked_from_slices(
+            experts,
+            rows_per_expert,
+            cols,
+            method.bits,
+            group,
+            load_slice,
+            slice_cal,
+        ),
+        _ => {
+            return Err(QuantizeError::tensor(
+                name,
+                format!(
+                    "method {} ({}) cannot stream native experts (use nq4-*, tq-*, or tc*-*)",
+                    method.name, method.dtype
+                ),
+            ));
+        }
+    };
+    let (dtype, payload) = encoded.map_err(|err| match err {
+        mcf::McfError::Import(message) => QuantizeError::tensor(name, message),
+        other => QuantizeError::tensor_mcf(name, other),
+    })?;
+    if dtype != method.dtype {
+        return Err(QuantizeError::invalid(format!(
+            "{} dtype mismatch: encoded {}",
+            method.name, dtype.0
+        )));
+    }
+    let (min_clip, max_clip) = match (min_override, max_override) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        _ => {
+            let (lo, hi) = *extrema
+                .lock()
+                .map_err(|_| QuantizeError::invalid("extrema lock poisoned"))?;
+            let largest = lo.abs().max(hi.abs());
+            (-largest, largest)
+        }
+    };
     Ok((payload, min_clip, max_clip))
 }
 
@@ -2007,9 +2176,10 @@ pub(crate) fn read_tensor_f32(
             .take(elements)
             .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
             .collect()),
-        DType::NVFP4 | DType::MXFP8 => {
+        DType::NVFP4 | DType::MXFP8 | DType::MXFP4 => {
             let format = match info.dtype {
                 DType::MXFP8 => mcf::ExpertFormat::MxFp8,
+                DType::MXFP4 => mcf::ExpertFormat::MxFp4,
                 _ => mcf::ExpertFormat::NvFp4,
             };
             let layout = mcf::native_experts_layout(format, &shape_as_u64(&info.shape), raw.len())
@@ -2288,6 +2458,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
             }
             SectionType::TOKENIZER_JSON
             | SectionType::TOKENIZER_CONFIG_JSON
+            | SectionType::TEKKEN_JSON
+            | SectionType::TIKTOKEN_MODEL
             | SectionType::VOCAB_JSON
             | SectionType::MERGES_TXT
                 if opts.tokenizer_dir.is_some() =>
@@ -2381,7 +2553,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
         // MXFP8, and QAT aq4 weights may be re-quantized, or carried over
         // with any existing QuantInfo record preserved.
         let is_native_quant_source =
-            matches!(info.dtype, DType::NVFP4 | DType::MXFP8) || info.dtype.is_aq();
+            matches!(info.dtype, DType::NVFP4 | DType::MXFP8 | DType::MXFP4) || info.dtype.is_aq();
         let carried = if info.dtype.requires_aligned64() && !is_native_quant_source {
             if !method.keep {
                 return Err(QuantizeError::tensor(
@@ -2402,18 +2574,28 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
         };
 
         let (data_size, out_dtype, min_clip, max_clip, offset) = if should_quantize {
-            let values = read_tensor_f32(src_shard, &info, name, src_data_section)?;
             let importance_entry = opts
                 .importance
                 .as_ref()
                 .and_then(|vectors| vectors.get(name));
-            let (payload, min_clip, max_clip) = if info.shape.len() == 3 {
-                quantize_stacked_tensor(
+            let (payload, min_clip, max_clip) = if info.shape.len() == 3
+                && matches!(info.dtype, DType::NVFP4 | DType::MXFP8 | DType::MXFP4)
+                && matches!(method.family, 'n' | 't' | 'c')
+            {
+                validate_payload(&info, name, src_data_section)?;
+                let raw = src_shard
+                    .read_range(info.data_off, info.data_size)
+                    .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+                let format = match info.dtype {
+                    DType::MXFP8 => mcf::ExpertFormat::MxFp8,
+                    DType::MXFP4 => mcf::ExpertFormat::MxFp4,
+                    _ => mcf::ExpertFormat::NvFp4,
+                };
+                quantize_stacked_native_tensor(
                     name,
-                    &values,
-                    info.shape[0],
-                    info.shape[1],
-                    info.shape[2],
+                    &raw,
+                    format,
+                    &shape,
                     &method,
                     opts.min_clip,
                     opts.max_clip,
@@ -2425,59 +2607,79 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                     other => other,
                 })?
             } else {
-                let (rows, cols) = (info.shape[0], info.shape[1]);
-                let importance = importance_entry.and_then(|imp| imp.slice(0));
-                if let Some(vector) = importance_entry
-                    && vector.slices != 1
-                {
-                    return Err(QuantizeError::tensor(
+                let values = read_tensor_f32(src_shard, &info, name, src_data_section)?;
+                if info.shape.len() == 3 {
+                    quantize_stacked_tensor(
                         name,
-                        format!("importance has {} slices, the tensor is 2-D", vector.slices),
-                    ));
-                }
-                if let Some(vector) = importance
-                    && vector.len() != cols
-                {
-                    return Err(QuantizeError::tensor(
+                        &values,
+                        info.shape[0],
+                        info.shape[1],
+                        info.shape[2],
+                        &method,
+                        opts.min_clip,
+                        opts.max_clip,
+                        importance_entry,
+                        opts.calibration.as_ref(),
+                    )
+                    .map_err(|err| match err {
+                        QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
+                        other => other,
+                    })?
+                } else {
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    let importance = importance_entry.and_then(|imp| imp.slice(0));
+                    if let Some(vector) = importance_entry
+                        && vector.slices != 1
+                    {
+                        return Err(QuantizeError::tensor(
+                            name,
+                            format!("importance has {} slices, the tensor is 2-D", vector.slices),
+                        ));
+                    }
+                    if let Some(vector) = importance
+                        && vector.len() != cols
+                    {
+                        return Err(QuantizeError::tensor(
+                            name,
+                            format!("importance has {} columns, the tensor {cols}", vector.len()),
+                        ));
+                    }
+                    let factor = match &opts.calibration {
+                        Some(calibration) if matches!(method.family, 'n' | 't') => calibration
+                            .factor_slice(name, 0, cols)
+                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
+                        Some(calibration) if method.family == 'c' => calibration
+                            .factor_fwht64_slice(name, 0, cols)
+                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
+                        _ => None,
+                    };
+                    // Without an importance file, the diagonal the factor was
+                    // built from is the same statistic.
+                    let derived = match (importance, &factor) {
+                        (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+                        _ => None,
+                    };
+                    let encoded = quantize_tensor(
                         name,
-                        format!("importance has {} columns, the tensor {cols}", vector.len()),
-                    ));
+                        values,
+                        rows,
+                        cols,
+                        &method,
+                        opts.min_clip,
+                        opts.max_clip,
+                        importance.or(derived.as_deref()),
+                        factor.as_deref(),
+                    )
+                    .map_err(|err| match err {
+                        QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
+                        other => other,
+                    })?;
+                    drop(factor);
+                    if let Some(cal) = &opts.calibration {
+                        cal.release_tensor(name);
+                    }
+                    encoded
                 }
-                let factor = match &opts.calibration {
-                    Some(calibration) if matches!(method.family, 'n' | 't') => calibration
-                        .factor_slice(name, 0, cols)
-                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-                    Some(calibration) if method.family == 'c' => calibration
-                        .factor_fwht64_slice(name, 0, cols)
-                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-                    _ => None,
-                };
-                // Without an importance file, the diagonal the factor was
-                // built from is the same statistic.
-                let derived = match (importance, &factor) {
-                    (None, Some(factor)) => crate::importance::normalised(factor.diag()),
-                    _ => None,
-                };
-                let encoded = quantize_tensor(
-                    name,
-                    values,
-                    rows,
-                    cols,
-                    &method,
-                    opts.min_clip,
-                    opts.max_clip,
-                    importance.or(derived.as_deref()),
-                    factor.as_deref(),
-                )
-                .map_err(|err| match err {
-                    QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
-                    other => other,
-                })?;
-                drop(factor);
-                if let Some(cal) = &opts.calibration {
-                    cal.release_tensor(name);
-                }
-                encoded
             };
             let size = payload.len() as u64;
             quantized_bytes = quantized_bytes
@@ -4165,6 +4367,158 @@ mod tests {
         assert_eq!(qi.count(), 2);
         assert_eq!(qi.record(0).unwrap(), want_qrecs[0]);
         assert_eq!(qi.record(1).unwrap(), want_qrecs[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stacked_mxfp4_quantizes_streaming_to_tc2_and_tc3_and_keeps() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-mxfp4-tc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+
+        let experts = 3usize;
+        let rows = 32usize;
+        let cols = 128usize;
+        let shape = [experts as u64, rows as u64, cols as u64];
+        let codes: Vec<u8> = (0..experts * rows * cols / 2)
+            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 5 + 1) & 0x0F) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..experts * rows * cols / 32)
+            .map(|i| if i % 9 == 0 { 0 } else { 125 + (i % 5) as u8 })
+            .collect();
+        let mx_payload =
+            mcf::encode_native_experts(mcf::ExpertFormat::MxFp4, &shape, &codes, &scales, None)
+                .expect("encode mxfp4");
+        let name = "layers.0.experts.w1.weight";
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64).expect("flags");
+        writer.require_minor(8).expect("minor 8");
+        let mut data = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        data.align(64).expect("align");
+        let off = data.current_abs_offset().expect("off");
+        data.write_all(&mx_payload).expect("write mx");
+        data.end().expect("end");
+        writer
+            .write_section(
+                SectionType::TENSOR_INDEX,
+                TENSOR_INDEX_VERSION,
+                &encode_tensor_index_section(&[TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: DType::MXFP4,
+                    shape: shape.to_vec(),
+                    shard_index: 0,
+                    data_off: off,
+                    data_size: mx_payload.len() as u64,
+                }])
+                .expect("idx"),
+            )
+            .expect("write idx");
+        writer.finalise().expect("finalise");
+
+        // Keep preserves DType::MXFP4 untouched.
+        let dst_keep = dir.join("keep.mcf");
+        quantize_with(&src, &dst_keep, "keep", None).expect("keep pass");
+        let keep_file = File::map(&dst_keep).expect("map keep");
+        let keep_idx = TensorIndex::parse(
+            keep_file
+                .section_data(keep_file.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(keep_idx.entry(0).unwrap().dtype, DType::MXFP4);
+        assert_eq!(
+            keep_idx.entry(0).unwrap().data_size,
+            mx_payload.len() as u64
+        );
+
+        // Full f32 dequant baseline for byte-identical verification.
+        let layout = mcf::native_experts_layout(mcf::ExpertFormat::MxFp4, &shape, mx_payload.len())
+            .expect("layout");
+        let mut full_f32 = vec![0.0f32; experts * rows * cols];
+        mcf::decode_native_experts_to_f32(&mx_payload, &layout, &mut full_f32).expect("dequant");
+
+        // Synthetic calibration Hessian (dense H = diag(1 + 0.002 * r)).
+        let mut h = vec![0.0f32; cols * cols];
+        for r in 0..cols {
+            h[r * cols + r] = 1.0 + 0.002 * r as f32;
+        }
+        let cal_path = dir.join("cal.safetensors");
+        let mut cal_set = std::collections::BTreeMap::new();
+        cal_set.insert(
+            name.to_string(),
+            std::sync::Arc::new(mantle_engine::taps::CapturedMoments {
+                cols,
+                rows: cols as u64,
+                h,
+            }),
+        );
+        crate::importance::write_calibration(&cal_path, &cal_set).expect("write cal");
+
+        for method_name in ["tc2-64", "tc3-128"] {
+            let method = parse_quant_method(method_name).unwrap();
+            // Uncalibrated streaming vs full f32 baseline
+            let dst = dir.join(format!("{method_name}.mcf"));
+            quantize_with(&src, &dst, method_name, None).expect("quantize mxfp4 -> tc");
+            let out_file = File::map(&dst).expect("map dst");
+            let out_idx = TensorIndex::parse(
+                out_file
+                    .section_data(out_file.section(SectionType::TENSOR_INDEX).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let entry = out_idx.entry(0).unwrap();
+            assert_eq!(entry.dtype, method.dtype);
+            let got_payload = out_file
+                .read_range(entry.data_off, entry.data_size)
+                .unwrap();
+            let (want_payload, _, _) = quantize_stacked_tensor(
+                name, &full_f32, experts, rows, cols, &method, None, None, None, None,
+            )
+            .unwrap();
+            assert_eq!(
+                got_payload, want_payload,
+                "{method_name} streaming payload must match full f32 decode"
+            );
+
+            // Calibrated streaming vs full f32 baseline
+            let cal = crate::importance::Calibration::open(&cal_path, mcf::DEFAULT_DAMP, false)
+                .expect("open cal");
+            let (stream_cal, smin, smax) = quantize_stacked_native_tensor(
+                name,
+                &mx_payload,
+                mcf::ExpertFormat::MxFp4,
+                &shape,
+                &method,
+                None,
+                None,
+                None,
+                Some(&cal),
+            )
+            .expect("calibrated streaming");
+            let (want_cal, wmin, wmax) = quantize_stacked_tensor(
+                name,
+                &full_f32,
+                experts,
+                rows,
+                cols,
+                &method,
+                None,
+                None,
+                None,
+                Some(&cal),
+            )
+            .unwrap();
+            assert_eq!((smin, smax), (wmin, wmax));
+            assert_eq!(
+                stream_cal, want_cal,
+                "{method_name} calibrated streaming mismatch"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -37,9 +37,11 @@ pub fn section_size_limit(ty: SectionType) -> Option<u64> {
         | SectionType::MODEL_INFO
         | SectionType::SPLIT_MANIFEST => Some(16 << 20),
         SectionType::TOKENIZER_CONFIG_JSON => Some(8 << 20),
-        SectionType::TOKENIZER_JSON | SectionType::VOCAB_JSON | SectionType::MERGES_TXT => {
-            Some(128 << 20)
-        }
+        SectionType::TOKENIZER_JSON
+        | SectionType::VOCAB_JSON
+        | SectionType::MERGES_TXT
+        | SectionType::TIKTOKEN_MODEL
+        | SectionType::TEKKEN_JSON => Some(128 << 20),
         SectionType::QUANT_INFO | SectionType::AUX_DATA => Some(64 << 20),
         SectionType::TENSOR_INDEX => Some(256 << 20),
         SectionType::AUDIO_TOKENIZER => Some(2 << 30),

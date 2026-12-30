@@ -1200,9 +1200,11 @@ mod tests {
             (DType::UQ8, "uq8"),
             (DType::NVFP4, "nvfp4"),
             (DType::MXFP8, "mxfp8"),
+            (DType::MXFP4, "mxfp4"),
         ] {
             assert_eq!(dtype_name(dt.0), want);
         }
+        assert_eq!(section_type_name(SectionType::TEKKEN_JSON), "TekkenJSON");
         assert_eq!(
             section_type_name(SectionType::PROCESSOR_CONFIG_JSON),
             "ProcessorConfigJSON"

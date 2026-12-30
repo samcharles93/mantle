@@ -79,6 +79,9 @@ const VISION_PREFIXES: &[&str] = &[
     "vision_projection.",
     "model.vision_model.",
     "vision_model.",
+    "vision_encoder.",
+    "vision_language_adapter.",
+    "patch_merger.",
     "model.multi_modal_projector.",
     "multi_modal_projector.",
     "embed_vision.",
@@ -189,7 +192,15 @@ fn is_router(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
         ".router_mlp.fc2.weight",
         ".router_mlp.out_proj.weight",
     ];
-    SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    if SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("layers.")
+        && let Some(sub) = rest.strip_suffix(".gate.weight")
+    {
+        return !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn is_control_gate(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
@@ -236,12 +247,24 @@ fn is_control_gate(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
             }
         }
     }
+    if let Some(m5) = &n.mistral5
+        && (matches_name_fn(&m5.dsa_indexer_weights_proj, name, layers)
+            || matches_name_fn(&m5.dsa_indexer_wq_b, name, layers)
+            || matches_name_fn(&m5.dsa_indexer_wk, name, layers))
+    {
+        return true;
+    }
     const SUFFIXES: &[&str] = &[
         ".shared_expert_gate.weight",
         ".linear_attn.in_proj_a.weight",
         ".linear_attn.in_proj_b.weight",
         ".qsa_indexer.qk_proj.weight",
         ".indexer.index_qk_proj.weight",
+        ".attention.w_decay.weight",
+        ".attention.w_beta.weight",
+        ".attention.indexer.weights_proj.weight",
+        ".attention.indexer.wq_b.weight",
+        ".attention.indexer.wk.weight",
         ".rel_logits_proj.proj",
         ".down_weight",
         ".forget_weight",
@@ -255,7 +278,10 @@ fn is_embedding(spec: &ArchSpec, name: &str) -> bool {
     if name == n.embedding || matches_output_candidates(n, name) {
         return true;
     }
-    name.ends_with("embed_tokens.weight") || name.ends_with("lm_head.weight")
+    name == "tok_embeddings.weight"
+        || name == "output.weight"
+        || name.ends_with("embed_tokens.weight")
+        || name.ends_with("lm_head.weight")
 }
 
 fn is_per_layer_input(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
@@ -294,6 +320,8 @@ fn is_routed_expert(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
 fn is_prediction_head(spec: &ArchSpec, name: &str) -> bool {
     name.starts_with("mtp.")
         || name.contains(".mtp.")
+        || name.starts_with("mtp_layers.")
+        || name.starts_with("mtp_linear.")
         || name.starts_with("dspark.")
         || name.contains(".dspark.")
         || spec.names.zaya.as_ref().is_some_and(|zaya| {
@@ -377,7 +405,9 @@ pub fn classify_tensor_role_shape(
     }
     let rank = shape.len();
     let cols = shape.last().copied().unwrap_or(0);
-    let is_non_matrix = !(2..=3).contains(&rank) || (rank == 3 && (shape[1] <= 1 || cols < 32));
+    let is_non_matrix = !(2..=3).contains(&rank)
+        || (rank == 3 && (shape[1] <= 1 || cols < 32))
+        || name.ends_with("conv1d.weight");
     if is_non_matrix {
         return classification(TensorRole::NonMatrix, RoleAction::MandatoryKeep);
     }
@@ -1089,6 +1119,102 @@ mod tests {
             ("tail_corrector.gate_proj", &[4096, 4096][..]),
             ("tail_corrector.up_proj", &[4096, 4096][..]),
             ("tail_corrector.down_proj", &[2048, 4096][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
+            assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
+    }
+
+    #[test]
+    fn mistral5_nano_roles_classify_convs_gates_towers_mtp_and_stacked_experts() {
+        let raw = include_str!("../../testdata/mistral5/params-nano.json");
+        let mut cfg = load_hf_config_bytes(raw.as_bytes()).expect("nano config");
+        let spec = detect_arch(&mut cfg).expect("mistral5 spec");
+
+        for (name, shape) in [
+            ("layers.0.attention.q_conv1d.weight", &[3072, 4][..]),
+            ("layers.0.attention.k_conv1d.weight", &[9216, 4][..]),
+            ("layers.0.attention.v_conv1d.weight", &[4608, 4][..]),
+            ("layers.0.attention.decay.A_log", &[24][..]),
+            ("wide_residual_readout.read_logit", &[3][..]),
+            ("layers.5.router_biases", &[512][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::NonMatrix, "{name}");
+            assert_eq!(c.default_action, RoleAction::MandatoryKeep, "{name}");
+        }
+
+        for (name, shape) in [
+            ("layers.0.attention.w_decay.weight", &[24, 3072][..]),
+            ("layers.0.attention.w_beta.weight", &[72, 3072][..]),
+            (
+                "layers.5.attention.indexer.weights_proj.weight",
+                &[4, 3072][..],
+            ),
+            ("layers.5.attention.indexer.wq_b.weight", &[512, 3072][..]),
+            ("layers.5.attention.indexer.wk.weight", &[128, 3072][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::ControlGate, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultKeep, "{name}");
+        }
+
+        let router = classify_tensor_role_shape(
+            Some(&cfg),
+            Some(&spec),
+            "layers.5.gate.weight",
+            &[512, 3072],
+        );
+        assert_eq!(router.role, TensorRole::Router);
+        assert_eq!(router.default_action, RoleAction::DefaultKeep);
+
+        for (name, shape) in [
+            (
+                "vision_encoder.transformer.layers.0.attention.wq.weight",
+                &[2048, 2048][..],
+            ),
+            ("vision_language_adapter.w_in.weight", &[3072, 2048][..]),
+            ("patch_merger.merging_layer.weight", &[2048, 8192][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::VisionTower, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultKeep, "{name}");
+        }
+
+        for (name, shape) in [
+            ("mtp_layers.0.attention.wq.weight", &[4096, 3072][..]),
+            ("mtp_linear.weight", &[3072, 6144][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::PredictionHead, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultKeep, "{name}");
+        }
+
+        for (name, shape) in [
+            ("tok_embeddings.weight", &[262144, 3072][..]),
+            ("output.weight", &[262144, 3072][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::Embedding, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultFloor("q8"), "{name}");
+        }
+
+        for (name, shape) in [
+            ("layers.5.experts.w1.weight", &[512, 4096, 768][..]),
+            ("layers.5.experts.w2.weight", &[512, 768, 4096][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::RoutedExpert, "{name}");
+            assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
+
+        for (name, shape) in [
+            ("layers.1.ffn.ffn.w1.weight", &[12288, 3072][..]),
+            ("layers.5.routed_expert_down_proj.weight", &[768, 3072][..]),
+            ("layers.5.routed_expert_up_proj.weight", &[3072, 768][..]),
+            ("layers.5.shared_experts.w1.weight", &[4096, 3072][..]),
+            ("layers.5.attention.wq.weight", &[4096, 3072][..]),
         ] {
             let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
             assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
