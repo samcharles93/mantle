@@ -2449,6 +2449,7 @@ impl DeviceModel {
             &weights,
             self.dims.max_context,
             self.kv_type,
+            self.graphs.enabled,
         )?;
         self.install_sidecar(Box::new(dev))
     }

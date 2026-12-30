@@ -18,18 +18,19 @@ use mantle_engine::dspark::{
 };
 use mantle_engine::runtime::Weight;
 
+use super::graphs::{BoundedGraphs, GraphCache, GraphStats, graphs_env_enabled};
 use super::kv_cache::{DeviceKvStorage, allocate_kv_storage};
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};
 use super::sidecar::{
     DeviceSidecarDrafter, SampleCandidateFn, SidecarCapturedTaps, SidecarTapSpec, SidecarTargetCtx,
-    account_buf, account_resident, collect_hidden_tap_refs, collect_kv_vram, load_target_token_row,
-    store_kv_rows,
+    account_buf, account_resident, collect_hidden_tap_refs, collect_kv_vram, ensure_dev_buf,
+    load_target_token_row, store_kv_rows,
 };
 use super::{
-    DeviceError, DeviceKvType, MmaTerms, Resident, WeightCache, branch_scale, embedding_gatherable,
-    gather_embedding_row, host_embedding_row, matvec_selected, require_device_weight, shape,
-    unsupported, upload_values, upload_weight,
+    DeviceError, DeviceKvType, Int8Decode, MmaTerms, Resident, WeightCache, branch_scale,
+    embedding_gatherable, gather_embedding_row, gather_embedding_row_dev, host_embedding_row,
+    matvec_selected, require_device_weight, shape, unsupported, upload_values, upload_weight,
 };
 use crate::dspark_ops::{
     DsparkArgmaxScratch, dspark_add_bias_argmax_stats_f32, dspark_confidence_logit_f32,
@@ -37,8 +38,8 @@ use crate::dspark_ops::{
 use crate::profile::{Cost, Op, span};
 use crate::sigma::sigma_block_attention_ext_clamped;
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n,
-    apply_rope_rows, copy_strided_rows, logit_softcap_n, rmsnorm_rows, scale_f32_in_place_n,
+    Blas, Cuda, DeviceBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n, apply_rope_rows,
+    apply_rope_rows_dev, copy_strided_rows, logit_softcap_n, rmsnorm_rows, scale_f32_in_place_n,
     silu_mul_n,
 };
 
@@ -48,8 +49,42 @@ const DSPARK_TAP_CHUNK_CAP: usize = 64;
 /// Free VRAM kept aside before placing `markov_w1` on device in auto mode.
 const DSPARK_AUTO_MARKOV_W1_HEADROOM: usize = 64usize << 20;
 
+/// Maximum captured greedy-draft CUDA graphs cached per drafter instance.
+const DSPARK_GRAPH_CAP: usize = 16;
+
 /// Profiler bucket used for every DSpark sidecar operation.
 const DSPARK_PROFILE_OP: Op = Op::SidecarDraft;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct DsparkDraftGraphKey {
+    n: usize,
+    kv_type_tag: u8,
+    has_embed_norm: bool,
+    embed_norm_ptr: usize,
+    embed_ptr: usize,
+    embed_scales_ptr: usize,
+    embed_sub_scales_ptr: usize,
+    output_ptr: usize,
+    output_scales_ptr: usize,
+    output_sub_scales_ptr: usize,
+    out_rows: usize,
+    eff_vocab: usize,
+    mma_terms: u8,
+    int8_decode: Int8Decode,
+    rms_eps_bits: u32,
+    emb_scale_bits: u32,
+    mu_p_scale_bits: u32,
+    lm_scale_bits: u32,
+    softcap_bits: u32,
+}
+
+fn kv_type_tag(kv_type: DeviceKvType) -> u8 {
+    match kv_type {
+        DeviceKvType::F16 => 0,
+        DeviceKvType::Q8 => 1,
+        DeviceKvType::Fp4 => 2,
+    }
+}
 
 struct DeviceDSparkLayer {
     input_layernorm: DeviceBuffer,
@@ -164,6 +199,7 @@ struct DSparkScratch {
     markov_row: DeviceBuffer,
     markov_bias: DeviceBuffer,
     argmax_idx: DeviceBuffer,
+    draft_tokens_dev: DeviceBuffer,
     conf_out: DeviceBuffer,
     stat_margin: DeviceBuffer,
     stat_prob: DeviceBuffer,
@@ -243,6 +279,7 @@ impl DSparkScratch {
             markov_row: cuda.alloc_f32(rank)?,
             markov_bias: cuda.alloc_f32(vocab)?,
             argmax_idx: cuda.alloc_i32(1)?,
+            draft_tokens_dev: cuda.alloc_i32(max_draft)?,
             conf_out: cuda.alloc_f32(1)?,
             stat_margin: cuda.alloc_f32(1)?,
             stat_prob: cuda.alloc_f32(1)?,
@@ -281,6 +318,7 @@ impl DSparkScratch {
             &self.markov_row,
             &self.markov_bias,
             &self.argmax_idx,
+            &self.draft_tokens_dev,
             &self.conf_out,
             &self.stat_margin,
             &self.stat_prob,
@@ -307,21 +345,373 @@ impl DSparkScratch {
     }
 }
 
-fn ensure_logits_padded(
-    slot: &mut Option<DeviceBuffer>,
-    vram_bytes: &mut usize,
-    needed: usize,
-    alloc: impl FnOnce(usize) -> Result<DeviceBuffer, CudaError>,
+#[allow(clippy::too_many_arguments)]
+fn gather_target_row_dev(
+    cuda: &Cuda,
+    table: &Resident,
+    tok_dev: &DeviceBuffer,
+    embedding_norm: Option<&DeviceBuffer>,
+    rms_eps: f32,
+    emb_scale: f32,
+    mu_p_scale: f32,
+    hidden: usize,
+    tmp_row: &mut DeviceBuffer,
+    out_row: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
-    if slot.as_ref().is_none_or(|b| b.len() < needed) {
-        let old_bytes = slot.as_ref().map_or(0, DeviceBuffer::byte_len);
-        let buf = alloc(needed)?;
-        *vram_bytes = vram_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(buf.byte_len());
-        *slot = Some(buf);
+    if let Some(enorm) = embedding_norm {
+        gather_embedding_row_dev(cuda, table, tok_dev, tmp_row, 1.0, 1.0)?;
+        rmsnorm_rows(cuda, out_row, tmp_row, enorm, rms_eps, hidden, 1)?;
+        let scale = emb_scale * mu_p_scale;
+        if scale != 1.0 {
+            scale_f32_in_place_n(cuda, out_row, scale, hidden)?;
+        }
+    } else {
+        gather_embedding_row_dev(cuda, table, tok_dev, out_row, emb_scale, mu_p_scale)?;
     }
     Ok(())
+}
+
+/// Runs the non-causal Qwen3 draft block layers and final RMSNorm on
+/// `scratch.h[..b * hidden]`, reading the prefix length from `prefix_len_dev`
+/// on device so captured graphs replay cleanly across advancing positions.
+#[allow(clippy::too_many_arguments)]
+fn run_dspark_block_layers(
+    cuda: &Cuda,
+    blas: &Blas,
+    mma_terms: MmaTerms,
+    layers: &[DeviceDSparkLayer],
+    kv: &[DeviceKvStorage],
+    norm: &DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    prefix_len_dev: &DeviceBuffer,
+    scratch: &mut DSparkScratch,
+    hidden: usize,
+    intermediate: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    cache_len: usize,
+    rotary_half: usize,
+    rms_eps: f32,
+    b: usize,
+) -> Result<(), DeviceError> {
+    let gemm = Gemm::new(cuda, blas, mma_terms);
+    scratch.gemm.reuse = Default::default();
+    let attn_scale = 1.0 / (head_dim as f32).sqrt();
+    let h_elems = b * hidden;
+    let q_elems = b * q_dim;
+    let kv_elems = b * kv_dim;
+
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.normed,
+            &scratch.h,
+            &layer.input_layernorm,
+            rms_eps,
+            hidden,
+            b,
+        )?;
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.q_proj,
+            &scratch.normed,
+            &mut scratch.q,
+            b,
+        )?;
+        gemm.project_again(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.k_proj,
+            &scratch.normed,
+            &mut scratch.k_blk,
+            b,
+        )?;
+        gemm.project_again(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.v_proj,
+            &scratch.normed,
+            &mut scratch.v_blk,
+            b,
+        )?;
+
+        {
+            let _s = span!(
+                cuda,
+                DSPARK_PROFILE_OP,
+                Cost::traffic(0),
+                "dspark L{layer_idx} qk_norm_rope [{b}]"
+            );
+            rmsnorm_rows(
+                cuda,
+                &mut scratch.q_normed,
+                &scratch.q,
+                &layer.q_norm,
+                rms_eps,
+                head_dim,
+                b * num_heads,
+            )?;
+            rmsnorm_rows(
+                cuda,
+                &mut scratch.k_normed,
+                &scratch.k_blk,
+                &layer.k_norm,
+                rms_eps,
+                head_dim,
+                b * num_kv_heads,
+            )?;
+            apply_rope_rows_dev(
+                cuda,
+                &mut scratch.q_normed,
+                inv_freq,
+                prefix_len_dev,
+                0,
+                1.0,
+                head_dim,
+                rotary_half,
+                num_heads,
+                b,
+            )?;
+            apply_rope_rows_dev(
+                cuda,
+                &mut scratch.k_normed,
+                inv_freq,
+                prefix_len_dev,
+                0,
+                1.0,
+                head_dim,
+                rotary_half,
+                num_kv_heads,
+                b,
+            )?;
+        }
+
+        let prefix = match &kv[layer_idx] {
+            DeviceKvStorage::F16 { k, v } => SigmaPrefixKv::F16 { k, v, cache_len },
+            DeviceKvStorage::Q8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+                blocks_per_row,
+            } => SigmaPrefixKv::Q8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+                blocks_per_row: *blocks_per_row,
+                cache_len,
+            },
+            DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
+                return Err(unsupported("DSpark draft KV supports F16 and Q8"));
+            }
+        };
+        {
+            let _s = span!(
+                cuda,
+                DSPARK_PROFILE_OP,
+                Cost::traffic(0),
+                "dspark L{layer_idx} attn [{b}]"
+            );
+            sigma_block_attention_ext_clamped(
+                cuda,
+                SigmaBlockAttnExtArgs {
+                    q: &*scratch.q_normed.view(0, q_elems)?,
+                    k_blk: &*scratch.k_normed.view(0, kv_elems)?,
+                    v_blk: &*scratch.v_blk.view(0, kv_elems)?,
+                    prefix,
+                    out: &mut *scratch.attn_out.view(0, q_elems)?,
+                    block_len: b,
+                    prefix_len: 0,
+                    prefix_len_dev: Some(prefix_len_dev),
+                    sink_logits: None,
+                    sparse_indices: None,
+                    sparse_len: 0,
+                    guided: false,
+                    causal_in_block: false,
+                    ring: false,
+                    kv_stride: kv_dim,
+                    head_dim,
+                    n_head: num_heads,
+                    kv_heads: num_kv_heads,
+                    scale: attn_scale,
+                    softcap: 0.0,
+                    window: 0,
+                },
+                0,
+                None,
+            )?;
+        }
+
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.o_proj,
+            &scratch.attn_out,
+            &mut scratch.proj,
+            b,
+        )?;
+        add_vectors_n(cuda, &mut scratch.h, &scratch.proj, h_elems)?;
+
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.normed,
+            &scratch.h,
+            &layer.post_attention_layernorm,
+            rms_eps,
+            hidden,
+            b,
+        )?;
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.gate_proj,
+            &scratch.normed,
+            &mut scratch.gate,
+            b,
+        )?;
+        gemm.project_again(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.up_proj,
+            &scratch.normed,
+            &mut scratch.up,
+            b,
+        )?;
+        {
+            let _s = span!(
+                cuda,
+                DSPARK_PROFILE_OP,
+                Cost::traffic(0),
+                "dspark L{layer_idx} silu_mul [{b}]"
+            );
+            silu_mul_n(
+                cuda,
+                &mut scratch.act,
+                &scratch.gate,
+                &scratch.up,
+                b * intermediate,
+            )?;
+        }
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            &layer.down_proj,
+            &scratch.act,
+            &mut scratch.proj,
+            b,
+        )?;
+        add_vectors_n(cuda, &mut scratch.h, &scratch.proj, h_elems)?;
+    }
+
+    rmsnorm_rows(
+        cuda,
+        &mut scratch.h_out,
+        &scratch.h,
+        norm,
+        rms_eps,
+        hidden,
+        b,
+    )?;
+    Ok(())
+}
+
+/// Projects `scratch.h_out[..block_n * hidden]` through `output` into
+/// `scratch.logits[..block_n * eff_vocab]`, applying target multiplier and
+/// final logit softcap before the Markov bias is added.
+#[allow(clippy::too_many_arguments)]
+fn project_dspark_logits(
+    cuda: &Cuda,
+    blas: &Blas,
+    mma_terms: MmaTerms,
+    output: &Resident,
+    scratch: &mut DSparkScratch,
+    block_n: usize,
+    eff_vocab: usize,
+    lm_scale: f32,
+    final_logit_softcap: f32,
+) -> Result<(), DeviceError> {
+    let out_rows = output.rows;
+    let gemm = Gemm::new(cuda, blas, mma_terms);
+    scratch.gemm.reuse = Default::default();
+    if out_rows == eff_vocab {
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            output,
+            &scratch.h_out,
+            &mut scratch.logits,
+            block_n,
+        )?;
+    } else {
+        let padded_buf = scratch
+            .logits_padded
+            .as_mut()
+            .expect("preallocated logits_padded");
+        gemm.project(
+            DSPARK_PROFILE_OP,
+            &mut scratch.gemm,
+            output,
+            &scratch.h_out,
+            padded_buf,
+            block_n,
+        )?;
+        copy_strided_rows(
+            cuda,
+            &mut *scratch.logits.view(0, block_n * eff_vocab)?,
+            padded_buf,
+            block_n,
+            eff_vocab,
+            out_rows,
+            0,
+        )?;
+    }
+
+    if lm_scale != 1.0 {
+        scale_f32_in_place_n(cuda, &mut scratch.logits, lm_scale, block_n * eff_vocab)?;
+    }
+    if final_logit_softcap > 0.0 {
+        logit_softcap_n(
+            cuda,
+            &mut scratch.logits,
+            final_logit_softcap,
+            block_n * eff_vocab,
+        )?;
+    }
+    Ok(())
+}
+
+/// Projects `scratch.markov_row` through `markov_w2` into `scratch.markov_bias`.
+#[allow(clippy::too_many_arguments)]
+fn project_markov_bias_bufs(
+    cuda: &Cuda,
+    blas: &Blas,
+    int8_decode: Int8Decode,
+    markov_w2: &Resident,
+    scratch: &mut DSparkScratch,
+    slot: usize,
+) -> Result<(), DeviceError> {
+    let _s = span!(
+        cuda,
+        DSPARK_PROFILE_OP,
+        Cost::traffic(0),
+        "dspark markov_step [slot {slot}]"
+    );
+    matvec_selected(
+        cuda,
+        blas,
+        int8_decode,
+        markov_w2,
+        &mut scratch.markov_bias,
+        &scratch.markov_row,
+        &mut scratch.matvec_bf16,
+        &mut scratch.matvec_xq,
+        &mut scratch.matvec_xsc,
+    )
 }
 
 /// CUDA-resident DSpark speculative drafter with confidence scoring and
@@ -341,6 +731,7 @@ pub(super) struct DeviceDSpark {
     markov_rank: usize,
     mask_token_id: usize,
     cache_len: usize,
+    kv_type: DeviceKvType,
     rotary_half: usize,
     rms_eps: f32,
     tap_chunk_cap: usize,
@@ -353,11 +744,18 @@ pub(super) struct DeviceDSpark {
     conf_w: Option<DeviceBuffer>,
     conf_b: f32,
     inv_freq: DeviceBuffer,
+    prefix_len_dev: DeviceBuffer,
+    anchor_tok_dev: DeviceBuffer,
+    mask_tok_dev: DeviceBuffer,
     kv: Vec<DeviceKvStorage>,
     verify_taps: Vec<DeviceBuffer>,
     verify_start_pos: usize,
     verify_seq_len: usize,
     scratch: DSparkScratch,
+    draft_graphs_enabled: bool,
+    draft_warmed: HashSet<DsparkDraftGraphKey>,
+    draft_execs: BoundedGraphs<DsparkDraftGraphKey>,
+    draft_stats: GraphStats,
     host_embed_row: Vec<f32>,
     host_markov_row: Vec<f32>,
     host_logits_row: Vec<f32>,
@@ -380,6 +778,7 @@ impl DeviceDSpark {
         weights: &DSparkWeights,
         target_max_context: usize,
         kv_type: DeviceKvType,
+        graphs_enabled: bool,
     ) -> Result<Self, DeviceError> {
         let block_size = usize::try_from(cfg.block_size)
             .map_err(|_| shape("dspark.config", "negative block_size"))?;
@@ -481,6 +880,14 @@ impl DeviceDSpark {
             })
             .collect();
         let inv_freq = cuda.alloc_from_f64(&inv_freq_host)?;
+        let prefix_len_dev = cuda.alloc_i32(1)?;
+        prefix_len_dev.upload_i32_async(cuda, &[0i32])?;
+        let anchor_tok_dev = cuda.alloc_i32(1)?;
+        anchor_tok_dev.upload_i32_async(cuda, &[0i32])?;
+        let mask_tok_i32 = i32::try_from(mask_token_id)
+            .map_err(|_| shape("dspark.config", "mask_token_id overflows i32"))?;
+        let mask_tok_dev = cuda.alloc_i32(1)?;
+        mask_tok_dev.upload_i32_async(cuda, &[mask_tok_i32])?;
 
         let cache_len = target_max_context;
         let mut kv = Vec::with_capacity(num_layers);
@@ -538,6 +945,9 @@ impl DeviceDSpark {
             layer.collect_vram(&mut addrs, &mut vram_bytes);
         }
         account_buf(&inv_freq, &mut addrs, &mut vram_bytes);
+        account_buf(&prefix_len_dev, &mut addrs, &mut vram_bytes);
+        account_buf(&anchor_tok_dev, &mut addrs, &mut vram_bytes);
+        account_buf(&mask_tok_dev, &mut addrs, &mut vram_bytes);
         collect_kv_vram(&kv, &mut addrs, &mut vram_bytes);
         for buf in &verify_taps {
             account_buf(buf, &mut addrs, &mut vram_bytes);
@@ -559,6 +969,7 @@ impl DeviceDSpark {
             markov_rank,
             mask_token_id,
             cache_len,
+            kv_type: effective_kv_type,
             rotary_half,
             rms_eps,
             tap_chunk_cap,
@@ -571,11 +982,18 @@ impl DeviceDSpark {
             conf_w,
             conf_b,
             inv_freq,
+            prefix_len_dev,
+            anchor_tok_dev,
+            mask_tok_dev,
             kv,
             verify_taps,
             verify_start_pos: 0,
             verify_seq_len: 0,
             scratch,
+            draft_graphs_enabled: graphs_enabled,
+            draft_warmed: HashSet::new(),
+            draft_execs: BoundedGraphs::new(DSPARK_GRAPH_CAP),
+            draft_stats: GraphStats::default(),
             host_embed_row: vec![0.0f32; hidden],
             host_markov_row: vec![0.0f32; markov_rank],
             host_logits_row: Vec::new(),
@@ -728,7 +1146,27 @@ impl DeviceDSpark {
         }
 
         self.pos = start_pos + seq_len;
+        self.sync_prefix_len(ctx.cuda)?;
         Ok(())
+    }
+
+    fn sync_prefix_len(&self, cuda: &Cuda) -> Result<(), DeviceError> {
+        let pos_i32 = i32::try_from(self.pos)
+            .map_err(|_| shape("dspark.prefix", "position overflows i32"))?;
+        self.prefix_len_dev.upload_i32_async(cuda, &[pos_i32])?;
+        Ok(())
+    }
+
+    fn graphs_active(&self, ctx: &SidecarTargetCtx<'_>) -> bool {
+        self.draft_graphs_enabled
+            && ctx.cuda.profile_handle().is_none()
+            && !mantle_engine::profile::enabled()
+            && graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref())
+    }
+
+    #[cfg(test)]
+    fn draft_graph_stats(&self) -> &GraphStats {
+        &self.draft_stats
     }
 
     /// Runs the non-causal Qwen3 draft block layers and final RMSNorm on
@@ -740,232 +1178,28 @@ impl DeviceDSpark {
         mma_terms: MmaTerms,
         b: usize,
     ) -> Result<(), DeviceError> {
-        let h_dim = self.hidden;
-        let gemm = Gemm::new(cuda, blas, mma_terms);
-        self.scratch.gemm.reuse = Default::default();
-        let attn_scale = 1.0 / (self.head_dim as f32).sqrt();
-        let pos_i32 =
-            i32::try_from(self.pos).map_err(|_| shape("dspark.draft", "position overflows i32"))?;
-        let h_elems = b * h_dim;
-        let q_elems = b * self.q_dim;
-        let kv_elems = b * self.kv_dim;
-
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.normed,
-                &self.scratch.h,
-                &layer.input_layernorm,
-                self.rms_eps,
-                h_dim,
-                b,
-            )?;
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.q_proj,
-                &self.scratch.normed,
-                &mut self.scratch.q,
-                b,
-            )?;
-            gemm.project_again(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.k_proj,
-                &self.scratch.normed,
-                &mut self.scratch.k_blk,
-                b,
-            )?;
-            gemm.project_again(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.v_proj,
-                &self.scratch.normed,
-                &mut self.scratch.v_blk,
-                b,
-            )?;
-
-            {
-                let _s = span!(
-                    cuda,
-                    DSPARK_PROFILE_OP,
-                    Cost::traffic(0),
-                    "dspark L{layer_idx} qk_norm_rope [{b}]"
-                );
-                rmsnorm_rows(
-                    cuda,
-                    &mut self.scratch.q_normed,
-                    &self.scratch.q,
-                    &layer.q_norm,
-                    self.rms_eps,
-                    self.head_dim,
-                    b * self.num_heads,
-                )?;
-                rmsnorm_rows(
-                    cuda,
-                    &mut self.scratch.k_normed,
-                    &self.scratch.k_blk,
-                    &layer.k_norm,
-                    self.rms_eps,
-                    self.head_dim,
-                    b * self.num_kv_heads,
-                )?;
-                apply_rope_rows(
-                    cuda,
-                    &mut self.scratch.q_normed,
-                    &self.inv_freq,
-                    pos_i32,
-                    1.0,
-                    self.head_dim,
-                    self.rotary_half,
-                    self.num_heads,
-                    b,
-                )?;
-                apply_rope_rows(
-                    cuda,
-                    &mut self.scratch.k_normed,
-                    &self.inv_freq,
-                    pos_i32,
-                    1.0,
-                    self.head_dim,
-                    self.rotary_half,
-                    self.num_kv_heads,
-                    b,
-                )?;
-            }
-
-            let prefix = match &self.kv[layer_idx] {
-                DeviceKvStorage::F16 { k, v } => SigmaPrefixKv::F16 {
-                    k,
-                    v,
-                    cache_len: self.cache_len,
-                },
-                DeviceKvStorage::Q8 {
-                    k,
-                    v,
-                    k_scales,
-                    v_scales,
-                    blocks_per_row,
-                } => SigmaPrefixKv::Q8 {
-                    k,
-                    v,
-                    k_scales,
-                    v_scales,
-                    blocks_per_row: *blocks_per_row,
-                    cache_len: self.cache_len,
-                },
-                DeviceKvStorage::Fp4 { .. } | DeviceKvStorage::Specache(_) => {
-                    return Err(unsupported("DSpark draft KV supports F16 and Q8"));
-                }
-            };
-            {
-                let _s = span!(
-                    cuda,
-                    DSPARK_PROFILE_OP,
-                    Cost::traffic(0),
-                    "dspark L{layer_idx} attn [{b}]"
-                );
-                sigma_block_attention_ext_clamped(
-                    cuda,
-                    SigmaBlockAttnExtArgs {
-                        q: &*self.scratch.q_normed.view(0, q_elems)?,
-                        k_blk: &*self.scratch.k_normed.view(0, kv_elems)?,
-                        v_blk: &*self.scratch.v_blk.view(0, kv_elems)?,
-                        prefix,
-                        out: &mut *self.scratch.attn_out.view(0, q_elems)?,
-                        block_len: b,
-                        prefix_len: self.pos,
-                        prefix_len_dev: None,
-                        sink_logits: None,
-                        sparse_indices: None,
-                        sparse_len: 0,
-                        guided: false,
-                        causal_in_block: false,
-                        ring: false,
-                        kv_stride: self.kv_dim,
-                        head_dim: self.head_dim,
-                        n_head: self.num_heads,
-                        kv_heads: self.num_kv_heads,
-                        scale: attn_scale,
-                        softcap: 0.0,
-                        window: 0,
-                    },
-                    0,
-                    None,
-                )?;
-            }
-
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.o_proj,
-                &self.scratch.attn_out,
-                &mut self.scratch.proj,
-                b,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.proj, h_elems)?;
-
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.normed,
-                &self.scratch.h,
-                &layer.post_attention_layernorm,
-                self.rms_eps,
-                h_dim,
-                b,
-            )?;
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.gate_proj,
-                &self.scratch.normed,
-                &mut self.scratch.gate,
-                b,
-            )?;
-            gemm.project_again(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.up_proj,
-                &self.scratch.normed,
-                &mut self.scratch.up,
-                b,
-            )?;
-            {
-                let _s = span!(
-                    cuda,
-                    DSPARK_PROFILE_OP,
-                    Cost::traffic(0),
-                    "dspark L{layer_idx} silu_mul [{b}]"
-                );
-                silu_mul_n(
-                    cuda,
-                    &mut self.scratch.act,
-                    &self.scratch.gate,
-                    &self.scratch.up,
-                    b * self.intermediate,
-                )?;
-            }
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                &layer.down_proj,
-                &self.scratch.act,
-                &mut self.scratch.proj,
-                b,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.proj, h_elems)?;
-        }
-
-        rmsnorm_rows(
+        run_dspark_block_layers(
             cuda,
-            &mut self.scratch.h_out,
-            &self.scratch.h,
+            blas,
+            mma_terms,
+            &self.layers,
+            &self.kv,
             &self.norm,
+            &self.inv_freq,
+            &self.prefix_len_dev,
+            &mut self.scratch,
+            self.hidden,
+            self.intermediate,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.q_dim,
+            self.kv_dim,
+            self.cache_len,
+            self.rotary_half,
             self.rms_eps,
-            h_dim,
             b,
-        )?;
-        Ok(())
+        )
     }
 
     /// Configures lossless confidence-adaptive draft truncation on device.
@@ -1039,22 +1273,13 @@ impl DeviceDSpark {
         ctx: &SidecarTargetCtx<'_>,
         slot: usize,
     ) -> Result<(), DeviceError> {
-        let _s = span!(
-            ctx.cuda,
-            DSPARK_PROFILE_OP,
-            Cost::traffic(0),
-            "dspark markov_step [slot {slot}]"
-        );
-        matvec_selected(
+        project_markov_bias_bufs(
             ctx.cuda,
             ctx.blas,
             ctx.int8_decode,
             &self.markov_w2,
-            &mut self.scratch.markov_bias,
-            &self.scratch.markov_row,
-            &mut self.scratch.matvec_bf16,
-            &mut self.scratch.matvec_xq,
-            &mut self.scratch.matvec_xsc,
+            &mut self.scratch,
+            slot,
         )
     }
 
@@ -1121,6 +1346,262 @@ impl DeviceDSpark {
         // `[anchor, mask * (block_n - 1)]` and predicts `block_n` drafted tokens
         // from slots `0..block_n` (so verify batch is `actual_n + 1`).
         let emb_scale = branch_scale(ctx.embedding_multiplier);
+        let lm_scale = branch_scale(ctx.lm_head_multiplier);
+        let out_rows = ctx.output.rows;
+        if out_rows != eff_vocab {
+            let reallocated = ensure_dev_buf(
+                &mut self.scratch.logits_padded,
+                &mut self.vram_bytes,
+                max_draft * out_rows,
+                |len| ctx.cuda.alloc_f32(len),
+            )?;
+            if reallocated {
+                self.draft_execs = BoundedGraphs::new(DSPARK_GRAPH_CAP);
+                self.draft_warmed.clear();
+            }
+        }
+
+        let non_adaptive_greedy =
+            self.adaptive.is_none() && self.confidence == 0.0 && sample_candidates.is_none();
+        let can_graph = non_adaptive_greedy
+            && self.graphs_active(ctx)
+            && ctx.resident_embedding.is_some_and(|table| {
+                (anchor as usize) < table.rows && self.mask_token_id < table.rows
+            })
+            && matches!(&self.markov_w1, MarkovW1Storage::Device(w1) if eff_vocab <= w1.rows);
+
+        if can_graph {
+            let embed_table = ctx
+                .resident_embedding
+                .expect("can_graph requires resident_embedding");
+            let anchor_i32 = i32::try_from(anchor)
+                .map_err(|_| shape("dspark.draft", "anchor token overflows i32"))?;
+            self.anchor_tok_dev
+                .upload_i32_async(ctx.cuda, &[anchor_i32])?;
+
+            let key = DsparkDraftGraphKey {
+                n: block_n,
+                kv_type_tag: kv_type_tag(self.kv_type),
+                has_embed_norm: ctx.embedding_norm.is_some(),
+                embed_norm_ptr: ctx.embedding_norm.map_or(0, DeviceBuffer::address),
+                embed_ptr: embed_table.buffers.primary.address(),
+                embed_scales_ptr: embed_table
+                    .buffers
+                    .scales
+                    .as_deref()
+                    .map_or(0, DeviceBuffer::address),
+                embed_sub_scales_ptr: embed_table
+                    .buffers
+                    .sub_scales
+                    .as_deref()
+                    .map_or(0, DeviceBuffer::address),
+                output_ptr: ctx.output.buffers.primary.address(),
+                output_scales_ptr: ctx
+                    .output
+                    .buffers
+                    .scales
+                    .as_deref()
+                    .map_or(0, DeviceBuffer::address),
+                output_sub_scales_ptr: ctx
+                    .output
+                    .buffers
+                    .sub_scales
+                    .as_deref()
+                    .map_or(0, DeviceBuffer::address),
+                out_rows,
+                eff_vocab,
+                mma_terms: match ctx.mma_terms {
+                    MmaTerms::One => 1,
+                    MmaTerms::Two => 2,
+                },
+                int8_decode: ctx.int8_decode,
+                rms_eps_bits: ctx.rms_epsilon.to_bits(),
+                emb_scale_bits: emb_scale.to_bits(),
+                mu_p_scale_bits: ctx.mu_p_scale.to_bits(),
+                lm_scale_bits: lm_scale.to_bits(),
+                softcap_bits: ctx.final_logit_softcap.to_bits(),
+            };
+
+            let Self {
+                hidden,
+                intermediate,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                q_dim,
+                kv_dim,
+                cache_len,
+                rotary_half,
+                rms_eps,
+                norm,
+                layers,
+                markov_w1,
+                markov_w2,
+                inv_freq,
+                prefix_len_dev,
+                anchor_tok_dev,
+                mask_tok_dev,
+                kv,
+                scratch,
+                draft_graphs_enabled,
+                draft_warmed,
+                draft_execs,
+                draft_stats,
+                ..
+            } = self;
+            let MarkovW1Storage::Device(w1_dev) = markov_w1 else {
+                unreachable!("can_graph requires device markov_w1");
+            };
+            let warmed = draft_warmed.contains(&key);
+            GraphCache::capture_or_launch_stateful(
+                draft_graphs_enabled,
+                warmed,
+                || {
+                    draft_warmed.insert(key);
+                },
+                key,
+                draft_execs,
+                |execs, k| execs.get(k),
+                |execs, k, exec| execs.insert(k, exec),
+                draft_stats,
+                ctx.cuda,
+                "dspark_draft",
+                |cuda| {
+                    gather_target_row_dev(
+                        cuda,
+                        embed_table,
+                        anchor_tok_dev,
+                        ctx.embedding_norm,
+                        ctx.rms_epsilon,
+                        emb_scale,
+                        ctx.mu_p_scale,
+                        *hidden,
+                        &mut scratch.h_row0_tmp,
+                        &mut scratch.h_row0,
+                    )?;
+                    copy_d2d(cuda, &scratch.h, 0, &scratch.h_row0, 0, *hidden)?;
+                    if block_n > 1 {
+                        gather_target_row_dev(
+                            cuda,
+                            embed_table,
+                            mask_tok_dev,
+                            ctx.embedding_norm,
+                            ctx.rms_epsilon,
+                            emb_scale,
+                            ctx.mu_p_scale,
+                            *hidden,
+                            &mut scratch.h_row0_tmp,
+                            &mut scratch.h_row0,
+                        )?;
+                        for slot in 1..block_n {
+                            copy_d2d(
+                                cuda,
+                                &scratch.h,
+                                slot * *hidden,
+                                &scratch.h_row0,
+                                0,
+                                *hidden,
+                            )?;
+                        }
+                    }
+
+                    run_dspark_block_layers(
+                        cuda,
+                        ctx.blas,
+                        ctx.mma_terms,
+                        layers,
+                        kv,
+                        norm,
+                        inv_freq,
+                        prefix_len_dev,
+                        scratch,
+                        *hidden,
+                        *intermediate,
+                        *num_heads,
+                        *num_kv_heads,
+                        *head_dim,
+                        *q_dim,
+                        *kv_dim,
+                        *cache_len,
+                        *rotary_half,
+                        *rms_eps,
+                        block_n,
+                    )?;
+                    project_dspark_logits(
+                        cuda,
+                        ctx.blas,
+                        ctx.mma_terms,
+                        ctx.output,
+                        scratch,
+                        block_n,
+                        eff_vocab,
+                        lm_scale,
+                        ctx.final_logit_softcap,
+                    )?;
+
+                    for slot in 0..block_n {
+                        let tok_dev: &DeviceBuffer = if slot == 0 {
+                            anchor_tok_dev
+                        } else {
+                            &scratch.argmax_idx
+                        };
+                        gather_embedding_row_dev(
+                            cuda,
+                            w1_dev,
+                            tok_dev,
+                            &mut scratch.markov_row,
+                            1.0,
+                            1.0,
+                        )?;
+                        project_markov_bias_bufs(
+                            cuda,
+                            ctx.blas,
+                            ctx.int8_decode,
+                            markov_w2,
+                            scratch,
+                            slot,
+                        )?;
+                        dspark_add_bias_argmax_stats_f32(
+                            cuda,
+                            &mut *scratch.logits.view(slot * eff_vocab, eff_vocab)?,
+                            &scratch.markov_bias,
+                            eff_vocab,
+                            Some(&mut scratch.argmax_scratch),
+                            &mut scratch.argmax_idx,
+                            None,
+                            None,
+                        )?;
+                        scratch.draft_tokens_dev.copy_device_range(
+                            cuda,
+                            &scratch.draft_tokens_dev,
+                            slot,
+                            &scratch.argmax_idx,
+                            0,
+                            1,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+
+            let mut proposed = vec![0i32; block_n];
+            self.scratch
+                .draft_tokens_dev
+                .download_i32_prefix(ctx.cuda, &mut proposed)?;
+            for &chosen in &proposed {
+                if chosen < 0 || (chosen as usize) >= eff_vocab {
+                    return Err(DeviceError::TokenOutOfRange {
+                        token: chosen.max(0) as u32,
+                        vocab: eff_vocab,
+                    });
+                }
+            }
+            self.last_draft_conf.clear();
+            self.last_block_n = block_n;
+            self.last_actual_n = proposed.len();
+            return Ok(proposed);
+        }
+
         load_target_token_row(
             ctx,
             None,
@@ -1163,69 +1644,19 @@ impl DeviceDSpark {
         }
 
         self.run_block_layers(ctx.cuda, ctx.blas, ctx.mma_terms, block_n)?;
-
-        let out_rows = ctx.output.rows;
-        let gemm = Gemm::new(ctx.cuda, ctx.blas, ctx.mma_terms);
-        self.scratch.gemm.reuse = Default::default();
-        if out_rows == eff_vocab {
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                ctx.output,
-                &self.scratch.h_out,
-                &mut self.scratch.logits,
-                block_n,
-            )?;
-        } else {
-            ensure_logits_padded(
-                &mut self.scratch.logits_padded,
-                &mut self.vram_bytes,
-                max_draft * out_rows,
-                |len| ctx.cuda.alloc_f32(len),
-            )?;
-            let padded_buf = self
-                .scratch
-                .logits_padded
-                .as_mut()
-                .expect("preallocated logits_padded");
-            gemm.project(
-                DSPARK_PROFILE_OP,
-                &mut self.scratch.gemm,
-                ctx.output,
-                &self.scratch.h_out,
-                padded_buf,
-                block_n,
-            )?;
-            copy_strided_rows(
-                ctx.cuda,
-                &mut *self.scratch.logits.view(0, block_n * eff_vocab)?,
-                padded_buf,
-                block_n,
-                eff_vocab,
-                out_rows,
-                0,
-            )?;
-        }
-
         // Apply target output scaling and softcapping before adding the Markov
         // bias, matching `engine::dspark::DSparkDraft::draft_block_adaptive`.
-        let lm_scale = branch_scale(ctx.lm_head_multiplier);
-        if lm_scale != 1.0 {
-            scale_f32_in_place_n(
-                ctx.cuda,
-                &mut self.scratch.logits,
-                lm_scale,
-                block_n * eff_vocab,
-            )?;
-        }
-        if ctx.final_logit_softcap > 0.0 {
-            logit_softcap_n(
-                ctx.cuda,
-                &mut self.scratch.logits,
-                ctx.final_logit_softcap,
-                block_n * eff_vocab,
-            )?;
-        }
+        project_dspark_logits(
+            ctx.cuda,
+            ctx.blas,
+            ctx.mma_terms,
+            ctx.output,
+            &mut self.scratch,
+            block_n,
+            eff_vocab,
+            lm_scale,
+            ctx.final_logit_softcap,
+        )?;
 
         let has_conf = self.conf_w.is_some();
         let need_conf = has_conf
@@ -1522,7 +1953,7 @@ impl DeviceSidecarDrafter for DeviceDSpark {
         self.draft_block_inner(ctx, anchor, n, Some(sample_candidates))
     }
 
-    fn truncate(&mut self, _cuda: &Cuda, pos: usize) -> Result<(), DeviceError> {
+    fn truncate(&mut self, cuda: &Cuda, pos: usize) -> Result<(), DeviceError> {
         if pos > self.pos {
             return Err(shape(
                 "dspark.truncate",
@@ -1530,6 +1961,7 @@ impl DeviceSidecarDrafter for DeviceDSpark {
             ));
         }
         self.pos = pos;
+        self.sync_prefix_len(cuda)?;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
         self.last_draft_conf.clear();
@@ -1541,8 +1973,9 @@ impl DeviceSidecarDrafter for DeviceDSpark {
         Ok(())
     }
 
-    fn reset(&mut self, _cuda: &Cuda) -> Result<(), DeviceError> {
+    fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
         self.pos = 0;
+        self.sync_prefix_len(cuda)?;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
         self.last_draft_conf.clear();
@@ -1589,6 +2022,11 @@ impl DeviceSidecarDrafter for DeviceDSpark {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    fn draft_graph_stats(&self) -> Option<&GraphStats> {
+        Some(&self.draft_stats)
     }
 }
 
@@ -1802,6 +2240,7 @@ mod tests {
 
     #[test]
     fn kv_sizing_caps_to_target_max_context_and_supports_rollback_lifecycle() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let cuda = Cuda::new().expect("cuda");
         let blas = Blas::new(&cuda).expect("blas");
         let (cfg, weights, embed, lm_head) = synth_dspark_fixture();
@@ -1809,7 +2248,7 @@ mod tests {
         let output = upload_weight(&cuda, &lm_head, &mut cache).expect("upload lm_head");
         let mut scratch = Scratch::new(&cuda, &empty_dims(128, 64, 64)).expect("scratch");
 
-        let mut drafter = DeviceDSpark::load(&cuda, &cfg, &weights, 64, DeviceKvType::F16)
+        let mut drafter = DeviceDSpark::load(&cuda, &cfg, &weights, 64, DeviceKvType::F16, false)
             .expect("load DeviceDSpark");
         assert_eq!(drafter.kind_name(), "dspark");
         assert_eq!(drafter.block_size(), 5);
@@ -1926,6 +2365,7 @@ mod tests {
 
     #[test]
     fn minicpm5_dspark_matches_cpu_reference_greedy_draft_tokens() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let target_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B.k4m.mcf");
         let draft_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B-DSpark.k4m.mcf");
         if !target_path.is_file() || !draft_path.is_file() {
@@ -1972,8 +2412,9 @@ mod tests {
             ),
         )
         .expect("scratch");
-        let mut gpu_draft = DeviceDSpark::load(&cuda, &cfg, &dev_weights, 128, DeviceKvType::F16)
-            .expect("load gpu dspark");
+        let mut gpu_draft =
+            DeviceDSpark::load(&cuda, &cfg, &dev_weights, 128, DeviceKvType::F16, true)
+                .expect("load gpu dspark");
 
         let layer_ids: Vec<usize> = cfg.target_layer_ids.iter().map(|&v| v as usize).collect();
         let h = cfg.hidden_size as usize;
@@ -2033,6 +2474,111 @@ mod tests {
             gpu_draft.last_draft_confidences().is_empty(),
             "non-adaptive greedy with confidence=0.0 must skip confidence downloads"
         );
+
+        // With resident target embeddings and device markov_w1, graphed replay
+        // matches CPU and eager DSpark across advancing positions (covering K4
+        // gather_embedding_row_dev if MiniCPM5 uses K4 embeddings/markov_w1).
+        if embedding_gatherable(&target.embeddings) {
+            let resident_embed =
+                upload_weight(&cuda, &target.embeddings, &mut cache).expect("upload target embed");
+            let graphed_ctx = SidecarTargetCtx {
+                resident_embedding: Some(&resident_embed),
+                ..ctx
+            };
+            let env_graphs_enabled =
+                graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref())
+                    && cuda.profile_handle().is_none()
+                    && !mantle_engine::profile::enabled();
+            let mut graphed_draft =
+                DeviceDSpark::load(&cuda, &cfg, &dev_weights, 128, DeviceKvType::F16, true)
+                    .expect("load graphed minicpm5 dspark");
+            let mut eager_draft =
+                DeviceDSpark::load(&cuda, &cfg, &dev_weights, 128, DeviceKvType::F16, false)
+                    .expect("load eager minicpm5 dspark");
+            for d in [&mut graphed_draft, &mut eager_draft] {
+                d.on_target_commit(
+                    &graphed_ctx,
+                    &SidecarCapturedTaps {
+                        start_pos: 0,
+                        seq_len: prefix_len,
+                        hidden_taps: &tap_devs,
+                        aux_prev_taps: &[],
+                        final_hidden: None,
+                        gdn_views: &[],
+                        qsa_indices: &[],
+                    },
+                )
+                .expect("inject prefix");
+            }
+            let extra_taps = synth_tap_data(layer_ids.len(), 2, h, 9002);
+            for (step, step_anchor) in [anchor, 17i32, 99i32].into_iter().enumerate() {
+                let (want_step, _) = if step == 0 {
+                    (cpu_tokens.clone(), Vec::new())
+                } else {
+                    cpu_draft
+                        .draft_block(step_anchor, n)
+                        .expect("cpu draft_block step")
+                };
+                let got_g = graphed_draft
+                    .draft_greedy(&graphed_ctx, &mut scratch, step_anchor as u32, n)
+                    .expect("graphed minicpm5 draft");
+                let got_e = eager_draft
+                    .draft_greedy(&graphed_ctx, &mut scratch, step_anchor as u32, n)
+                    .expect("eager minicpm5 draft");
+                assert_eq!(got_g, got_e, "step {step}: graphed vs eager mismatch");
+                assert_eq!(got_g, want_step, "step {step}: graphed vs CPU mismatch");
+                if step < 2 {
+                    let row_data: Vec<Vec<f32>> = extra_taps
+                        .iter()
+                        .map(|v| v[step * h..(step + 1) * h].to_vec())
+                        .collect();
+                    let mut cpu_row = HiddenTaps::default();
+                    cpu_row
+                        .configure(&layer_ids_i32, 1, target.layers.len(), h)
+                        .expect("configure cpu row");
+                    for (slot, vals) in row_data.iter().enumerate() {
+                        cpu_row.store_row(slot as i32, 0, vals);
+                    }
+                    let row_devs = upload_tap_pair(&cuda, &layer_ids, &row_data);
+                    let pos = prefix_len + step;
+                    cpu_draft.inject(&cpu_row, pos, 1).expect("cpu step inject");
+                    for d in [&mut graphed_draft, &mut eager_draft] {
+                        d.on_target_commit(
+                            &graphed_ctx,
+                            &SidecarCapturedTaps {
+                                start_pos: pos,
+                                seq_len: 1,
+                                hidden_taps: &row_devs,
+                                aux_prev_taps: &[],
+                                final_hidden: None,
+                                gdn_views: &[],
+                                qsa_indices: &[],
+                            },
+                        )
+                        .expect("gpu step inject");
+                    }
+                }
+            }
+            assert_eq!(eager_draft.draft_graph_stats().graph_launches, 0);
+            if env_graphs_enabled && matches!(graphed_draft.markov_w1, MarkovW1Storage::Device(_)) {
+                let stats = graphed_draft.draft_graph_stats();
+                assert_eq!(stats.direct_launches, 1, "minicpm5 warmup direct_launches");
+                assert_eq!(stats.graph_launches, 2, "minicpm5 graph_launches");
+                assert_eq!(graphed_draft.draft_execs.execs.len(), 1);
+                assert!(
+                    stats.fallback_reasons.is_empty(),
+                    "unexpected graph fallback: {:?}",
+                    stats.fallback_reasons
+                );
+                eprintln!(
+                    "minicpm5 dspark graph stats: direct={} graph={} cached={} embed_layout={:?}",
+                    stats.direct_launches,
+                    stats.graph_launches,
+                    graphed_draft.draft_execs.execs.len(),
+                    resident_embed.layout,
+                );
+            }
+        }
 
         // Enabling confidence scores every slot and matches the CPU confidence head.
         gpu_draft.set_confidence(0.5).expect("set_confidence");
@@ -2129,7 +2675,245 @@ mod tests {
     }
 
     #[test]
+    fn dspark_cuda_graph_matches_eager_across_advancing_positions() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let cuda = Cuda::new().expect("cuda");
+        let blas = Blas::new(&cuda).expect("blas");
+        let (cfg, weights, embed, lm_head) = synth_dspark_fixture();
+        let mut cache = HashMap::new();
+        let resident_embed = upload_weight(&cuda, &embed, &mut cache).expect("upload embed");
+        let output = upload_weight(&cuda, &lm_head, &mut cache).expect("upload lm_head");
+        let mut scratch = Scratch::new(&cuda, &empty_dims(128, 64, 64)).expect("scratch");
+        let env_graphs_enabled =
+            graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref())
+                && cuda.profile_handle().is_none()
+                && !mantle_engine::profile::enabled();
+
+        let base_ctx = SidecarTargetCtx {
+            resident_embedding: Some(&resident_embed),
+            ..make_ctx(&cuda, &blas, &embed, &output, 128, 64, 1e-6)
+        };
+        let init_len = 4usize;
+        let init_taps = synth_tap_data(2, init_len, 128, 700);
+        let init_devs = upload_tap_pair(&cuda, &[0, 1], &init_taps);
+        let step_taps = synth_tap_data(2, 3, 128, 800);
+
+        for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+            let mut eager =
+                DeviceDSpark::load(&cuda, &cfg, &weights, 64, kv_type, false).expect("load eager");
+            let mut graphed =
+                DeviceDSpark::load(&cuda, &cfg, &weights, 64, kv_type, true).expect("load graphed");
+            assert!(
+                matches!(graphed.markov_w1, MarkovW1Storage::Device(_)),
+                "synth markov_w1 should be device-resident"
+            );
+            for d in [&mut eager, &mut graphed] {
+                d.on_target_commit(
+                    &base_ctx,
+                    &SidecarCapturedTaps {
+                        start_pos: 0,
+                        seq_len: init_len,
+                        hidden_taps: &init_devs,
+                        aux_prev_taps: &[],
+                        final_hidden: None,
+                        gdn_views: &[],
+                        qsa_indices: &[],
+                    },
+                )
+                .expect("commit init prefix");
+            }
+
+            let mut round_outputs = Vec::new();
+            for (step, anchor) in [3u32, 11, 27, 45].into_iter().enumerate() {
+                let got_e = eager
+                    .draft_greedy(&base_ctx, &mut scratch, anchor, 4)
+                    .expect("eager draft");
+                let got_g = graphed
+                    .draft_greedy(&base_ctx, &mut scratch, anchor, 4)
+                    .expect("graphed draft");
+                assert_eq!(got_g, got_e, "kv={kv_type:?} step={step}: graph vs eager");
+                round_outputs.push(got_e);
+
+                if step < 3 {
+                    let row_data: Vec<Vec<f32>> = step_taps
+                        .iter()
+                        .map(|v| v[step * 128..(step + 1) * 128].to_vec())
+                        .collect();
+                    let row_devs = upload_tap_pair(&cuda, &[0, 1], &row_data);
+                    let pos = init_len + step;
+                    for d in [&mut eager, &mut graphed] {
+                        d.on_target_commit(
+                            &base_ctx,
+                            &SidecarCapturedTaps {
+                                start_pos: pos,
+                                seq_len: 1,
+                                hidden_taps: &row_devs,
+                                aux_prev_taps: &[],
+                                final_hidden: None,
+                                gdn_views: &[],
+                                qsa_indices: &[],
+                            },
+                        )
+                        .expect("commit step tap");
+                    }
+                }
+            }
+
+            assert_eq!(eager.draft_graph_stats().graph_launches, 0);
+            if env_graphs_enabled {
+                let stats = graphed.draft_graph_stats();
+                assert_eq!(
+                    stats.direct_launches, 1,
+                    "kv={kv_type:?}: expected 1 warmup"
+                );
+                assert_eq!(
+                    stats.graph_launches, 3,
+                    "kv={kv_type:?}: expected 3 graph launches across 4 advancing positions"
+                );
+                assert_eq!(
+                    graphed.draft_execs.execs.len(),
+                    1,
+                    "kv={kv_type:?}: single graph should be reused across positions"
+                );
+                assert!(
+                    stats.fallback_reasons.is_empty(),
+                    "kv={kv_type:?}: unexpected fallback {:?}",
+                    stats.fallback_reasons
+                );
+            } else {
+                assert_eq!(graphed.draft_graph_stats().graph_launches, 0);
+            }
+
+            // Truncating back to pos=5 must match round 1 and reuse the cached graph.
+            graphed.truncate(&cuda, init_len + 1).expect("truncate");
+            let after_trunc = graphed
+                .draft_greedy(&base_ctx, &mut scratch, 11, 4)
+                .expect("draft after truncate");
+            assert_eq!(after_trunc, round_outputs[1]);
+
+            // Reset + re-commit init prefix must match round 0 and reuse the cached graph.
+            for d in [&mut eager, &mut graphed] {
+                d.reset(&cuda).expect("reset");
+                d.on_target_commit(
+                    &base_ctx,
+                    &SidecarCapturedTaps {
+                        start_pos: 0,
+                        seq_len: init_len,
+                        hidden_taps: &init_devs,
+                        aux_prev_taps: &[],
+                        final_hidden: None,
+                        gdn_views: &[],
+                        qsa_indices: &[],
+                    },
+                )
+                .expect("recommit");
+            }
+            let after_reset = graphed
+                .draft_greedy(&base_ctx, &mut scratch, 3, 4)
+                .expect("draft after reset");
+            assert_eq!(after_reset, round_outputs[0]);
+
+            // Changing draft length n=2 warms and caches a second graph entry.
+            let got_e2 = eager
+                .draft_greedy(&base_ctx, &mut scratch, 3, 2)
+                .expect("eager n=2");
+            let got_g2_warm = graphed
+                .draft_greedy(&base_ctx, &mut scratch, 3, 2)
+                .expect("graphed n=2 warm");
+            let got_g2_replay = graphed
+                .draft_greedy(&base_ctx, &mut scratch, 3, 2)
+                .expect("graphed n=2 replay");
+            assert_eq!(got_g2_warm, got_e2);
+            assert_eq!(got_g2_replay, got_e2);
+
+            if env_graphs_enabled {
+                let stats = graphed.draft_graph_stats();
+                assert_eq!(
+                    stats.direct_launches, 2,
+                    "kv={kv_type:?}: n=4 + n=2 warmups"
+                );
+                assert_eq!(
+                    stats.graph_launches, 6,
+                    "kv={kv_type:?}: 3 advancing + trunc + reset + n=2 capture/launch"
+                );
+                assert_eq!(graphed.draft_execs.execs.len(), 2);
+                assert!(stats.fallback_reasons.is_empty());
+                eprintln!(
+                    "dspark synth graph stats kv={kv_type:?}: direct={} graph={} cached={}",
+                    stats.direct_launches,
+                    stats.graph_launches,
+                    graphed.draft_execs.execs.len()
+                );
+            }
+        }
+
+        // Exercise embedding_norm, multipliers, softcap, and padded output rows inside the graph.
+        let embed_norm_buf = cuda.alloc_from(&vec![1.05f32; 128]).expect("embed_norm");
+        let mut padded_bytes = Vec::with_capacity(80 * 128 * 2);
+        padded_bytes.extend_from_slice(match &lm_head {
+            Weight::Dense { mat, .. } => mat.raw(),
+            _ => unreachable!(),
+        });
+        for _ in 0..(16 * 128) {
+            padded_bytes.extend_from_slice(&0x4200u16.to_le_bytes()); // +3.0 BF16 padding rows
+        }
+        let padded_weight = Weight::Dense {
+            name: "lm_head_padded".to_string(),
+            mat: Mat::from_owned(80, 128, ModelDType::BF16, padded_bytes).expect("padded mat"),
+        };
+        let padded_output =
+            upload_weight(&cuda, &padded_weight, &mut cache).expect("upload padded output");
+        let scaled_ctx = SidecarTargetCtx {
+            resident_embedding: Some(&resident_embed),
+            embedding_norm: Some(&embed_norm_buf),
+            output: &padded_output,
+            embedding_multiplier: 1.25,
+            mu_p_scale: 0.9,
+            lm_head_multiplier: 1.15,
+            final_logit_softcap: 20.0,
+            ..base_ctx
+        };
+        let mut eager_scaled =
+            DeviceDSpark::load(&cuda, &cfg, &weights, 64, DeviceKvType::F16, false)
+                .expect("load eager scaled");
+        let mut graphed_scaled =
+            DeviceDSpark::load(&cuda, &cfg, &weights, 64, DeviceKvType::F16, true)
+                .expect("load graphed scaled");
+        for d in [&mut eager_scaled, &mut graphed_scaled] {
+            d.on_target_commit(
+                &scaled_ctx,
+                &SidecarCapturedTaps {
+                    start_pos: 0,
+                    seq_len: init_len,
+                    hidden_taps: &init_devs,
+                    aux_prev_taps: &[],
+                    final_hidden: None,
+                    gdn_views: &[],
+                    qsa_indices: &[],
+                },
+            )
+            .expect("commit scaled");
+        }
+        for anchor in [5u32, 19, 31] {
+            let want = eager_scaled
+                .draft_greedy(&scaled_ctx, &mut scratch, anchor, 4)
+                .expect("eager scaled");
+            let got = graphed_scaled
+                .draft_greedy(&scaled_ctx, &mut scratch, anchor, 4)
+                .expect("graphed scaled");
+            assert_eq!(got, want, "scaled/padded/normed anchor={anchor}");
+        }
+        if env_graphs_enabled {
+            let stats = graphed_scaled.draft_graph_stats();
+            assert_eq!(stats.direct_launches, 1);
+            assert_eq!(stats.graph_launches, 2);
+            assert!(stats.fallback_reasons.is_empty());
+        }
+    }
+
+    #[test]
     fn minicpm5_dspark_zero_draft_falls_back_to_single_token_forward() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let target_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B.k4m.mcf");
         let draft_path = PathBuf::from("/work/models/mcf/MiniCPM5-2B/MiniCPM5-2B-DSpark.k4m.mcf");
         if !target_path.is_file() || !draft_path.is_file() {
@@ -2162,6 +2946,41 @@ mod tests {
         assert!(dev.set_sidecar_confidence(1.5).is_err());
         assert!(dev.set_sidecar_confidence(-0.1).is_err());
         assert!(dev.set_sidecar_confidence(f64::NAN).is_err());
+        dev.set_sidecar_confidence(0.0).expect("clear confidence");
+        let env_graphs_enabled =
+            graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
+        assert_eq!(
+            dev.graphs.enabled, env_graphs_enabled,
+            "target graphs flag should track MANTLE_CUDA_GRAPHS"
+        );
+        assert!(
+            dev.resident_embedding.is_some(),
+            "MiniCPM5-2B target embedding should be resident"
+        );
+        use mantle_engine::generate::SpeculativeDraft;
+        let mut tok = 42i32;
+        for _ in 0..3 {
+            let (_, next_tok) = dev
+                .speculate_greedy(tok, 6)
+                .expect("sidecar speculate_greedy")
+                .expect("attached dspark ok");
+            tok = next_tok;
+        }
+        let stats = dev
+            .sidecar
+            .as_deref()
+            .expect("sc")
+            .draft_graph_stats()
+            .expect("dspark stats");
+        eprintln!("attached minicpm5 dspark graph stats: {stats:?}");
+        if env_graphs_enabled {
+            assert_eq!(stats.direct_launches, 1, "attached warmup");
+            assert_eq!(stats.graph_launches, 2, "attached capture + replay");
+            assert!(stats.fallback_reasons.is_empty());
+        } else {
+            assert_eq!(stats.graph_launches, 0);
+        }
+        dev.reset().expect("reset before zero-draft test");
         dev.sidecar = None;
 
         // Verify DeviceModel::speculate_greedy handles actual_n==0 identically to
@@ -2177,9 +2996,15 @@ mod tests {
         let dspark_w =
             mantle_engine::dspark::load_dspark_weights(&draft_file, &dspark_cfg, &dev_opts)
                 .expect("load dspark weights");
-        let mut adaptive_dspark =
-            DeviceDSpark::load(&dev.cuda, &dspark_cfg, &dspark_w, 128, DeviceKvType::F16)
-                .expect("load adaptive dspark");
+        let mut adaptive_dspark = DeviceDSpark::load(
+            &dev.cuda,
+            &dspark_cfg,
+            &dspark_w,
+            128,
+            DeviceKvType::F16,
+            true,
+        )
+        .expect("load adaptive dspark");
         adaptive_dspark.set_adaptive_draft(Some(AdaptiveDraft {
             criterion: AdaptiveCriterion::PerTokenConfidence,
             threshold: f32::MAX,
@@ -2187,7 +3012,6 @@ mod tests {
             adapt_block_len: true,
         }));
         dev.sidecar = Some(Box::new(adaptive_dspark));
-        use mantle_engine::generate::SpeculativeDraft;
         let (acc, next_tok) = dev
             .speculate_greedy(42, 6)
             .expect("sidecar speculate_greedy")

@@ -13,6 +13,26 @@ pub(super) fn account_buf(buf: &DeviceBuffer, addrs: &mut HashSet<usize>, total:
     }
 }
 
+/// Ensures `slot` holds a device buffer of at least `needed` elements,
+/// updating `vram_bytes` and returning `true` when allocated or replaced.
+pub(super) fn ensure_dev_buf(
+    slot: &mut Option<DeviceBuffer>,
+    vram_bytes: &mut usize,
+    needed: usize,
+    alloc: impl FnOnce(usize) -> Result<DeviceBuffer, CudaError>,
+) -> Result<bool, DeviceError> {
+    if slot.as_ref().is_none_or(|b| b.len() < needed) {
+        let old_bytes = slot.as_ref().map_or(0, DeviceBuffer::byte_len);
+        let buf = alloc(needed)?;
+        *vram_bytes = vram_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(buf.byte_len());
+        *slot = Some(buf);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Adds `res`'s backing buffers to `total`, deduplicating shared addresses.
 pub(super) fn account_resident(res: &Resident, addrs: &mut HashSet<usize>, total: &mut usize) {
     account_buf(&res.buffers.primary, addrs, total);
@@ -438,4 +458,10 @@ pub(super) trait DeviceSidecarDrafter {
 
     /// Updates adaptive draft state after verification accepted `accepted_drafts` tokens.
     fn on_round_accepted(&mut self, _accepted_drafts: usize) {}
+
+    /// Graph replay counters for drafters that capture CUDA graphs.
+    #[cfg(test)]
+    fn draft_graph_stats(&self) -> Option<&super::graphs::GraphStats> {
+        None
+    }
 }

@@ -693,8 +693,13 @@ impl Cuda {
         // SAFETY: `graph` is a valid out-parameter and `self.stream` is live.
         let code = unsafe { ffi::cudaStreamEndCapture(self.stream, &mut graph) };
         let result = check(code, "cudaStreamEndCapture");
-        if result.is_err() && !graph.is_null() {
-            let _ = Self::destroy_graph(graph);
+        if result.is_err() {
+            // Clear the per-thread error slot so an invalidated capture cannot
+            // poison the eager fallback launch that runs right after.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            if !graph.is_null() {
+                let _ = Self::destroy_graph(graph);
+            }
         }
         result?;
         if graph.is_null() {

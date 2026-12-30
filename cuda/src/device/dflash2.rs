@@ -20,7 +20,7 @@ use super::prefill::{Gemm, GemmScratch};
 use super::sidecar::{
     DeviceSidecarDrafter, DraftCodebookPlacement, SidecarCapturedTaps, SidecarCheckpoint,
     SidecarTapSpec, SidecarTargetCtx, account_buf, account_resident, collect_hidden_tap_refs,
-    collect_kv_vram, load_target_token_row, store_kv_rows,
+    collect_kv_vram, ensure_dev_buf, load_target_token_row, store_kv_rows,
 };
 use super::{
     BoundedGraphs, DeviceError, DeviceKvType, MmaTerms, Resident, ResidentLayout, TableFormat,
@@ -31,7 +31,7 @@ use crate::graph::capture_graph;
 use crate::profile::{Cost, Op, span};
 use crate::sigma::sigma_block_attention_ext_clamped;
 use crate::{
-    Blas, Cuda, CudaError, DFLASH_TOPK_MAX_K, DFLASH_TOPK_MAX_ROWS, DeviceBuffer, DflashSuccessor,
+    Blas, Cuda, DFLASH_TOPK_MAX_K, DFLASH_TOPK_MAX_ROWS, DeviceBuffer, DflashSuccessor,
     GatherWeight, LM_HEAD_SCREEN_BATCH_MAX_ROWS, LM_HEAD_SCREEN_BATCH_MAX_TOPK, LmHeadScreen,
     PinnedBuffer, SigmaBlockAttnExtArgs, SigmaPrefixKv, add_vectors_n, apply_rope_rows,
     apply_rope_rows_dev, argmax_into_n, batch_topk_logits, copy_strided_rows,
@@ -364,24 +364,6 @@ impl DFlash2Scratch {
             account_buf(b, addrs, total);
         }
     }
-}
-
-fn ensure_dev_buf(
-    slot: &mut Option<DeviceBuffer>,
-    vram_bytes: &mut usize,
-    needed: usize,
-    alloc: impl FnOnce(usize) -> Result<DeviceBuffer, CudaError>,
-) -> Result<bool, DeviceError> {
-    if slot.as_ref().is_none_or(|b| b.len() < needed) {
-        let old_bytes = slot.as_ref().map_or(0, DeviceBuffer::byte_len);
-        let buf = alloc(needed)?;
-        *vram_bytes = vram_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(buf.byte_len());
-        *slot = Some(buf);
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn gather_weight_for_screen<'a>(res: &'a Resident, vocab: usize) -> Option<GatherWeight<'a>> {
