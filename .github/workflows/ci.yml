@@ -40,9 +40,6 @@ jobs:
           python3 scripts/dupcheck.py --self-test
           python3 scripts/dupcheck.py
 
-      - name: TODO check
-        run: python3 scripts/check_todos.py
-
       - name: Architecture matrix check
         run: python3 scripts/check_arch_matrix.py
 

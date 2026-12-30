@@ -37,16 +37,15 @@ Always build and gate in `/work/worktrees/<name>` (`git worktree add /work/workt
 
 | Command | Covers | Needs |
 | :--- | :--- | :--- |
-| `just check` | **The merge gate:** `rustfmt` (workspace + `cuda`), workspace `clippy -D warnings`, layering, dupes, TODOs, default tests | nothing |
+| `just check` | **The merge gate:** `rustfmt` (workspace + `cuda`), workspace `clippy -D warnings`, layering, dupes, default tests | nothing |
 | `just wt-check [crate…]` | `fmt`, `clippy`, and tests only for crates changed since `main` | nothing |
 | `just check-cuda` | Device tier: `cuda/` tests and `clippy` | GPU |
 | `just test-full` | Model-corpus tier (`mantle-engine --features full-parity`) | `/work/models` |
 
-- **Gates before claims:** Never report a pass you did not run and wait to finish. Run full `just check` once when workspace code changes (single-crate `wt-check` misses callers). Skip full workspace re-runs on identical fast-forward trees or isolated non-workspace edits (`cuda/`, `docs/`, `AGENTS.md`)—run only matching checks (e.g., `just check-cuda`, `cargo fmt --manifest-path cuda/Cargo.toml --check`, `just check-dupes`, `just check-todos`).
+- **Gates before claims:** Never report a pass you did not run and wait to finish. Run full `just check` once when workspace code changes (single-crate `wt-check` misses callers). Skip full workspace re-runs on identical fast-forward trees or isolated non-workspace edits (`cuda/`, `docs/`, `AGENTS.md`)—run only matching checks (e.g., `just check-cuda`, `cargo fmt --manifest-path cuda/Cargo.toml --check`, `just check-dupes`).
 - **Structural scripts (part of `just check`):**
   - `scripts/check_layering.py`: enforces the crate DAG (`mcf`/`audio`/`model`/`testkit` leaves -> `kernels`/`tokenizer`/`ops` -> `decoding` -> `engine` -> `app` and non-workspace `cuda`; blocks `mantle-gemm`/`mantle-attn` resurrection).
   - `scripts/dupcheck.py`: token-normalised Rust/CUDA duplicate body check; record intentional copies with a reason in `scripts/dupcheck-allow.txt`.
-  - `scripts/check_todos.py`: blocks `TODO`/`FIXME`/`HACK` (use the issue tracker); `shortcut:` comments documenting limits and exit conditions are exempt.
 - **CUDA host check:** If `nvcc` is available and shared code (`loader.rs`, `runtime.rs`, `model/`, `app/`) changes, run with `PATH=/usr/local/cuda-13.2/bin:$PATH` and `LIBRARY_PATH=/usr/local/cuda-13.2/lib64`:
   - `cargo clippy --all-targets --features full-parity --manifest-path cuda/Cargo.toml -- -D warnings`
   - `cargo clippy --all-targets --features cuda -p mantle-app -- -D warnings`

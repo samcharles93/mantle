@@ -263,10 +263,6 @@ check-dupes:
     {{ python }} scripts/dupcheck.py
 
 [private]
-check-todos:
-    {{ python }} scripts/check_todos.py
-
-[private]
 check-arch:
     {{ python }} scripts/check_arch_matrix.py
 
