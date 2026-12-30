@@ -41,6 +41,7 @@ mod keys;
 mod lookup_index;
 mod pack;
 mod paths;
+mod picker;
 mod probe;
 mod probe_kl;
 mod prompt;
@@ -1671,6 +1672,7 @@ fn resolve_run_models(
         default_model: cfg.default_model.as_deref(),
         allow_all,
         context: crate::fit::picker_context(cli.max_context),
+        exclude_drafters: true,
     };
     if names.is_empty() {
         if let Some(default_name) = cfg.default_model.as_deref()

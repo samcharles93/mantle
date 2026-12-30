@@ -340,13 +340,67 @@ pub trait Lines {
     fn remember(&mut self, _line: &str) {}
 }
 
+const SLASH_COMPLETIONS: &[crate::prompt::SlashCompletion] = &[
+    crate::prompt::SlashCompletion {
+        cmd: "/model",
+        arg: Some("name"),
+        desc: "load a different model",
+        auto_submit: true,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/retry",
+        arg: None,
+        desc: "retry the last agent response",
+        auto_submit: true,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/system",
+        arg: Some("text"),
+        desc: "set the system message",
+        auto_submit: false,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/tools",
+        arg: Some("list"),
+        desc: "built-in tools (`on`, `off`, or `read, grep, find, ls`)",
+        auto_submit: false,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/clear",
+        arg: None,
+        desc: "start a new conversation",
+        auto_submit: true,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/save",
+        arg: Some("file"),
+        desc: "save the conversation to a file",
+        auto_submit: false,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/help",
+        arg: None,
+        desc: "show commands and keybindings",
+        auto_submit: true,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/exit",
+        arg: None,
+        desc: "leave the conversation",
+        auto_submit: true,
+    },
+];
+
 /// Line editing and history.
 struct Editor(crate::prompt::PromptEditor);
 
 impl Editor {
     fn new() -> Result<Self, String> {
         let history = state_dir().map(|dir| dir.join("history"));
-        Ok(Self(crate::prompt::PromptEditor::new(history)?))
+        Ok(Self(crate::prompt::PromptEditor::with_completions(
+            history,
+            SLASH_COMPLETIONS,
+        )?))
     }
 }
 
@@ -389,48 +443,92 @@ fn read_message(lines: &mut dyn Lines, initial: &str) -> Input {
     }
 }
 
-/// Loads a model and says what is happening, since a large one takes a while.
+/// Loads a model behind a live spinner so slow loads give immediate feedback.
 fn load_announced(
     path: &Path,
     cli: &RunArgs,
     cfg: &config::Config,
     seed: i64,
-) -> Result<Loaded, Box<dyn std::error::Error>> {
-    style::notice(&format!("loading {}…", crate::catalog::model_name(path)));
-    turn::load(path, cli, cfg, seed)
+) -> Result<(Loaded, std::time::Duration), Box<dyn std::error::Error>> {
+    let spinner = style::Spinner::start(format!("loading {}", crate::catalog::model_name(path)));
+    let loaded = turn::load(path, cli, cfg, seed)?;
+    let elapsed = spinner.finish();
+    Ok((loaded, elapsed))
 }
 
-/// The one-line banner: model, backend, context, optional SpeCache/tools, and help hint.
+fn active_tool_summary(agent: &AgentConfig) -> Option<String> {
+    if !agent.enabled() {
+        return None;
+    }
+    let mut tool_summary = agent.tools.summary();
+    if let Some(mcp) = &agent.mcp {
+        let mcp_summary = mcp.summary();
+        if !mcp_summary.is_empty() {
+            if !tool_summary.is_empty() {
+                tool_summary.push_str(", ");
+            }
+            tool_summary.push_str(&mcp_summary);
+        }
+    }
+    Some(tool_summary)
+}
+
+/// The one-line plain banner: model, backend, context, optional SpeCache/tools, and help hint.
 fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
     let specache = loaded
         .specache
         .map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
-    if agent.enabled() {
-        let mut tool_summary = agent.tools.summary();
-        if let Some(mcp) = &agent.mcp {
-            let mcp_summary = mcp.summary();
-            if !mcp_summary.is_empty() {
-                if !tool_summary.is_empty() {
-                    tool_summary.push_str(", ");
-                }
-                tool_summary.push_str(&mcp_summary);
-            }
-        }
-        format!(
+    match active_tool_summary(agent) {
+        Some(tool_summary) => format!(
             "{} · {} · ctx {}{specache} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
             tool_summary
-        )
-    } else {
-        format!(
+        ),
+        None => format!(
             "{} · {} · ctx {}{specache} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit()
-        )
+        ),
     }
+}
+
+fn render_banner(
+    loaded: &Loaded,
+    agent: &AgentConfig,
+    load_elapsed: Option<std::time::Duration>,
+    colour: bool,
+) -> String {
+    if !colour {
+        return banner(loaded, agent);
+    }
+    let name = crate::text::sanitize_terminal(&loaded.name, false);
+    let backend_pill = match loaded.backend {
+        "cuda" => "\x1b[32mcuda\x1b[0m".to_string(),
+        "vulkan" => "\x1b[35mvulkan\x1b[0m".to_string(),
+        "cpu" => "\x1b[33mcpu\x1b[0m".to_string(),
+        other => format!("\x1b[36m{other}\x1b[0m"),
+    };
+    let elapsed = load_elapsed
+        .filter(|d| *d >= std::time::Duration::from_millis(100))
+        .map(|d| format!(" · loaded in {}", crate::human::duration(d.as_secs_f64())))
+        .unwrap_or_default();
+    let line1 = format!(
+        "\x1b[2m╭─ \x1b[0m\x1b[1m{name}\x1b[0m  {backend_pill}  \x1b[2mctx {}{elapsed}\x1b[0m",
+        loaded.turns.context_limit()
+    );
+    let mut extras = Vec::new();
+    if let Some(sc) = loaded.specache {
+        extras.push(format!("\x1b[36m{}\x1b[0m", sc.banner_label()));
+    }
+    if let Some(tools) = active_tool_summary(agent) {
+        extras.push(format!("\x1b[2mtools:\x1b[0m {tools}"));
+    }
+    extras.push("\x1b[2m/model switch · /help commands\x1b[0m".to_string());
+    let line2 = format!("\x1b[2m╰─ \x1b[0m{}", extras.join("\x1b[2m · \x1b[0m"));
+    format!("{line1}\n{line2}")
 }
 
 /// A conversation with `model` until `/exit`, Ctrl-D or Ctrl-C twice.
@@ -540,6 +638,54 @@ fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
     line
 }
 
+fn render_prompt_header(clock: &str, last: Option<&LastReply>, colour: bool) -> String {
+    if !colour {
+        return prompt_header(clock, last);
+    }
+    let Some(last) = last else {
+        return format!("\x1b[2m[{clock}]\x1b[0m");
+    };
+    let mut line = format!(
+        "\x1b[2m[{clock}]\x1b[0m  prefill \x1b[1m{}\x1b[0m \x1b[2m·\x1b[0m gen \x1b[1m{}\x1b[0m",
+        crate::human::rate(last.prompt_tps),
+        crate::human::rate(last.gen_tps),
+    );
+    if last.context_limit > 0 {
+        let (bar, pct) = style::context_bar(last.context, last.context_limit, 10);
+        let bar_colour = if pct > 90 {
+            "\x1b[31m"
+        } else if pct >= 70 {
+            "\x1b[33m"
+        } else {
+            "\x1b[32m"
+        };
+        line.push_str(&format!(
+            " \x1b[2m·\x1b[0m ctx {}/{} {bar_colour}[{bar} {pct}%]\x1b[0m",
+            last.context, last.context_limit
+        ));
+    } else {
+        line.push_str(&format!(" \x1b[2m·\x1b[0m ctx {}", last.context));
+    }
+    if last.spec_rounds > 0 {
+        let mean = (last.spec_rounds + last.spec_accepted) as f64 / last.spec_rounds as f64;
+        let rate = if last.spec_drafted > 0 {
+            100.0 * last.spec_accepted as f64 / last.spec_drafted as f64
+        } else {
+            0.0
+        };
+        line.push_str(&format!(
+            " \x1b[2m·\x1b[0m \x1b[36mspec {mean:.2} tok/step ({rate:.1}%)\x1b[0m"
+        ));
+    }
+    if last.stop != "eos" {
+        line.push_str(&format!(
+            " \x1b[2m·\x1b[0m \x1b[33mstopped: {}\x1b[0m",
+            last.stop
+        ));
+    }
+    line
+}
+
 /// The local time as `HH:MM:SS`.
 #[cfg(unix)]
 fn local_clock() -> String {
@@ -579,14 +725,40 @@ pub fn converse(
     media: MediaInput,
     agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let loaded = load_announced(model, cli, cfg, seed)?;
-    converse_loaded(lines, loaded, cli, cfg, seed, start, media, agent)
+    let (loaded, elapsed) = load_announced(model, cli, cfg, seed)?;
+    converse_loaded_timed(
+        lines,
+        loaded,
+        Some(elapsed),
+        cli,
+        cfg,
+        seed,
+        start,
+        media,
+        agent,
+    )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn converse_loaded(
     lines: &mut dyn Lines,
     loaded: Loaded,
+    cli: &RunArgs,
+    cfg: &config::Config,
+    seed: i64,
+    start: (Option<PathBuf>, Vec<Message>),
+    media: MediaInput,
+    agent: AgentConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    converse_loaded_timed(lines, loaded, None, cli, cfg, seed, start, media, agent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn converse_loaded_timed(
+    lines: &mut dyn Lines,
+    loaded: Loaded,
+    load_elapsed: Option<std::time::Duration>,
     cli: &RunArgs,
     cfg: &config::Config,
     seed: i64,
@@ -603,7 +775,11 @@ fn converse_loaded(
     if file.is_none() {
         file = new_chat_path(&current(&loaded));
     }
-    style::notice(&banner(loaded.as_ref().expect("loaded"), &agent));
+    let active_loaded = loaded.as_ref().expect("loaded");
+    style::styled_notice(
+        &render_banner(active_loaded, &agent, load_elapsed, true),
+        &render_banner(active_loaded, &agent, load_elapsed, false),
+    );
     let turns = messages
         .iter()
         .filter(|m| m.role.eq_ignore_ascii_case("user"))
@@ -636,7 +812,11 @@ fn converse_loaded(
                 .join(" ");
         }
         if show_header {
-            style::notice(&prompt_header(&local_clock(), last.as_ref()));
+            let clock = local_clock();
+            style::styled_notice(
+                &render_prompt_header(&clock, last.as_ref(), true),
+                &render_prompt_header(&clock, last.as_ref(), false),
+            );
             show_header = false;
         }
         let line = match keys::pop_queued() {
@@ -768,6 +948,7 @@ fn converse_loaded(
                         default_model: cfg.default_model.as_deref(),
                         allow_all: false,
                         context: crate::fit::picker_context(cli.max_context),
+                        exclude_drafters: true,
                     };
                     let chosen = paths::resolve_models(&lookup, Some(&mut paths::Terminal));
                     match chosen {
@@ -776,8 +957,11 @@ fn converse_loaded(
                             // not fit at once.
                             let previous = loaded.take().map(|l| l.path);
                             match load_announced(&paths[0], cli, cfg, seed) {
-                                Ok(next) => {
-                                    style::notice(&banner(&next, &agent));
+                                Ok((next, elapsed)) => {
+                                    style::styled_notice(
+                                        &render_banner(&next, &agent, Some(elapsed), true),
+                                        &render_banner(&next, &agent, Some(elapsed), false),
+                                    );
                                     loaded = Some(next);
                                     last = None;
                                     show_header = true;
@@ -785,12 +969,21 @@ fn converse_loaded(
                                 Err(err) => {
                                     style::warning(&format!("could not load it: {err}"));
                                     if let Some(previous) = previous {
-                                        loaded = Some(load_announced(&previous, cli, cfg, seed)?);
+                                        let (prev_loaded, _) =
+                                            load_announced(&previous, cli, cfg, seed)?;
+                                        loaded = Some(prev_loaded);
                                     }
                                 }
                             }
                         }
-                        Err(err) => style::warning(&err.to_string()),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg == "no model chosen" {
+                                style::notice("kept current model");
+                            } else {
+                                style::warning(&msg);
+                            }
+                        }
                     }
                 }
                 Command::Retry => {
@@ -1196,6 +1389,67 @@ mod tests {
     fn lock_chat_keys() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn slash_completions_all_parse_as_known_commands() {
+        for item in SLASH_COMPLETIONS {
+            let parsed = parse_command(item.cmd);
+            assert!(
+                !matches!(parsed, None | Some(Command::Unknown(_))),
+                "unrecognised slash completion: {}",
+                item.cmd
+            );
+        }
+    }
+
+    #[test]
+    fn styled_banner_and_prompt_header_format_context_thresholds() {
+        let (loaded, _) = crate::agent::tests::mock_loaded_steps(vec![]);
+        let agent = AgentConfig {
+            tools: ToolSet::none(),
+            workdir: std::env::temp_dir(),
+            max_turns: 4,
+            confirm: false,
+            mcp: None,
+        };
+        let plain = render_banner(
+            &loaded,
+            &agent,
+            Some(std::time::Duration::from_secs(2)),
+            false,
+        );
+        assert_eq!(plain, banner(&loaded, &agent));
+        let styled = render_banner(
+            &loaded,
+            &agent,
+            Some(std::time::Duration::from_secs(2)),
+            true,
+        );
+        assert!(styled.contains("╭─"), "{styled}");
+        assert!(styled.contains("╰─"), "{styled}");
+        assert!(styled.contains("loaded in 2s"), "{styled}");
+
+        let mut last = LastReply {
+            prompt_tps: 100.0,
+            gen_tps: 20.0,
+            context: 500,
+            context_limit: 1000,
+            stop: "eos",
+            spec_rounds: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
+        };
+        let ok = render_prompt_header("10:00:00", Some(&last), true);
+        assert!(ok.contains("\x1b[32m[█████░░░░░ 50%]"), "{ok}");
+
+        last.context = 800;
+        let warn = render_prompt_header("10:00:00", Some(&last), true);
+        assert!(warn.contains("\x1b[33m[████████░░ 80%]"), "{warn}");
+
+        last.context = 950;
+        let high = render_prompt_header("10:00:00", Some(&last), true);
+        assert!(high.contains("\x1b[31m[██████████ 95%]"), "{high}");
     }
 
     #[test]

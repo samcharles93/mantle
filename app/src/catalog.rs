@@ -84,12 +84,20 @@ fn clean_metadata(value: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+fn is_commit_hash(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn family_from_model_info(info: &mcf::ModelInfo) -> Option<String> {
-    if !info.model_name.is_empty() {
-        return clean_metadata(&info.model_name);
-    }
-    if !info.base_model.is_empty() {
-        return clean_metadata(&info.base_model);
+    // Older packs of Hugging Face cache snapshots recorded the commit SHA as
+    // model_name; skip 40-char hex hashes so callers fall back to base_model
+    // or the container filename.
+    for candidate in [&info.model_name, &info.base_model] {
+        if let Some(clean) = clean_metadata(candidate)
+            && !is_commit_hash(&clean)
+        {
+            return Some(clean);
+        }
     }
     None
 }
@@ -529,6 +537,21 @@ pub fn family_rows(groups: &[Vec<ModelInfo>]) -> Vec<String> {
         .collect()
 }
 
+/// Relative path display for a model file against an optional base directory,
+/// normalised with `/` separators and sanitised for terminal output.
+pub fn relative_display(path: &Path, base: Option<&Path>) -> String {
+    let raw = match base.and_then(|dir| path.strip_prefix(dir).ok()) {
+        Some(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+        _ => path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let normalised = raw.replace('\\', "/");
+    crate::text::sanitize_terminal(&normalised, false).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +902,30 @@ mod tests {
             declared_drafter_arch(&file),
             Some(mcf::DrafterArch::DSpine2)
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_hash_model_name_falls_back_to_filename() {
+        let dir = std::env::temp_dir().join(format!("mantle-catalog-sha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let path = dir.join("granite-4.0-350M.mcf");
+        let mi = mcf::encode_model_info(&mcf::ModelInfo {
+            model_name: "bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2".into(),
+            ..mcf::ModelInfo::default()
+        })
+        .expect("encode model_info");
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&path).expect("create")).expect("writer");
+        writer
+            .write_section(SectionType::MODEL_INFO, 1, &mi)
+            .expect("model_info");
+        writer.finalise().expect("finalise");
+
+        assert_eq!(model_name(&path), "granite-4.0-350M");
+        assert_eq!(describe(&path).family, "granite-4.0-350M");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

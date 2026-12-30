@@ -3,11 +3,14 @@
 //! `show` prints one model's metadata; `list-models` prints one row per model
 //! in a directory. Neither reads the weights.
 
+use std::fmt::Write as _;
+use std::path::Path;
+
 use clap::Args;
 use mcf::{File, SectionType};
 
 use crate::catalog;
-use crate::inspect::Exit;
+use crate::inspect::{Exit, HfConfigSummary};
 use crate::paths::{Usage, discover_mcf_models, format_model_size, models_dir, resolve_model_arg};
 
 /// Arguments for `mantle show`.
@@ -38,6 +41,10 @@ pub struct ListModelsArgs {
     /// Directory containing .mcf models
     #[arg(long = "models-path", alias = "path")]
     pub models_path: Option<String>,
+
+    /// Filter models by name, quantisation, architecture or capability
+    #[arg(short = 'f', long = "filter")]
+    pub filter: Option<String>,
 }
 
 /// `mantle show`.
@@ -49,51 +56,169 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
         .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();
     let (info, cfg) = catalog::describe_open(&path, &file, &cfg_bytes);
+    let quant = catalog::quant_method(&file);
+    let cfg_file = crate::config::load_config();
+    let context = cfg_file
+        .max_context
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(crate::fit::MIN_FITTED_CONTEXT);
+    let available = catalog::available_memory();
+    print!(
+        "{}",
+        render_show(
+            &path,
+            &info,
+            &cfg,
+            !cfg_bytes.is_empty(),
+            quant.as_deref(),
+            context,
+            available,
+            crate::style::stdout_styled(),
+        )
+    );
+    Ok(())
+}
 
-    println!(
-        "Model: {}",
-        crate::text::sanitize_terminal(&info.name, false)
-    );
-    println!(
-        "Path:  {}",
-        crate::text::sanitize_terminal(&path.display().to_string(), false)
-    );
-    println!("Size:  {}", format_model_size(info.size));
-    let caps = catalog::capabilities(&info);
-    if !caps.is_empty() {
-        println!("Can:   {caps}");
+fn format_cap_tags(info: &catalog::ModelInfo, colour: bool) -> Vec<String> {
+    let mut tags = Vec::new();
+    let push_tag = |tags: &mut Vec<String>, label: &str, code: &str| {
+        if colour {
+            tags.push(format!("\x1b[{code}m{label}\x1b[0m"));
+        } else {
+            tags.push(label.to_string());
+        }
+    };
+    if info.is_drafter {
+        push_tag(&mut tags, "drafter", "33");
+    }
+    if info.thinks {
+        push_tag(&mut tags, "thinks", "35");
+    }
+    if info.vision {
+        push_tag(&mut tags, "vision", "34");
+    }
+    if info.audio {
+        push_tag(&mut tags, "audio", "36");
+    }
+    tags
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_show(
+    path: &Path,
+    info: &catalog::ModelInfo,
+    cfg: &HfConfigSummary,
+    has_cfg: bool,
+    quant: Option<&str>,
+    context: usize,
+    available: Option<u64>,
+    colour: bool,
+) -> String {
+    let mut out = String::new();
+    let name = crate::text::sanitize_terminal(&info.name, false);
+    let path_display = path.display().to_string();
+    let path_str = crate::text::sanitize_terminal(&path_display, false);
+    let label = |text: &str| {
+        if colour {
+            format!("\x1b[2m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    };
+    let section = |out: &mut String, title: &str| {
+        if colour {
+            let _ = writeln!(out, "\n\x1b[1;36m{title}\x1b[0m");
+        } else {
+            let _ = writeln!(out, "\n{title}");
+        }
+    };
+
+    if colour {
+        let tags = format_cap_tags(info, true);
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", tags.join(" \x1b[2m·\x1b[0m "))
+        };
+        let _ = writeln!(out, "\x1b[1m{name}\x1b[0m{suffix}");
+        let _ = writeln!(out, "{}  {path_str}", label("Path: "));
+        let _ = writeln!(out, "{}  {}", label("Size: "), format_model_size(info.size));
+    } else {
+        let _ = writeln!(out, "Model: {name}");
+        let _ = writeln!(out, "Path:  {path_str}");
+        let _ = writeln!(out, "Size:  {}", format_model_size(info.size));
+        let caps = catalog::capabilities(info);
+        if !caps.is_empty() {
+            let _ = writeln!(out, "Can:   {caps}");
+        }
     }
 
-    if !cfg_bytes.is_empty() {
-        println!("\nArchitecture");
-        println!(
-            "  Type:         {}",
-            crate::text::sanitize_terminal(&cfg.model_type, false)
-        );
+    if has_cfg {
+        section(&mut out, "Architecture");
+        let model_type = crate::text::sanitize_terminal(&cfg.model_type, false);
+        let _ = writeln!(out, "  {}  {model_type}", label("Type:       "));
         if !cfg.architectures.is_empty() {
             let classes: Vec<_> = cfg
                 .architectures
                 .iter()
                 .map(|a| crate::text::sanitize_terminal(a, false))
                 .collect();
-            println!("  Classes:      {}", classes.join(", "));
+            let _ = writeln!(out, "  {}  {}", label("Classes:    "), classes.join(", "));
         }
-        println!("\nParameters");
-        println!("  Layers:       {}", cfg.num_layers);
-        println!("  Hidden Size:  {}", cfg.hidden_size);
-        println!(
-            "  Attention:    {} heads / {} KV heads",
-            cfg.head_count, cfg.kv_heads
+        section(&mut out, "Parameters");
+        let _ = writeln!(out, "  {}  {}", label("Layers:     "), cfg.num_layers);
+        let _ = writeln!(out, "  {}  {}", label("Hidden Size:"), cfg.hidden_size);
+        let _ = writeln!(
+            out,
+            "  {}  {} heads / {} KV heads",
+            label("Attention:  "),
+            cfg.head_count,
+            cfg.kv_heads
         );
-        println!("  Context:      {} tokens", cfg.max_position);
-        println!("  Vocabulary:   {} tokens", cfg.vocab_size);
+        let _ = writeln!(
+            out,
+            "  {}  {} tokens",
+            label("Context:    "),
+            cfg.max_position
+        );
+        let _ = writeln!(
+            out,
+            "  {}  {} tokens",
+            label("Vocabulary: "),
+            cfg.vocab_size
+        );
     }
 
-    if let Some(method) = catalog::quant_method(&file) {
-        println!("\nQuantization");
-        println!("  Method:       {method}");
+    if let Some(method) = quant {
+        let clean = crate::text::sanitize_terminal(method, false);
+        section(&mut out, "Quantisation");
+        if colour {
+            let _ = writeln!(out, "  {}  \x1b[36m{clean}\x1b[0m", label("Method:     "));
+        } else {
+            let _ = writeln!(out, "  {}  {clean}", label("Method:     "));
+        }
     }
-    Ok(())
+
+    if available.is_some() {
+        let needed = info.memory_needed(context);
+        let fit = catalog::fit_label(info, context, available);
+        let fit_styled = if !colour {
+            fit
+        } else if fit.starts_with('✓') {
+            format!("\x1b[32m{fit}\x1b[0m")
+        } else {
+            format!("\x1b[31m{fit}\x1b[0m")
+        };
+        section(&mut out, "Memory");
+        let _ = writeln!(
+            out,
+            "  {}  {} at {} ctx ({fit_styled})",
+            label("Estimate:   "),
+            format_model_size(needed),
+            crate::human::count(context),
+        );
+    }
+    out
 }
 
 /// `mantle list-models`: each family, then its variants with size,
@@ -112,67 +237,242 @@ pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::erro
         eprintln!("no models in {}", dir.display());
         return Ok(());
     }
+    let total_files = files.len();
     let context = cfg
         .max_context
         .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(4096);
-    let infos: Vec<catalog::ModelInfo> = files.iter().map(|p| catalog::describe(p)).collect();
+        .unwrap_or(crate::fit::MIN_FITTED_CONTEXT);
+    let mut infos: Vec<catalog::ModelInfo> = files.iter().map(|p| catalog::describe(p)).collect();
+    if let Some(query) = args
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        infos.retain(|info| crate::picker::model_matches_query(info, Some(&dir), query).is_some());
+        if infos.is_empty() {
+            eprintln!("no models matching {query} in {}", dir.display());
+            return Ok(());
+        }
+    }
+    let matched_count = infos.len();
     let groups = catalog::families(infos);
+    let available = catalog::available_memory();
+    let colour = crate::style::stdout_styled();
     print!(
         "{}",
-        render_families(
+        render_families_styled(
             &groups,
             context,
-            catalog::available_memory(),
-            cfg.default_model.as_deref()
+            available,
+            cfg.default_model.as_deref(),
+            colour,
         )
     );
-    println!(
-        "\n{} models in {} families in {}",
-        files.len(),
-        groups.len(),
-        dir.display()
-    );
+    if colour {
+        let count_text = if matched_count == total_files {
+            format!("{matched_count} models")
+        } else {
+            format!("{matched_count}/{total_files} models")
+        };
+        let free_note = available
+            .map(|mem| format!(" · {} free", format_model_size(mem)))
+            .unwrap_or_default();
+        println!(
+            "\n\x1b[2m{count_text} in {} families · ctx {}{free_note} · {}\x1b[0m",
+            groups.len(),
+            crate::human::count(context),
+            dir.display(),
+        );
+    } else {
+        println!(
+            "\n{matched_count} models in {} families in {}",
+            groups.len(),
+            dir.display()
+        );
+    }
     Ok(())
 }
 
 /// The `ls` listing: a family line with what the models can do, then one
 /// indented line per variant. `*` marks the default model.
+#[cfg(test)]
 fn render_families(
     groups: &[Vec<catalog::ModelInfo>],
     context: usize,
     available: Option<u64>,
     default_model: Option<&str>,
 ) -> String {
+    render_families_styled(groups, context, available, default_model, false)
+}
+
+pub(crate) fn render_families_styled(
+    groups: &[Vec<catalog::ModelInfo>],
+    context: usize,
+    available: Option<u64>,
+    default_model: Option<&str>,
+    colour: bool,
+) -> String {
+    if !colour {
+        let mut out = String::new();
+        for group in groups {
+            let head = &group[0];
+            let mut about = vec![head.arch.clone()];
+            if head.max_context > 0 {
+                about.push(format!(
+                    "{} ctx",
+                    crate::human::count(head.max_context as usize)
+                ));
+            }
+            let caps = catalog::capabilities(head);
+            if !caps.is_empty() {
+                about.push(caps);
+            }
+            about.retain(|part| !part.is_empty());
+            out.push_str(format!("{}  {}", head.family, about.join(" · ")).trim_end());
+            out.push('\n');
+            for (variant, row) in group
+                .iter()
+                .zip(catalog::variant_rows(group, context, available))
+            {
+                let mark = match default_model {
+                    Some(name) if name.eq_ignore_ascii_case(&variant.name) => "*",
+                    _ => " ",
+                };
+                out.push_str(&format!("  {mark} {row}\n"));
+            }
+        }
+        return out;
+    }
+
+    let name_w = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|v| {
+            crate::text::sanitize_terminal(&v.name, false)
+                .chars()
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    let quant_w = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|v| {
+            crate::text::sanitize_terminal(&v.quant, false)
+                .chars()
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+
+    let runnable: Vec<&Vec<catalog::ModelInfo>> = groups
+        .iter()
+        .filter(|g| !g.iter().all(|v| v.is_drafter))
+        .collect();
+    let drafters: Vec<&Vec<catalog::ModelInfo>> = groups
+        .iter()
+        .filter(|g| g.iter().all(|v| v.is_drafter))
+        .collect();
+
     let mut out = String::new();
-    for group in groups {
-        let head = &group[0];
-        let mut about = vec![head.arch.clone()];
-        if head.max_context > 0 {
-            about.push(format!(
-                "{} ctx",
-                crate::human::count(head.max_context as usize)
-            ));
+    for group in &runnable {
+        append_styled_family(
+            &mut out,
+            group,
+            context,
+            available,
+            default_model,
+            name_w,
+            quant_w,
+        );
+    }
+    if !drafters.is_empty() {
+        if !runnable.is_empty() {
+            out.push('\n');
         }
-        let caps = catalog::capabilities(head);
-        if !caps.is_empty() {
-            about.push(caps);
-        }
-        about.retain(|part| !part.is_empty());
-        out.push_str(format!("{}  {}", head.family, about.join(" · ")).trim_end());
-        out.push('\n');
-        for (variant, row) in group
-            .iter()
-            .zip(catalog::variant_rows(group, context, available))
-        {
-            let mark = match default_model {
-                Some(name) if name.eq_ignore_ascii_case(&variant.name) => "*",
-                _ => " ",
-            };
-            out.push_str(&format!("  {mark} {row}\n"));
+        out.push_str("\x1b[1;33mDrafters\x1b[0m\n");
+        for group in &drafters {
+            append_styled_family(
+                &mut out,
+                group,
+                context,
+                available,
+                default_model,
+                name_w,
+                quant_w,
+            );
         }
     }
     out
+}
+
+fn append_styled_family(
+    out: &mut String,
+    group: &[catalog::ModelInfo],
+    context: usize,
+    available: Option<u64>,
+    default_model: Option<&str>,
+    name_w: usize,
+    quant_w: usize,
+) {
+    let head = &group[0];
+    let family = crate::text::sanitize_terminal(&head.family, false);
+    let mut about: Vec<String> = Vec::new();
+    if !head.arch.is_empty() {
+        about.push(format!(
+            "\x1b[2m{}\x1b[0m",
+            crate::text::sanitize_terminal(&head.arch, false)
+        ));
+    }
+    if head.max_context > 0 {
+        about.push(format!(
+            "\x1b[2m{} ctx\x1b[0m",
+            crate::human::count(head.max_context as usize)
+        ));
+    }
+    about.extend(format_cap_tags(head, true));
+
+    if about.is_empty() {
+        let _ = writeln!(out, "\x1b[1m{family}\x1b[0m");
+    } else {
+        let sep = "\x1b[2m · \x1b[0m";
+        let _ = writeln!(out, "\x1b[1m{family}\x1b[0m  {}", about.join(sep));
+    }
+
+    let last = group.len().saturating_sub(1);
+    for (idx, variant) in group.iter().enumerate() {
+        let branch = if idx == last { "└─" } else { "├─" };
+        let is_default = default_model.is_some_and(|name| name.eq_ignore_ascii_case(&variant.name));
+        let star = if is_default {
+            "\x1b[1;33m★\x1b[0m"
+        } else {
+            " "
+        };
+        let v_name = crate::text::sanitize_terminal(&variant.name, false);
+        let name_pad = name_w.saturating_sub(v_name.chars().count());
+        let name_fmt = if is_default {
+            format!("\x1b[1m{v_name}\x1b[0m{}", " ".repeat(name_pad))
+        } else {
+            format!("{v_name}{}", " ".repeat(name_pad))
+        };
+        let size = format!("{:>8}", format_model_size(variant.size));
+        let v_quant = crate::text::sanitize_terminal(&variant.quant, false);
+        let quant_pad = quant_w.saturating_sub(v_quant.chars().count());
+        let quant_fmt = format!("\x1b[36m{v_quant}\x1b[0m{}", " ".repeat(quant_pad));
+        let fit = catalog::fit_label(variant, context, available);
+        let fit_fmt = if fit.is_empty() {
+            String::new()
+        } else if fit.starts_with('✓') {
+            format!("  \x1b[32m{fit}\x1b[0m")
+        } else {
+            format!("  \x1b[31m{fit}\x1b[0m")
+        };
+        let _ = writeln!(
+            out,
+            "  \x1b[2m{branch}\x1b[0m {star} {name_fmt}  {size}  {quant_fmt}{fit_fmt}"
+        );
+    }
 }
 
 /// `mantle version`.
@@ -272,5 +572,67 @@ mod tests {
         assert_eq!(info.family, "Qwen3-0.6B");
         assert_eq!(info.quant, "k4");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn styled_listing_aligns_columns_and_separates_drafters() {
+        let mut drafter = variant("d-draft", "d-draft", "bf16", 200 << 20);
+        drafter.is_drafter = true;
+        drafter.thinks = false;
+        let models = [
+            variant("g", "g", "full", 3 << 30),
+            variant("g.k4", "g", "k4", 1 << 30),
+            drafter,
+        ];
+        let groups = catalog::families(models.into());
+        let styled = render_families_styled(&groups, 4096, Some(2 << 30), Some("g.k4"), true);
+        assert!(styled.contains("├─"), "{styled}");
+        assert!(styled.contains("└─"), "{styled}");
+        assert!(styled.contains("★"), "{styled}");
+        assert!(styled.contains("Drafters"), "{styled}");
+        assert!(styled.contains("drafter"), "{styled}");
+    }
+
+    #[test]
+    fn render_show_formats_plain_and_styled_with_memory_fit() {
+        let info = variant("g.k4", "g", "k4", 1 << 30);
+        let cfg = HfConfigSummary {
+            model_type: "granite".into(),
+            architectures: vec!["GraniteForCausalLM".into()],
+            num_layers: 32,
+            hidden_size: 2048,
+            head_count: 32,
+            kv_heads: 8,
+            max_position: 131_072,
+            vocab_size: 49_152,
+            ..HfConfigSummary::default()
+        };
+        let plain = render_show(
+            Path::new("/m/g.k4.mcf"),
+            &info,
+            &cfg,
+            true,
+            Some("k4"),
+            4096,
+            Some(2 << 30),
+            false,
+        );
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("Model: g.k4"));
+        assert!(plain.contains("Quantisation"));
+        assert!(plain.contains("✓ fits"));
+
+        let styled = render_show(
+            Path::new("/m/g.k4.mcf"),
+            &info,
+            &cfg,
+            true,
+            Some("k4"),
+            4096,
+            Some(2 << 30),
+            true,
+        );
+        assert!(styled.contains("\x1b[1mg.k4\x1b[0m"));
+        assert!(styled.contains("\x1b[32m✓ fits\x1b[0m"));
     }
 }

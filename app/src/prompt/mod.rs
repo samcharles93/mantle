@@ -1,6 +1,15 @@
 #[cfg(any(unix, test))]
 mod raw;
 
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlashCompletion {
+    pub cmd: &'static str,
+    pub arg: Option<&'static str>,
+    pub desc: &'static str,
+    pub auto_submit: bool,
+}
+
 #[cfg(unix)]
 pub(crate) use raw::PromptEditor;
 
@@ -11,6 +20,7 @@ pub(crate) use fallback::PromptEditor;
 mod fallback {
     use std::path::PathBuf;
 
+    use super::SlashCompletion;
     use crate::chat::Input;
 
     pub(crate) struct PromptEditor {
@@ -19,7 +29,15 @@ mod fallback {
     }
 
     impl PromptEditor {
+        #[allow(dead_code)]
         pub(crate) fn new(history_path: Option<PathBuf>) -> Result<Self, String> {
+            Self::with_completions(history_path, &[])
+        }
+
+        pub(crate) fn with_completions(
+            history_path: Option<PathBuf>,
+            _completions: &'static [SlashCompletion],
+        ) -> Result<Self, String> {
             let mut editor = rustyline::DefaultEditor::new().map_err(|err| err.to_string())?;
             if let Some(path) = &history_path {
                 let _ = editor.load_history(path);

@@ -6,6 +6,8 @@
 //! message. History uses rustyline's `#V2` file format so existing history
 //! files remain compatible.
 
+use super::SlashCompletion;
+
 const HISTORY_LIMIT: usize = 1000;
 const HISTORY_HEADER: &str = "#V2";
 
@@ -16,6 +18,9 @@ pub(crate) enum Key {
     Paste(String),
     Enter,
     Newline,
+    Tab,
+    BackTab,
+    Escape,
     Backspace,
     Delete,
     Left,
@@ -70,11 +75,13 @@ impl KeyParser {
         self.state == ParseState::Esc
     }
 
-    /// Aborts a lone `Esc` wait once the inter-byte timeout expires.
+    /// Aborts a lone `Esc` wait once the inter-byte timeout expires and emits
+    /// `Key::Escape`.
     #[cfg(unix)]
-    pub(crate) fn finish_esc(&mut self) {
+    pub(crate) fn finish_esc(&mut self, out: &mut Vec<Key>) {
         if self.state == ParseState::Esc {
             self.state = ParseState::Normal;
+            out.push(Key::Escape);
         }
     }
 
@@ -170,6 +177,7 @@ impl KeyParser {
             '\x1b' => self.state = ParseState::Esc,
             '\r' => out.push(Key::Enter),
             '\n' => out.push(Key::Newline),
+            '\t' => out.push(Key::Tab),
             '\x03' => out.push(Key::Interrupt),
             '\x04' => out.push(Key::Eof),
             '\x01' => out.push(Key::Home),
@@ -288,6 +296,7 @@ fn decode_csi(params: &str, final_byte: char) -> Option<Key> {
         }),
         'H' => Some(Key::Home),
         'F' => Some(Key::End),
+        'Z' => Some(Key::BackTab),
         '~' => match first {
             Some(1 | 7) => Some(Key::Home),
             Some(4 | 8) => Some(Key::End),
@@ -335,6 +344,8 @@ fn decode_codepoint(
                 Some(Key::Enter)
             }
         }
+        9 => Some(if shift { Key::BackTab } else { Key::Tab }),
+        27 if !ctrl && !alt => Some(Key::Escape),
         127 | 8 => Some(if ctrl || alt {
             Key::KillWordBack
         } else {
@@ -395,6 +406,12 @@ impl<'a> Buffer<'a> {
     #[cfg(unix)]
     pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    pub(crate) fn replace(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.cursor = self.text.len();
+        self.history_idx = None;
     }
 
     pub(crate) fn apply(&mut self, key: Key) {
@@ -462,7 +479,13 @@ impl<'a> Buffer<'a> {
             }
             Key::Up => self.move_up(),
             Key::Down => self.move_down(),
-            Key::Enter | Key::ClearScreen | Key::Interrupt | Key::Eof => {}
+            Key::Enter
+            | Key::Tab
+            | Key::BackTab
+            | Key::Escape
+            | Key::ClearScreen
+            | Key::Interrupt
+            | Key::Eof => {}
         }
     }
 
@@ -653,14 +676,80 @@ fn char_width(ch: char) -> usize {
     if ch.is_control() { 0 } else { 1 }
 }
 
-/// Formats one render frame that replaces the previous render (whose cursor
-/// was on `prev_cursor_row`) and leaves the cursor at the buffer's cursor.
-#[cfg(unix)]
-pub(crate) fn render_frame(
+/// Inline slash-command completion state while typing `/...` at the prompt.
+#[derive(Debug)]
+pub(crate) struct PopupState {
+    completions: &'static [SlashCompletion],
+    pub(crate) selected: usize,
+    pub(crate) dismissed: bool,
+}
+
+impl PopupState {
+    pub(crate) fn new(completions: &'static [SlashCompletion]) -> Self {
+        Self {
+            completions,
+            selected: 0,
+            dismissed: false,
+        }
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> Vec<&'static SlashCompletion> {
+        if self.completions.is_empty()
+            || self.dismissed
+            || text.contains('\n')
+            || !text.starts_with('/')
+            || text.chars().any(char::is_whitespace)
+        {
+            return Vec::new();
+        }
+        let needle = text.to_ascii_lowercase();
+        let mut prefix = Vec::new();
+        let mut sub = Vec::new();
+        for item in self.completions {
+            let cmd = item.cmd.to_ascii_lowercase();
+            if cmd.starts_with(&needle) {
+                prefix.push(item);
+            } else if cmd.contains(&needle) {
+                sub.push(item);
+            }
+        }
+        prefix.extend(sub);
+        prefix
+    }
+
+    pub(crate) fn move_down(&mut self, count: usize) {
+        if count > 0 {
+            self.selected = (self.selected + 1) % count;
+        }
+    }
+
+    pub(crate) fn move_up(&mut self, count: usize) {
+        if count > 0 {
+            self.selected = (self.selected + count - 1) % count;
+        }
+    }
+
+    pub(crate) fn clamp(&mut self, count: usize) {
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
+    }
+}
+
+/// Formats one render frame together with up to `rows - end_row - 2` inline
+/// slash-command completion rows underneath the prompt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frame_with_popup(
     prompt: &str,
     buf: &Buffer<'_>,
     cols: usize,
+    rows: usize,
     prev_cursor_row: usize,
+    matches: &[&SlashCompletion],
+    selected: usize,
+    colour: bool,
 ) -> (String, Layout) {
     let layout = compute_layout(prompt, buf.text(), buf.cursor, cols);
     let cont_prefix = " ".repeat(display_width(prompt));
@@ -678,8 +767,59 @@ pub(crate) fn render_frame(
         }
         out.push_str(line);
     }
-    if layout.end_row > layout.cursor_row {
-        out.push_str(&format!("\x1b[{}A", layout.end_row - layout.cursor_row));
+
+    let max_popup = rows.saturating_sub(layout.end_row + 2).min(8);
+    let shown = if matches.is_empty() || cols < 16 {
+        0
+    } else {
+        matches.len().min(max_popup)
+    };
+    let line_cap = cols.saturating_sub(1);
+    for (idx, item) in matches.iter().take(shown).enumerate() {
+        out.push_str("\r\n");
+        let is_sel = idx == selected;
+        let left_plain = match item.arg {
+            Some(arg) => format!("{} [{arg}]", item.cmd),
+            None => item.cmd.to_string(),
+        };
+        let col_w = 16usize;
+        let pad = col_w.saturating_sub(left_plain.chars().count());
+        let desc_room = line_cap.saturating_sub(2 + left_plain.chars().count() + pad + 1);
+        let desc_shown: String = item.desc.chars().take(desc_room).collect();
+        if colour {
+            let marker = if is_sel { "\x1b[36m▸\x1b[0m " } else { "  " };
+            let cmd = match (is_sel, item.arg) {
+                (true, Some(arg)) => {
+                    format!("\x1b[1;33m{}\x1b[0m \x1b[33m[{arg}]\x1b[0m", item.cmd)
+                }
+                (true, None) => format!("\x1b[1;33m{}\x1b[0m", item.cmd),
+                (false, Some(arg)) => format!("\x1b[33m{}\x1b[0m \x1b[2m[{arg}]\x1b[0m", item.cmd),
+                (false, None) => format!("\x1b[33m{}\x1b[0m", item.cmd),
+            };
+            let pad_str = " ".repeat(pad);
+            if desc_shown.is_empty() {
+                out.push_str(&format!("{marker}{cmd}"));
+            } else {
+                out.push_str(&format!(
+                    "{marker}{cmd}{pad_str} \x1b[2m{desc_shown}\x1b[0m"
+                ));
+            }
+        } else {
+            let marker = if is_sel { "▸ " } else { "  " };
+            let pad_str = " ".repeat(pad);
+            let plain = if desc_shown.is_empty() {
+                format!("{marker}{left_plain}")
+            } else {
+                format!("{marker}{left_plain}{pad_str} {desc_shown}")
+            };
+            let clamped: String = plain.chars().take(line_cap).collect();
+            out.push_str(&clamped);
+        }
+    }
+
+    let total_end_row = layout.end_row + shown;
+    if total_end_row > layout.cursor_row {
+        out.push_str(&format!("\x1b[{}A", total_end_row - layout.cursor_row));
     }
     out.push('\r');
     if layout.cursor_col > 0 {
@@ -689,14 +829,13 @@ pub(crate) fn render_frame(
 }
 
 /// Formats the escape sequence that finishes the current prompt line cleanly,
-/// moving past the bottom row of a multi-line buffer before printing a newline.
-#[cfg(unix)]
+/// moving past the bottom row of a multi-line buffer and clearing any popup.
 pub(crate) fn finish_frame(layout: Layout) -> String {
     let mut out = String::new();
     if layout.end_row > layout.cursor_row {
         out.push_str(&format!("\x1b[{}B", layout.end_row - layout.cursor_row));
     }
-    out.push_str("\r\n");
+    out.push_str("\r\n\x1b[J");
     out
 }
 
@@ -774,8 +913,8 @@ mod imp {
     use std::path::PathBuf;
 
     use super::{
-        Buffer, HISTORY_LIMIT, Key, KeyParser, Layout, finish_frame, format_history, parse_history,
-        render_frame,
+        Buffer, HISTORY_LIMIT, Key, KeyParser, Layout, PopupState, SlashCompletion, finish_frame,
+        format_history, parse_history, render_frame_with_popup,
     };
     use crate::chat::Input;
 
@@ -786,10 +925,19 @@ mod imp {
     pub(crate) struct PromptEditor {
         history: Vec<String>,
         history_path: Option<PathBuf>,
+        completions: &'static [SlashCompletion],
     }
 
     impl PromptEditor {
+        #[allow(dead_code)]
         pub(crate) fn new(history_path: Option<PathBuf>) -> Result<Self, String> {
+            Self::with_completions(history_path, &[])
+        }
+
+        pub(crate) fn with_completions(
+            history_path: Option<PathBuf>,
+            completions: &'static [SlashCompletion],
+        ) -> Result<Self, String> {
             let history = match &history_path {
                 Some(path) => match std::fs::read_to_string(path) {
                     Ok(raw) => parse_history(&raw),
@@ -800,6 +948,7 @@ mod imp {
             Ok(Self {
                 history,
                 history_path,
+                completions,
             })
         }
 
@@ -818,7 +967,15 @@ mod imp {
                 };
             }
             let mut out = stdout.lock();
-            read_tty(in_fd, out_fd, &mut out, prompt, initial, &self.history)
+            read_tty(
+                in_fd,
+                out_fd,
+                &mut out,
+                prompt,
+                initial,
+                &self.history,
+                self.completions,
+            )
         }
 
         pub(crate) fn remember(&mut self, line: &str) {
@@ -879,18 +1036,20 @@ mod imp {
         }
     }
 
-    fn terminal_cols(fd: RawFd) -> usize {
+    fn terminal_size(fd: RawFd) -> (usize, usize) {
         let mut ws = MaybeUninit::<libc::winsize>::uninit();
         // SAFETY: `TIOCGWINSZ` writes a `winsize` struct to `ws`.
         let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, ws.as_mut_ptr()) } == 0;
         if ok {
             // SAFETY: `ioctl` succeeded and initialized `ws`.
-            let cols = unsafe { ws.assume_init() }.ws_col as usize;
-            if cols > 0 {
-                return cols;
+            let ws = unsafe { ws.assume_init() };
+            let rows = usize::from(ws.ws_row);
+            let cols = usize::from(ws.ws_col);
+            if cols > 0 && rows > 0 {
+                return (rows, cols);
             }
         }
-        80
+        (24, 80)
     }
 
     fn poll_readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
@@ -922,10 +1081,21 @@ mod imp {
         prompt: &str,
         initial: &str,
         history: &[String],
+        completions: &'static [SlashCompletion],
     ) -> Input {
-        read_tty_with_ready(in_fd, out_fd, out, prompt, initial, history, || {})
+        read_tty_with_ready(
+            in_fd,
+            out_fd,
+            out,
+            prompt,
+            initial,
+            history,
+            completions,
+            || {},
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_tty_with_ready<W: Write>(
         in_fd: RawFd,
         out_fd: RawFd,
@@ -933,12 +1103,14 @@ mod imp {
         prompt: &str,
         initial: &str,
         history: &[String],
+        completions: &'static [SlashCompletion],
         on_ready: impl FnOnce(),
     ) -> Input {
         let Ok(guard) = RawModeGuard::enter(in_fd, out) else {
             return Input::End;
         };
         let mut buf = Buffer::new(history, initial);
+        let mut popup = PopupState::new(completions);
         let mut parser = KeyParser::new();
         let mut keys = Vec::new();
         let mut byte_buf = [0u8; 256];
@@ -948,58 +1120,128 @@ mod imp {
             cursor_col: 0,
         };
         let mut drawn = false;
+        let colour = crate::style::stdout_styled();
 
-        let redraw = |out: &mut W, buf: &Buffer<'_>, layout: &mut Layout, drawn: &mut bool| {
+        let redraw = |out: &mut W,
+                      buf: &Buffer<'_>,
+                      popup: &mut PopupState,
+                      layout: &mut Layout,
+                      drawn: &mut bool| {
             let prev_row = if *drawn { layout.cursor_row } else { 0 };
-            let cols = terminal_cols(out_fd);
-            let (frame, next) = render_frame(prompt, buf, cols, prev_row);
+            let (rows, cols) = terminal_size(out_fd);
+            let matches = popup.matches(buf.text());
+            popup.clamp(matches.len());
+            let (frame, next) = render_frame_with_popup(
+                prompt,
+                buf,
+                cols,
+                rows,
+                prev_row,
+                &matches,
+                popup.selected,
+                colour,
+            );
             let _ = out.write_all(frame.as_bytes());
             let _ = out.flush();
             *layout = next;
             *drawn = true;
         };
 
-        redraw(guard.out, &buf, &mut layout, &mut drawn);
+        redraw(guard.out, &buf, &mut popup, &mut layout, &mut drawn);
         on_ready();
 
         loop {
             let timeout = if parser.esc_pending() { ESC_GAP_MS } else { -1 };
             match poll_readable(in_fd, timeout) {
                 Ok(false) => {
-                    parser.finish_esc();
-                    continue;
+                    parser.finish_esc(&mut keys);
+                    if keys.is_empty() {
+                        continue;
+                    }
                 }
                 Err(_) => {
                     let _ = guard.out.write_all(finish_frame(layout).as_bytes());
                     let _ = guard.out.flush();
                     return Input::End;
                 }
-                Ok(true) => {}
-            }
-            // SAFETY: `byte_buf` is valid for its length.
-            let n = unsafe { libc::read(in_fd, byte_buf.as_mut_ptr().cast(), byte_buf.len()) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                Ok(true) => {
+                    // SAFETY: `byte_buf` is valid for its length.
+                    let n =
+                        unsafe { libc::read(in_fd, byte_buf.as_mut_ptr().cast(), byte_buf.len()) };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        let _ = guard.out.write_all(finish_frame(layout).as_bytes());
+                        let _ = guard.out.flush();
+                        return Input::End;
+                    }
+                    if n == 0 {
+                        let _ = guard.out.write_all(finish_frame(layout).as_bytes());
+                        let _ = guard.out.flush();
+                        return Input::End;
+                    }
+                    parser.feed(&byte_buf[..n as usize], &mut keys);
                 }
-                let _ = guard.out.write_all(finish_frame(layout).as_bytes());
-                let _ = guard.out.flush();
-                return Input::End;
             }
-            if n == 0 {
-                let _ = guard.out.write_all(finish_frame(layout).as_bytes());
-                let _ = guard.out.flush();
-                return Input::End;
-            }
-            parser.feed(&byte_buf[..n as usize], &mut keys);
             let mut changed = false;
             for key in keys.drain(..) {
+                let matches = popup.matches(buf.text());
+                let popup_active = !matches.is_empty();
                 match key {
                     Key::Enter => {
+                        if popup_active {
+                            popup.clamp(matches.len());
+                            let exact = completions
+                                .iter()
+                                .any(|c| c.cmd.eq_ignore_ascii_case(buf.text().trim()));
+                            if !exact {
+                                let chosen = matches[popup.selected];
+                                if chosen.auto_submit {
+                                    let _ = guard.out.write_all(finish_frame(layout).as_bytes());
+                                    let _ = guard.out.flush();
+                                    return Input::Line(chosen.cmd.to_string());
+                                }
+                                buf.replace(&format!("{} ", chosen.cmd));
+                                popup.selected = 0;
+                                changed = true;
+                                continue;
+                            }
+                        }
                         let _ = guard.out.write_all(finish_frame(layout).as_bytes());
                         let _ = guard.out.flush();
                         return Input::Line(buf.text().to_string());
+                    }
+                    Key::Tab if popup_active => {
+                        popup.clamp(matches.len());
+                        let chosen = matches[popup.selected];
+                        let fill = if chosen.arg.is_some() {
+                            format!("{} ", chosen.cmd)
+                        } else {
+                            chosen.cmd.to_string()
+                        };
+                        buf.replace(&fill);
+                        popup.selected = 0;
+                        changed = true;
+                    }
+                    Key::BackTab if popup_active => {
+                        popup.move_up(matches.len());
+                        changed = true;
+                    }
+                    Key::Up if popup_active => {
+                        popup.move_up(matches.len());
+                        changed = true;
+                    }
+                    Key::Down if popup_active => {
+                        popup.move_down(matches.len());
+                        changed = true;
+                    }
+                    Key::Escape => {
+                        if popup_active {
+                            popup.dismissed = true;
+                            changed = true;
+                        }
                     }
                     Key::Interrupt => {
                         let had_text = !buf.is_empty();
@@ -1020,13 +1262,15 @@ mod imp {
                         changed = true;
                     }
                     other => {
+                        popup.dismissed = false;
+                        popup.selected = 0;
                         buf.apply(other);
                         changed = true;
                     }
                 }
             }
             if changed {
-                redraw(guard.out, &buf, &mut layout, &mut drawn);
+                redraw(guard.out, &buf, &mut popup, &mut layout, &mut drawn);
             }
         }
     }
@@ -1162,6 +1406,7 @@ mod tests {
 
         use super::super::imp::read_tty_with_ready;
         use crate::chat::Input;
+        use crate::prompt::SlashCompletion;
 
         struct Pty {
             master: RawFd,
@@ -1224,40 +1469,84 @@ mod tests {
             let mut out = Vec::<u8>::new();
 
             // Kitty Shift-Enter joins lines into one message on Enter.
-            let r1 = read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
-                pty.send(b"first\x1b[13;2usecond\r");
-            });
+            let r1 =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
+                    pty.send(b"first\x1b[13;2usecond\r");
+                });
             assert_eq!(r1, Input::Line("first\nsecond".into()));
 
             // xterm modifyOtherKeys Shift-Enter also inserts a newline.
-            let r2 = read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
-                pty.send(b"a\x1b[27;2;13~b\r");
-            });
+            let r2 =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
+                    pty.send(b"a\x1b[27;2;13~b\r");
+                });
             assert_eq!(r2, Input::Line("a\nb".into()));
 
             // Bracketed paste preserves newlines without premature submit.
             let r_paste =
-                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
                     pty.send(b"\x1b[200~p1\r\np2\x1b[201~\r");
                 });
             assert_eq!(r_paste, Input::Line("p1\np2".into()));
 
             // Ctrl-C distinguishes non-empty vs empty buffer.
-            let r3 = read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
-                pty.send(b"draft\x03");
-            });
+            let r3 =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
+                    pty.send(b"draft\x03");
+                });
             assert_eq!(r3, Input::Interrupted { had_text: true });
 
-            let r4 = read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
-                pty.send(b"\x03");
-            });
+            let r4 =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
+                    pty.send(b"\x03");
+                });
             assert_eq!(r4, Input::Interrupted { had_text: false });
 
             // Ctrl-D on empty buffer exits.
-            let r5 = read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], || {
-                pty.send(b"\x04");
-            });
+            let r5 =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], &[], || {
+                    pty.send(b"\x04");
+                });
             assert_eq!(r5, Input::End);
+
+            // Slash-command popup completes with Tab and dismisses with Esc.
+            const CMDS: &[SlashCompletion] = &[
+                SlashCompletion {
+                    cmd: "/model",
+                    arg: Some("name"),
+                    desc: "load",
+                    auto_submit: true,
+                },
+                SlashCompletion {
+                    cmd: "/tools",
+                    arg: Some("list"),
+                    desc: "tools",
+                    auto_submit: false,
+                },
+            ];
+            let r_tab =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], CMDS, || {
+                    pty.send(b"/\x1b[B\tread\r");
+                });
+            assert_eq!(r_tab, Input::Line("/tools read".into()));
+
+            let master = pty.master;
+            let mut esc_writer = None;
+            let r_esc =
+                read_tty_with_ready(pty.slave, pty.slave, &mut out, "> ", "", &[], CMDS, || {
+                    pty.send(b"/m\x1b");
+                    esc_writer = Some(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        // SAFETY: `master` stays open until `esc_writer` is joined below.
+                        unsafe {
+                            libc::write(master, b"\r".as_ptr().cast(), 1);
+                        }
+                    }));
+                });
+            if let Some(handle) = esc_writer {
+                handle.join().expect("esc writer");
+            }
+            assert_eq!(r_esc, Input::Line("/m".into()));
 
             let _ = out.flush();
             let drawn = String::from_utf8_lossy(&out);
@@ -1265,5 +1554,88 @@ mod tests {
             assert!(drawn.contains("\x1b[<u"), "restores keyboard mode on exit");
             assert_eq!(pty.lflag(), before, "termios restored");
         }
+    }
+
+    #[test]
+    fn parser_decodes_tab_backtab_and_kitty_escape() {
+        assert_eq!(parse(b"\t"), [Key::Tab]);
+        assert_eq!(parse(b"\x1b[Z"), [Key::BackTab]);
+        assert_eq!(parse(b"\x1b[9;2u"), [Key::BackTab]);
+        assert_eq!(parse(b"\x1b[9u"), [Key::Tab]);
+        assert_eq!(parse(b"\x1b[27u"), [Key::Escape]);
+    }
+
+    #[test]
+    fn popup_state_filters_navigates_and_renders_within_terminal() {
+        const CMDS: &[SlashCompletion] = &[
+            SlashCompletion {
+                cmd: "/model",
+                arg: Some("name"),
+                desc: "load a different model",
+                auto_submit: true,
+            },
+            SlashCompletion {
+                cmd: "/tools",
+                arg: Some("list"),
+                desc: "built-in tools",
+                auto_submit: false,
+            },
+            SlashCompletion {
+                cmd: "/help",
+                arg: None,
+                desc: "show commands",
+                auto_submit: true,
+            },
+        ];
+        let mut popup = PopupState::new(CMDS);
+        assert_eq!(popup.matches("/").len(), 3);
+        assert_eq!(popup.matches("hello").len(), 0);
+        assert_eq!(popup.matches("/model ").len(), 0);
+        assert_eq!(popup.matches("/mo")[0].cmd, "/model");
+        popup.move_down(3);
+        assert_eq!(popup.selected, 1);
+        popup.move_up(3);
+        assert_eq!(popup.selected, 0);
+
+        let mut buf = Buffer::new(&[], "/");
+        let matches = popup.matches(buf.text());
+        let (frame, layout) =
+            render_frame_with_popup("> ", &buf, 60, 20, 0, &matches, popup.selected, false);
+        assert!(frame.contains("▸ /model [name]"), "{frame:?}");
+        assert!(frame.contains("\x1b[3A\r\x1b[3C"), "{frame:?}");
+        assert_eq!(finish_frame(layout), "\r\n\x1b[J");
+        buf.replace("/model");
+        assert_eq!(buf.text(), "/model");
+    }
+
+    #[test]
+    fn popup_state_clamp_bounds_selection_for_shrinking_or_empty_matches() {
+        const CMDS: &[SlashCompletion] = &[
+            SlashCompletion {
+                cmd: "/model",
+                arg: Some("name"),
+                desc: "load a different model",
+                auto_submit: true,
+            },
+            SlashCompletion {
+                cmd: "/tools",
+                arg: Some("list"),
+                desc: "built-in tools",
+                auto_submit: false,
+            },
+        ];
+        let mut popup = PopupState::new(CMDS);
+        popup.move_down(2);
+        assert_eq!(popup.selected, 1);
+
+        popup.clamp(2);
+        assert_eq!(popup.selected, 1);
+
+        popup.clamp(1);
+        assert_eq!(popup.selected, 0);
+
+        popup.selected = 3;
+        popup.clamp(0);
+        assert_eq!(popup.selected, 0);
     }
 }

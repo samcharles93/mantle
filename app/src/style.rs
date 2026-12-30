@@ -18,7 +18,8 @@
 use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::human;
 
@@ -28,6 +29,9 @@ const RESET: &str = "\x1b[0m";
 
 /// Set by `--quiet`: warnings and notices are dropped, errors still print.
 static QUIET: AtomicBool = AtomicBool::new(false);
+/// Tracks whether an erasable single-line status update is on stderr so
+/// notices clear it before printing.
+static PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Silences warnings and notices for the rest of the process.
 pub fn set_quiet(quiet: bool) {
@@ -440,6 +444,9 @@ fn emit(styled: &str, plain: &str) {
         return;
     }
     let mut stderr = std::io::stderr();
+    if PROGRESS_ACTIVE.swap(false, Ordering::SeqCst) && stderr_interactive() {
+        let _ = write!(stderr, "\r\x1b[2K");
+    }
     let line = match stderr_styled() {
         true => styled,
         false => plain,
@@ -461,28 +468,138 @@ pub fn is_interactive() -> bool {
     !quiet() && stderr_interactive()
 }
 
-/// Writes an erasable single-line status update on an interactive stderr TTY
-/// (`\r\x1b[2K...`), doing nothing under `--quiet` or when stderr is not a TTY.
-pub fn progress_line(text: &str) {
+fn write_progress(styled: &str, plain: &str) {
     if quiet() || !stderr_interactive() {
         return;
     }
+    PROGRESS_ACTIVE.store(true, Ordering::SeqCst);
     let mut err = std::io::stderr();
     let _ = match stderr_styled() {
-        true => write!(err, "\r\x1b[2K{DIM}{text}{RESET}"),
-        false => write!(err, "\r\x1b[2K{text}"),
+        true => write!(err, "\r\x1b[2K{styled}"),
+        false => write!(err, "\r\x1b[2K{plain}"),
     };
     let _ = err.flush();
 }
 
+/// Writes an erasable single-line status update on an interactive stderr TTY
+/// (`\r\x1b[2K...`), doing nothing under `--quiet` or when stderr is not a TTY.
+pub fn progress_line(text: &str) {
+    write_progress(&format!("{DIM}{text}{RESET}"), text);
+}
+
 /// Clears an in-place TTY status line previously written by [`progress_line`].
 pub fn clear_progress_line() {
+    PROGRESS_ACTIVE.store(false, Ordering::SeqCst);
     if quiet() || !stderr_interactive() {
         return;
     }
     let mut err = std::io::stderr();
     let _ = write!(err, "\r\x1b[2K");
     let _ = err.flush();
+}
+
+/// Animated braille spinner on interactive stderr, falling back to a single
+/// notice line when stderr is not a terminal.
+pub struct Spinner {
+    started: Instant,
+    state: Option<Arc<(Mutex<bool>, Condvar)>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Spinner {
+    /// Starts a spinner for `label` and clears it automatically on [`Self::finish`] or drop.
+    pub fn start(label: impl Into<String>) -> Self {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let label = label.into();
+        let started = Instant::now();
+        if quiet() {
+            return Self {
+                started,
+                state: None,
+                handle: None,
+            };
+        }
+        if !is_interactive() {
+            notice(&format!("{label}…"));
+            return Self {
+                started,
+                state: None,
+                handle: None,
+            };
+        }
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("spinner".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let tick = Duration::from_millis(80);
+                let mut idx = 0usize;
+                while !*guard {
+                    let frame = FRAMES[idx % FRAMES.len()];
+                    idx = idx.wrapping_add(1);
+                    let elapsed = started.elapsed();
+                    let suffix = if elapsed >= Duration::from_millis(300) {
+                        format!(" {}", human::duration(elapsed.as_secs_f64()))
+                    } else {
+                        String::new()
+                    };
+                    let styled = format!("  \x1b[36m{frame}{RESET} {DIM}{label}…{suffix}{RESET}");
+                    let plain = format!("  {frame} {label}…{suffix}");
+                    write_progress(&styled, &plain);
+                    let (g, _) = cvar
+                        .wait_timeout(guard, tick)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
+            })
+            .ok();
+        Self {
+            started,
+            state: handle.as_ref().map(|_| state),
+            handle,
+        }
+    }
+
+    /// Stops the spinner, clears its line, and returns the elapsed duration.
+    pub fn finish(mut self) -> Duration {
+        self.stop_inner();
+        self.started.elapsed()
+    }
+
+    fn stop_inner(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if let Some(state) = self.state.take() {
+            let (lock, cvar) = &*state;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_one();
+            }
+        }
+        let _ = handle.join();
+        clear_progress_line();
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Formats a block-character context gauge and clamped fill percentage `0..=100`.
+pub fn context_bar(used: usize, limit: usize, width: usize) -> (String, u8) {
+    if limit == 0 {
+        return ("░".repeat(width), 0);
+    }
+    let ratio = (used as f64 / limit as f64).clamp(0.0, 1.0);
+    let pct = (ratio * 100.0).round() as u8;
+    let filled = ((ratio * width as f64).round() as usize).min(width);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
+    (bar, pct)
 }
 
 /// Prints a pre-styled notice on a colour terminal, or `plain` otherwise,
@@ -887,6 +1004,16 @@ pub fn stderr_styled() -> bool {
     colour_allowed(std::io::stderr().is_terminal(), no_color(), term_dumb())
 }
 
+/// Whether text on stdout may use colour and other terminal attributes.
+pub fn stdout_styled() -> bool {
+    colour_allowed(std::io::stdout().is_terminal(), no_color(), term_dumb())
+}
+
+/// True when `TERM=dumb` is set.
+pub fn is_dumb_term() -> bool {
+    term_dumb()
+}
+
 fn no_color() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
 }
@@ -1244,5 +1371,23 @@ mod tests {
             ConfirmOutcome::Eof
         );
         unsafe { libc::close(rfd) };
+    }
+
+    #[test]
+    fn context_bar_handles_zero_partial_full_and_overflow() {
+        assert_eq!(context_bar(0, 100, 10), ("░░░░░░░░░░".into(), 0));
+        assert_eq!(context_bar(50, 100, 10), ("█████░░░░░".into(), 50));
+        assert_eq!(context_bar(100, 100, 10), ("██████████".into(), 100));
+        assert_eq!(context_bar(250, 100, 10), ("██████████".into(), 100));
+        assert_eq!(context_bar(42, 0, 8), ("░░░░░░░░".into(), 0));
+        assert_eq!(context_bar(50, 100, 0), ("".into(), 50));
+    }
+
+    #[test]
+    fn spinner_finish_and_progress_flag_clean_up() {
+        PROGRESS_ACTIVE.store(true, Ordering::SeqCst);
+        let spinner = Spinner::start("loading test");
+        let _elapsed = spinner.finish();
+        assert!(!PROGRESS_ACTIVE.load(Ordering::SeqCst));
     }
 }

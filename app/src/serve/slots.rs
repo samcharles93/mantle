@@ -2871,6 +2871,7 @@ pub(crate) fn resolve_startup_path(
         default_model: None,
         allow_all: false,
         context: 0,
+        exclude_drafters: false,
     };
     let mut paths = crate::paths::resolve_models(&lookup, None)?;
     Ok(paths.remove(0))

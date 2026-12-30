@@ -876,6 +876,26 @@ Decision:
    `.weight` is already `BF16`/`F16`/`F32` (only dequantising `e4m3 * qscale`
    if the sibling is `F8_E4M3`).
 
+## ADR-032: Interactive CLI dependencies in `mantle-app` (`ratatui`, `crossterm`)
+
+Status: accepted (2026-12-31), owner-approved.
+
+Context: replacing the numbered plain-text model menu (`Choose [1-N]:`) with
+an inline fuzzy-searchable picker and modern terminal primitives without adding
+TUI dependencies to any library or device crate.
+
+Decision: extending ADR-005, approve `ratatui` (`0.30`,
+`default-features = false`, `features = ["crossterm_0_29", "layout-cache"]`)
+and `crossterm` (`0.29`) strictly in `app/Cargo.toml`. Render inline on
+`stderr` (never alternate screen, preserving scrollback and keeping `stdout`
+pure), respect `NO_COLOR` and `TERM=dumb`, and fall back to the plain numbered
+menu whenever stdin/stdout/stderr are not all terminals or the viewport cannot
+initialise.
+
+Consequences: `scripts/check_layering.py` is unchanged; `mcf`, `kernels`, `ops`,
+`model`, `engine`, `decoding`, `tokenizer`, `audio`, `cuda`, and `vulkan` stay
+free of TUI dependencies.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

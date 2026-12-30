@@ -43,6 +43,9 @@ base64 = "0.22"
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "net", "sync", "signal", "time"] }
 futures-core = "0.3"
 arrayvec = "0.7"
+# Interactive inline model picker and cross-platform terminal UI (ADR-032).
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+crossterm = "0.29"
 
 # Terminal mode and poll for Esc stopping a reply and prompt editing.
 [target.'cfg(unix)'.dependencies]

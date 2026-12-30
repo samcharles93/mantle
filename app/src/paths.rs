@@ -9,6 +9,7 @@ use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 
 use crate::catalog::{self, Choice, Menu, ModelInfo};
+use crate::picker::{PickOutcome, PickRequest};
 
 /// `MANTLE_MODELS_DIR`: the default model directory.
 pub const MODELS_DIR_ENV: &str = "MANTLE_MODELS_DIR";
@@ -87,19 +88,120 @@ pub struct Lookup<'a> {
     pub allow_all: bool,
     /// Context length for the memory estimate in the menu.
     pub context: usize,
+    /// Hide drafter models by default in interactive pickers.
+    pub exclude_drafters: bool,
+}
+
+fn menu_pick_catalog<C: Chooser + ?Sized>(
+    chooser: &mut C,
+    req: &PickRequest<'_>,
+) -> Result<Vec<PathBuf>, String> {
+    let has_non_drafters = req.models.iter().any(|m| !m.is_drafter);
+    let filtered: Vec<ModelInfo> = req
+        .models
+        .iter()
+        .filter(|m| !req.hide_drafters || !has_non_drafters || !m.is_drafter)
+        .cloned()
+        .collect();
+    let groups = catalog::families(filtered);
+    let family_names: Vec<String> = groups.iter().map(|g| g[0].family.clone()).collect();
+    let default_family = req.default_model.and_then(|wanted| {
+        groups
+            .iter()
+            .position(|group| group.iter().any(|v| v.name.eq_ignore_ascii_case(wanted)))
+    });
+    let rows = catalog::family_rows(&groups);
+    let title = format!("Models in {}:", req.title);
+    let menu = Menu {
+        title: &title,
+        rows: &rows,
+        names: &family_names,
+        default: default_family,
+        allow_all: false,
+    };
+    let Choice::One(family) = chooser.choose(&menu)? else {
+        unreachable!("the family menu does not offer all");
+    };
+    let variants = &groups[family];
+    if variants.len() == 1 {
+        return Ok(vec![variants[0].path.clone()]);
+    }
+    let variant_req = PickRequest {
+        title: &variants[0].family,
+        base_dir: req.base_dir,
+        models: variants,
+        default_model: req.default_model,
+        allow_all: req.allow_all,
+        context: req.context,
+        available_memory: req.available_memory,
+        hide_drafters: false,
+        start_in_variants: true,
+    };
+    chooser.pick_variants(&variant_req)
+}
+
+fn menu_pick_variants<C: Chooser + ?Sized>(
+    chooser: &mut C,
+    req: &PickRequest<'_>,
+) -> Result<Vec<PathBuf>, String> {
+    let names: Vec<String> = req.models.iter().map(|v| v.name.clone()).collect();
+    let rows = catalog::variant_rows(req.models, req.context, req.available_memory);
+    let default = req.default_model.and_then(|wanted| {
+        names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(wanted))
+    });
+    let title = format!("{} has {} variants:", req.title, req.models.len());
+    let menu = Menu {
+        title: &title,
+        rows: &rows,
+        names: &names,
+        default,
+        allow_all: req.allow_all,
+    };
+    match chooser.choose(&menu)? {
+        Choice::One(i) => Ok(vec![req.models[i].path.clone()]),
+        Choice::All => Ok(req.models.iter().map(|v| v.path.clone()).collect()),
+    }
 }
 
 /// How the user is asked to choose. Tests script the answers.
 pub trait Chooser {
     fn choose(&mut self, menu: &Menu<'_>) -> Result<Choice, String>;
+
+    fn pick_catalog(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
+        menu_pick_catalog(self, req)
+    }
+
+    fn pick_variants(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
+        menu_pick_variants(self, req)
+    }
 }
 
-/// Asks on the terminal: the menu on stderr, the answer from stdin.
+/// Asks on the terminal: inline TUI picker when supported, else menu on stderr.
 pub struct Terminal;
 
 impl Chooser for Terminal {
     fn choose(&mut self, menu: &Menu<'_>) -> Result<Choice, String> {
         menu.choose(&mut std::io::stdin().lock(), &mut std::io::stderr())
+    }
+
+    fn pick_catalog(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
+        match crate::picker::run_picker(req) {
+            PickOutcome::One(path) => Ok(vec![path]),
+            PickOutcome::All(paths) => Ok(paths),
+            PickOutcome::Cancelled => Err("no model chosen".to_string()),
+            PickOutcome::Fallback => menu_pick_catalog(self, req),
+        }
+    }
+
+    fn pick_variants(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
+        match crate::picker::run_picker(req) {
+            PickOutcome::One(path) => Ok(vec![path]),
+            PickOutcome::All(paths) => Ok(paths),
+            PickOutcome::Cancelled => Err("no model chosen".to_string()),
+            PickOutcome::Fallback => menu_pick_variants(self, req),
+        }
     }
 }
 
@@ -132,6 +234,7 @@ pub fn resolve_model_arg(
         default_model: cfg.default_model.as_deref(),
         allow_all: false,
         context: 0,
+        exclude_drafters: false,
     })
 }
 
@@ -219,8 +322,8 @@ fn pick_variant(
     chooser: Option<&mut dyn Chooser>,
     asked: &str,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
     let Some(chooser) = chooser else {
+        let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
         return Err(Usage(format!(
             "{asked} matches {} models; name one of: {}",
             variants.len(),
@@ -228,24 +331,18 @@ fn pick_variant(
         ))
         .into());
     };
-    let rows = catalog::variant_rows(variants, lookup.context, catalog::available_memory());
-    let default = lookup.default_model.and_then(|wanted| {
-        names
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(wanted))
-    });
-    let title = format!("{asked} has {} variants:", variants.len());
-    let menu = Menu {
-        title: &title,
-        rows: &rows,
-        names: &names,
-        default,
+    let req = PickRequest {
+        title: asked,
+        base_dir: lookup.dir.as_deref(),
+        models: variants,
+        default_model: lookup.default_model,
         allow_all: lookup.allow_all,
+        context: lookup.context,
+        available_memory: catalog::available_memory(),
+        hide_drafters: lookup.exclude_drafters,
+        start_in_variants: true,
     };
-    match chooser.choose(&menu).map_err(Usage)? {
-        Choice::One(i) => Ok(vec![variants[i].path.clone()]),
-        Choice::All => Ok(variants.iter().map(|v| v.path.clone()).collect()),
-    }
+    chooser.pick_variants(&req).map_err(|e| Usage(e).into())
 }
 
 /// No model argument: the family menu on a terminal, else `default_model`.
@@ -279,30 +376,19 @@ fn resolve_unnamed(
         return Err(Usage(format!("no .mcf models in {}", dir.display())).into());
     }
     let infos: Vec<ModelInfo> = files.iter().map(|path| catalog::describe(path)).collect();
-    let groups = catalog::families(infos);
-    let family_names: Vec<String> = groups.iter().map(|g| g[0].family.clone()).collect();
-    let default_family = lookup.default_model.and_then(|wanted| {
-        groups
-            .iter()
-            .position(|group| group.iter().any(|v| v.name.eq_ignore_ascii_case(wanted)))
-    });
-    let rows = catalog::family_rows(&groups);
-    let title = format!("Models in {}:", dir.display());
-    let menu = Menu {
+    let title = dir.display().to_string();
+    let req = PickRequest {
         title: &title,
-        rows: &rows,
-        names: &family_names,
-        default: default_family,
-        allow_all: false,
+        base_dir: Some(dir.as_path()),
+        models: &infos,
+        default_model: lookup.default_model,
+        allow_all: lookup.allow_all,
+        context: lookup.context,
+        available_memory: catalog::available_memory(),
+        hide_drafters: lookup.exclude_drafters,
+        start_in_variants: false,
     };
-    let Choice::One(family) = chooser.choose(&menu).map_err(Usage)? else {
-        unreachable!("the family menu does not offer all");
-    };
-    let variants = &groups[family];
-    if variants.len() == 1 {
-        return Ok(vec![variants[0].path.clone()]);
-    }
-    pick_variant(variants, lookup, Some(chooser), &variants[0].family)
+    chooser.pick_catalog(&req).map_err(|e| Usage(e).into())
 }
 
 /// Maximum directory depth below `models_dir` scanned for `.mcf` files
@@ -519,6 +605,7 @@ mod tests {
             default_model: None,
             allow_all: true,
             context: 0,
+            exclude_drafters: false,
         }
     }
 

@@ -310,9 +310,32 @@ impl PackOptions {
 }
 
 /// The directory's own name; `.` resolves to the current directory's name.
+///
+/// Hugging Face Hub cache snapshots store weights under
+/// `models--<org>--<repo>/snapshots/<40-hex-sha>`; when given that snapshot
+/// directory, return `<repo>` instead of the commit hash.
 fn dir_name(path: &Path) -> Option<String> {
     let path = std::path::absolute(path).ok()?;
-    Some(path.file_name()?.to_string_lossy().into_owned())
+    let leaf = path.file_name()?.to_string_lossy().into_owned();
+    if leaf.len() == 40
+        && leaf.bytes().all(|b| b.is_ascii_hexdigit())
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            == Some("snapshots")
+        && let Some(repo_dir) = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| n.starts_with("models--"))
+        && let Some((_, repo)) = repo_dir.rsplit_once("--")
+        && !repo.is_empty()
+    {
+        return Some(repo.to_string());
+    }
+    Some(leaf)
 }
 
 /// The output path: the given one (parent directory created), or
@@ -2539,6 +2562,42 @@ mod tests {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         assert_eq!(dir_name(Path::new(".")), cwd_name);
+
+        assert_eq!(
+            dir_name(Path::new(
+                "/cache/hub/models--ibm-granite--granite-4.0-350m/snapshots/bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2"
+            ))
+            .as_deref(),
+            Some("granite-4.0-350m")
+        );
+        assert_eq!(
+            dir_name(Path::new(
+                "/cache/hub/models--Qwen--Qwen3-0.6B/snapshots/0123456789abcdef0123456789abcdef01234567"
+            ))
+            .as_deref(),
+            Some("Qwen3-0.6B")
+        );
+        assert_eq!(
+            dir_name(Path::new(
+                "/tmp/other/bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2"
+            ))
+            .as_deref(),
+            Some("bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2")
+        );
+        assert_eq!(
+            dir_name(Path::new(
+                "/cache/hub/models--Qwen--Qwen3-0.6B/snapshots/main"
+            ))
+            .as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            dir_name(Path::new(
+                "/cache/hub/models--/snapshots/0123456789abcdef0123456789abcdef01234567"
+            ))
+            .as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 
     #[test]
