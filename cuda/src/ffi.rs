@@ -4250,6 +4250,39 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaRht64RowsInPlaceF32(
+        work: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaTcEncodeUnguidedF32(
+        src: *const f32,
+        block_imp: *const f32,
+        scales: *mut u16,
+        data: *mut u8,
+        rows: i32,
+        cols: i32,
+        bits: i32,
+        group: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaTcEncodeGptqGroupF32(
+        work: *const f32,
+        u_mat: *const f32,
+        block_imp: *const f32,
+        scales: *mut u16,
+        data: *mut u8,
+        err: *mut f32,
+        rows: i32,
+        cols: i32,
+        group_idx: i32,
+        bits: i32,
+        group: i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

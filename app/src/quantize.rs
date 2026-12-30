@@ -863,6 +863,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             expert_rows: None,
             expert_calibration: "auto".to_string(),
             expert_hessian_max_bytes: None,
+            probe_experts: 16,
             tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
             tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
             tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
@@ -1130,6 +1131,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         max_clip,
         importance,
         calibration,
+        backend: args.backend,
         progress: PROGRESS,
         include_integrity: !args.no_integrity,
         tokenizer_dir: args.tokenizer_dir,
@@ -1812,6 +1814,35 @@ pub(crate) fn quantize_stacked_tensor<'a>(
     importance: Option<&'a crate::importance::ImportanceTensor>,
     calibration: Option<&'a crate::importance::Calibration>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    quantize_stacked_tensor_with_tc_cuda(
+        name,
+        source,
+        experts,
+        rows_per_expert,
+        cols,
+        method,
+        min_override,
+        max_override,
+        importance,
+        calibration,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_stacked_tensor_with_tc_cuda<'a>(
+    name: &str,
+    source: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    method: &QuantMethod,
+    min_override: Option<f32>,
+    max_override: Option<f32>,
+    importance: Option<&'a crate::importance::ImportanceTensor>,
+    calibration: Option<&'a crate::importance::Calibration>,
+    tc_cuda: Option<&mut TcCudaState>,
+) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
     validate_stacked_shape_and_importance(
         name,
         [experts, rows_per_expert, cols],
@@ -1875,15 +1906,38 @@ pub(crate) fn quantize_stacked_tensor<'a>(
         't' => {
             mcf::encode_tq_tensor_stacked(source, experts, rows_per_expert, cols, group, calibrated)
         }
-        'c' => mcf::encode_tc_tensor_stacked(
-            source,
-            experts,
-            rows_per_expert,
-            cols,
-            method.bits,
-            group,
-            calibrated,
-        ),
+        'c' => {
+            let slice_elems = rows_per_expert * cols;
+            if let Some(cuda_state) = tc_cuda
+                && let Some((dt, payload)) = cuda_state.encode_stacked_from_slices(
+                    name,
+                    experts,
+                    rows_per_expert,
+                    cols,
+                    method.bits,
+                    group,
+                    shared_factor.as_deref(),
+                    |expert, dst| {
+                        let start = expert * slice_elems;
+                        dst.copy_from_slice(&source[start..start + slice_elems]);
+                        Ok(())
+                    },
+                    &calibrated,
+                )?
+            {
+                Ok((dt, payload))
+            } else {
+                mcf::encode_tc_tensor_stacked(
+                    source,
+                    experts,
+                    rows_per_expert,
+                    cols,
+                    method.bits,
+                    group,
+                    calibrated,
+                )
+            }
+        }
         _ => {
             return Err(QuantizeError::tensor(
                 name,
@@ -1921,6 +1975,7 @@ fn quantize_stacked_native_tensor(
     max_override: Option<f32>,
     importance: Option<&crate::importance::ImportanceTensor>,
     calibration: Option<&crate::importance::Calibration>,
+    tc_cuda: Option<&mut TcCudaState>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
     let experts = shape[0] as usize;
     let rows_per_expert = shape[1] as usize;
@@ -1983,15 +2038,39 @@ fn quantize_stacked_native_tensor(
             load_slice,
             slice_cal,
         ),
-        'c' => mcf::encode_tc_tensor_stacked_from_slices(
-            experts,
-            rows_per_expert,
-            cols,
-            method.bits,
-            group,
-            load_slice,
-            slice_cal,
-        ),
+        'c' => {
+            let gpu_res = if let Some(cuda_state) = tc_cuda {
+                cuda_state.encode_stacked_from_slices(
+                    name,
+                    experts,
+                    rows_per_expert,
+                    cols,
+                    method.bits,
+                    group,
+                    shared_factor.as_deref(),
+                    &load_slice,
+                    &slice_cal,
+                )?
+            } else {
+                None
+            };
+            if let Some((dt, payload)) = gpu_res {
+                Ok((dt, payload))
+            } else {
+                if let Ok(mut guard) = extrema.lock() {
+                    *guard = (f32::INFINITY, f32::NEG_INFINITY);
+                }
+                mcf::encode_tc_tensor_stacked_from_slices(
+                    experts,
+                    rows_per_expert,
+                    cols,
+                    method.bits,
+                    group,
+                    load_slice,
+                    slice_cal,
+                )
+            }
+        }
         _ => {
             return Err(QuantizeError::tensor(
                 name,
@@ -2103,11 +2182,11 @@ pub(crate) fn tensor_info(
     tensor_info_at(index, position)
 }
 
-fn shape_as_u64(shape: &[usize]) -> Vec<u64> {
+pub(crate) fn shape_as_u64(shape: &[usize]) -> Vec<u64> {
     shape.iter().map(|dimension| *dimension as u64).collect()
 }
 
-fn num_elements_usize(shape: &[usize]) -> Result<usize, QuantizeError> {
+pub(crate) fn num_elements_usize(shape: &[usize]) -> Result<usize, QuantizeError> {
     if shape.is_empty() {
         return Ok(1);
     }
@@ -2123,7 +2202,11 @@ fn num_elements_usize(shape: &[usize]) -> Result<usize, QuantizeError> {
     Ok(count)
 }
 
-fn validate_payload(info: &TensorInfo, name: &str, data: &Section) -> Result<(), QuantizeError> {
+pub(crate) fn validate_payload(
+    info: &TensorInfo,
+    name: &str,
+    data: &Section,
+) -> Result<(), QuantizeError> {
     validate_tensor_range(info.data_off, info.data_size, data)
         .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
 
@@ -2243,6 +2326,177 @@ fn clamp_value(value: f32, minimum: f32, maximum: f32) -> f32 {
     }
 }
 
+/// Lazy CUDA encoder wrapper for `tc2`/`tc3` trellis quantisation.
+pub(crate) struct TcCudaState {
+    try_cuda: bool,
+    allow_fallback: bool,
+    #[cfg(feature = "cuda")]
+    encoder: Option<mantle_cuda::TcCudaEncoder>,
+    #[cfg(feature = "cuda")]
+    failed: bool,
+    #[cfg(feature = "cuda")]
+    logged: bool,
+}
+
+impl TcCudaState {
+    pub(crate) fn from_backend(requested: &str) -> Result<Self, QuantizeError> {
+        let (try_cuda, allow_fallback) =
+            crate::probe::resolve_backend(requested).map_err(QuantizeError::invalid)?;
+        Ok(Self {
+            try_cuda,
+            allow_fallback,
+            #[cfg(feature = "cuda")]
+            encoder: None,
+            #[cfg(feature = "cuda")]
+            failed: false,
+            #[cfg(feature = "cuda")]
+            logged: false,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn encoder_mut(&mut self) -> Result<Option<&mut mantle_cuda::TcCudaEncoder>, QuantizeError> {
+        if !self.try_cuda || self.failed {
+            return Ok(None);
+        }
+        if self.encoder.is_none() {
+            match mantle_cuda::TcCudaEncoder::new() {
+                Ok(enc) => self.encoder = Some(enc),
+                Err(err) => {
+                    if self.allow_fallback {
+                        eprintln!("quantize: tc CUDA unavailable ({err}); using CPU encoder");
+                        self.failed = true;
+                        return Ok(None);
+                    }
+                    return Err(QuantizeError::invalid(format!(
+                        "quantize: cuda init: {err}"
+                    )));
+                }
+            }
+        }
+        if !self.logged {
+            eprintln!("quantize: using CUDA encoder for tc2/tc3 tensors");
+            self.logged = true;
+        }
+        Ok(self.encoder.as_mut())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_tensor(
+        &mut self,
+        name: &str,
+        src: &[f32],
+        rows: usize,
+        cols: usize,
+        bits: u32,
+        group: u32,
+        importance: Option<&[f32]>,
+        factor: Option<&HessianFactor>,
+    ) -> Result<Option<(DType, Vec<u8>)>, QuantizeError> {
+        if factor.is_some_and(|f| f.is_act_order() || !cols.is_multiple_of(mcf::TC_BLOCK_SIZE)) {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(enc) = self.encoder_mut()? {
+                match enc.encode_tc_tensor(src, rows, cols, bits, group, importance, factor) {
+                    Ok(res) => return Ok(Some(res)),
+                    Err(err) if self.allow_fallback => {
+                        eprintln!(
+                            "quantize: {name}: tc CUDA encode failed ({err}); falling back to CPU"
+                        );
+                        self.failed = true;
+                        self.encoder = None;
+                    }
+                    Err(err) => return Err(QuantizeError::tensor(name, err.to_string())),
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (
+                self.try_cuda,
+                self.allow_fallback,
+                name,
+                src,
+                rows,
+                cols,
+                bits,
+                group,
+                importance,
+                factor,
+            );
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_stacked_from_slices<'a, L, F>(
+        &mut self,
+        name: &str,
+        experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        bits: u32,
+        group: u32,
+        shared_factor: Option<&HessianFactor>,
+        load_slice: L,
+        slice_cal: F,
+    ) -> Result<Option<(DType, Vec<u8>)>, QuantizeError>
+    where
+        L: FnMut(usize, &mut [f32]) -> mcf::Result<()>,
+        F: FnMut(usize) -> mcf::Result<mcf::SliceCalibration<'a>>,
+    {
+        if shared_factor
+            .is_some_and(|f| f.is_act_order() || !cols.is_multiple_of(mcf::TC_BLOCK_SIZE))
+        {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(enc) = self.encoder_mut()? {
+                match enc.encode_tc_stacked_from_slices(
+                    experts,
+                    rows_per_expert,
+                    cols,
+                    bits,
+                    group,
+                    shared_factor,
+                    load_slice,
+                    slice_cal,
+                ) {
+                    Ok(res) => return Ok(Some(res)),
+                    Err(err) if self.allow_fallback => {
+                        eprintln!(
+                            "quantize: {name}: tc CUDA encode failed ({err}); falling back to CPU"
+                        );
+                        self.failed = true;
+                        self.encoder = None;
+                    }
+                    Err(err) => return Err(QuantizeError::tensor(name, err.to_string())),
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (
+                self.try_cuda,
+                self.allow_fallback,
+                name,
+                experts,
+                rows_per_expert,
+                cols,
+                bits,
+                group,
+                shared_factor,
+                load_slice,
+                slice_cal,
+            );
+        }
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_tensor<'a>(
     name: &str,
@@ -2254,6 +2508,33 @@ pub(crate) fn quantize_tensor<'a>(
     max_override: Option<f32>,
     importance: Option<&[f32]>,
     factor: Option<&HessianFactor>,
+) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    quantize_tensor_with_tc_cuda(
+        name,
+        source,
+        rows,
+        cols,
+        method,
+        min_override,
+        max_override,
+        importance,
+        factor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_tensor_with_tc_cuda<'a>(
+    name: &str,
+    source: impl Into<Cow<'a, [f32]>>,
+    rows: usize,
+    cols: usize,
+    method: &QuantMethod,
+    min_override: Option<f32>,
+    max_override: Option<f32>,
+    importance: Option<&[f32]>,
+    factor: Option<&HessianFactor>,
+    tc_cuda: Option<&mut TcCudaState>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
     if rows == 0 || cols == 0 {
         return Err(QuantizeError::invalid("invalid tensor shape"));
@@ -2328,18 +2609,44 @@ pub(crate) fn quantize_tensor<'a>(
                 ('t', Some(f)) => {
                     encode_tq_tensor_calibrated(source, rows, cols, group, importance, f)
                 }
-                (_, None) => {
-                    encode_tc_tensor_weighted(source, rows, cols, method.bits, group, importance)
+                ('c', _) => {
+                    let gpu_res = match tc_cuda {
+                        Some(cuda_state) => cuda_state.encode_tensor(
+                            name,
+                            source,
+                            rows,
+                            cols,
+                            method.bits,
+                            group,
+                            importance,
+                            factor,
+                        )?,
+                        None => None,
+                    };
+                    if let Some((dt, payload)) = gpu_res {
+                        Ok((dt, payload))
+                    } else if let Some(f) = factor {
+                        encode_tc_tensor_calibrated(
+                            source,
+                            rows,
+                            cols,
+                            method.bits,
+                            group,
+                            importance,
+                            f,
+                        )
+                    } else {
+                        encode_tc_tensor_weighted(
+                            source,
+                            rows,
+                            cols,
+                            method.bits,
+                            group,
+                            importance,
+                        )
+                    }
                 }
-                (_, Some(f)) => encode_tc_tensor_calibrated(
-                    source,
-                    rows,
-                    cols,
-                    method.bits,
-                    group,
-                    importance,
-                    f,
-                ),
+                _ => unreachable!("handled by outer match"),
             };
             let (dtype, payload) =
                 encoded.map_err(|source| QuantizeError::tensor_mcf(name, source))?;
@@ -2372,6 +2679,7 @@ struct QuantizeOptions {
     max_clip: Option<f32>,
     importance: Option<HashMap<String, crate::importance::ImportanceTensor>>,
     calibration: Option<crate::importance::Calibration>,
+    backend: String,
     progress: usize,
     include_integrity: bool,
     tokenizer_dir: Option<PathBuf>,
@@ -2515,6 +2823,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
         }
     }
 
+    let mut tc_cuda = TcCudaState::from_backend(&opts.backend)?;
+
     let mut tensor_data =
         writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
 
@@ -2601,6 +2911,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                     opts.max_clip,
                     importance_entry,
                     opts.calibration.as_ref(),
+                    Some(&mut tc_cuda),
                 )
                 .map_err(|err| match err {
                     QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
@@ -2609,7 +2920,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
             } else {
                 let values = read_tensor_f32(src_shard, &info, name, src_data_section)?;
                 if info.shape.len() == 3 {
-                    quantize_stacked_tensor(
+                    quantize_stacked_tensor_with_tc_cuda(
                         name,
                         &values,
                         info.shape[0],
@@ -2620,6 +2931,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                         opts.max_clip,
                         importance_entry,
                         opts.calibration.as_ref(),
+                        Some(&mut tc_cuda),
                     )
                     .map_err(|err| match err {
                         QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
@@ -2659,7 +2971,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                         (None, Some(factor)) => crate::importance::normalised(factor.diag()),
                         _ => None,
                     };
-                    let encoded = quantize_tensor(
+                    let encoded = quantize_tensor_with_tc_cuda(
                         name,
                         values,
                         rows,
@@ -2669,6 +2981,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                         opts.max_clip,
                         importance.or(derived.as_deref()),
                         factor.as_deref(),
+                        Some(&mut tc_cuda),
                     )
                     .map_err(|err| match err {
                         QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
@@ -4498,6 +4811,7 @@ mod tests {
                 None,
                 None,
                 Some(&cal),
+                None,
             )
             .expect("calibrated streaming");
             let (want_cal, wmin, wmax) = quantize_stacked_tensor(
@@ -4928,6 +5242,114 @@ mod tests {
         assert_eq!(idx.entry(q_pos).unwrap().dtype, DType::K4);
         mantle_engine::diffusion::Sigma::load(&tiny_dst, 64)
             .expect("Sigma::load must load quantized tiny container");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn stacked_mxfp4_cuda_quantizes_to_tc2_and_verifies() {
+        let _gpu = mantle_testkit::gpu_lock();
+        let dir = std::env::temp_dir().join(format!("mantle-q-mxfp4-cuda-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let dst = dir.join("dst.mcf");
+
+        let experts = 3usize;
+        let rows = 32usize;
+        let cols = 128usize;
+        let shape = [experts as u64, rows as u64, cols as u64];
+        let codes: Vec<u8> = (0..experts * rows * cols / 2)
+            .map(|i| (((i * 11 + 5) & 0x0F) << 4) as u8 | ((i * 7 + 3) & 0x0F) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..experts * rows * cols / 32)
+            .map(|i| 125 + (i % 5) as u8)
+            .collect();
+        let mx_payload =
+            mcf::encode_native_experts(mcf::ExpertFormat::MxFp4, &shape, &codes, &scales, None)
+                .expect("encode mxfp4");
+        let name = "layers.0.experts.w1.weight";
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64).expect("flags");
+        writer.require_minor(8).expect("minor 8");
+        let mut data = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        data.align(64).expect("align");
+        let off = data.current_abs_offset().expect("off");
+        data.write_all(&mx_payload).expect("write mx");
+        data.end().expect("end");
+        writer
+            .write_section(
+                SectionType::TENSOR_INDEX,
+                TENSOR_INDEX_VERSION,
+                &encode_tensor_index_section(&[TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: DType::MXFP4,
+                    shape: shape.to_vec(),
+                    shard_index: 0,
+                    data_off: off,
+                    data_size: mx_payload.len() as u64,
+                }])
+                .expect("idx"),
+            )
+            .expect("write idx");
+        writer.finalise().expect("finalise");
+
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(src),
+            output_pos: None,
+            output: Some(dst.clone()),
+            method: "tc2-64".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: Vec::new(),
+            split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cuda".to_string(),
+            capture_precision: "source".to_string(),
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
+        })
+        .expect("cuda quantize mxfp4 -> tc2-64");
+
+        let out_set = mcf::ContainerSet::open(&dst).expect("open dst");
+        mcf::verify_container_set(&out_set, mcf::VerifyMode::Full).expect("verify container set");
+        let idx_bytes = out_set
+            .primary()
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .expect("read idx")
+            .expect("missing idx");
+        let idx = TensorIndex::parse(&idx_bytes).unwrap();
+        assert_eq!(
+            idx.entry(0).unwrap().dtype,
+            mcf::tc_dtype(2, 64).expect("tc2-64 dtype")
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

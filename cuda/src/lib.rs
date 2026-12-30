@@ -40,6 +40,7 @@ mod sidecar_conv;
 mod sigma;
 mod specache;
 mod streams;
+mod tc_encode;
 mod vision;
 
 pub use aq::*;
@@ -64,6 +65,7 @@ pub use sidecar_conv::*;
 pub use sigma::*;
 pub use specache::*;
 pub use streams::*;
+pub use tc_encode::*;
 pub use vision::*;
 
 use std::cell::{Cell, RefCell};
@@ -1218,6 +1220,18 @@ impl DeviceBuffer {
         };
         check(code, OP)?;
         cuda.synchronize()
+    }
+
+    /// Copies `data` into the first `data.len()` elements of an `f32` buffer on
+    /// `cuda.stream` without synchronising.
+    pub fn upload_f32_prefix_async(&self, cuda: &Cuda, data: &[f32]) -> Result<(), CudaError> {
+        self.upload_f32_at(cuda, 0, data)
+    }
+
+    /// Copies the first `out.len()` bytes of the `U8` buffer into `out` and
+    /// waits.
+    pub fn download_u8_prefix(&self, cuda: &Cuda, out: &mut [u8]) -> Result<(), CudaError> {
+        self.download_prefix_raw(cuda, DType::U8, out.as_mut_ptr().cast(), out.len())
     }
 
     /// Copies the first `out.len()` `f32` elements of the buffer into `out` and

@@ -141,8 +141,13 @@ impl HessianFactor {
     }
 
     /// Row-major `cols x cols` upper Cholesky factor `U` of `(H + damp I)^-1`.
-    pub(crate) fn u_matrix(&self) -> &[f32] {
+    pub fn u_matrix(&self) -> &[f32] {
         &self.u
+    }
+
+    /// Whether the factor reorders columns by decreasing Hessian diagonal.
+    pub fn is_act_order(&self) -> bool {
+        self.perm.is_some()
     }
 
     /// Trailing block-GPTQ GEMM update:

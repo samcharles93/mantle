@@ -41,8 +41,8 @@ use rayon::prelude::*;
 use crate::corpus::{CorpusPreset, render_corpus_for_container};
 use crate::importance::{Calibration, ImportanceTensor, column_mean_squares, normalised};
 use crate::quantize::{
-    ContainerRoles, QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method,
-    quantize_stacked_tensor, quantize_tensor, read_tensor_f32, sorted_tensors, tensor_info_at,
+    ContainerRoles, QuantMethod, TcCudaState, TensorInfo, is_quantizable_dtype, parse_quant_method,
+    quantize_tensor_with_tc_cuda, shape_as_u64, sorted_tensors, tensor_info_at, validate_payload,
 };
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
@@ -174,13 +174,22 @@ pub struct ProbeArgs {
     #[arg(long = "tensors", value_name = "LIST", help_heading = "Scoring")]
     pub tensors: Option<String>,
 
+    /// Maximum active experts scored per stacked MoE tensor (0 = score all active experts)
+    #[arg(
+        long = "probe-experts",
+        value_name = "N",
+        default_value_t = 16,
+        help_heading = "Scoring"
+    )]
+    pub probe_experts: usize,
+
     /// CUDA output probes can use temporary Q8 weights for dense stacked experts.
     /// Scoring always reads the original weights.
     #[arg(long, default_value = "source", value_parser = ["source", "q8"], help_heading = "Scoring")]
     pub capture_precision: String,
 
     /// Forward backend (auto uses CUDA when built with CUDA and falls back to CPU).
-    /// Output scoring runs on the CPU.
+    /// Stacked tc2/tc3 scoring uses CUDA when enabled; other scoring runs on CPU.
     #[arg(long = "backend", default_value = "auto", value_parser = ["auto", "cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
@@ -202,7 +211,7 @@ pub struct ProbeArgs {
 
     /// Stop after saving inputs and requested statistics, without writing a probe table
     #[arg(
-        long, requires = "capture_out", conflicts_with_all = ["out", "importance", "calibration"],
+        long, conflicts_with_all = ["out", "importance", "calibration"],
         help_heading = "Calibration"
     )]
     pub capture_only: bool,
@@ -341,6 +350,7 @@ pub(crate) fn capture_calibration_for_quantize(
         capture_in: None,
         capture_out: None,
         capture_only: true,
+        probe_experts: 0,
         importance_out: None,
         calibration_out: None,
         importance: None,
@@ -380,7 +390,22 @@ struct Row {
     candidates: Vec<(String, Candidate)>,
 }
 
+fn validate_capture_only(args: &ProbeArgs) -> Result<(), String> {
+    if args.capture_only
+        && args.capture_out.is_none()
+        && args.calibration_out.is_none()
+        && args.importance_out.is_none()
+    {
+        return Err(
+            "probe: --capture-only requires --capture-out, --calibration-out, or --importance-out"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    validate_capture_only(&args)?;
     if (args.capture_in.is_some() || args.capture_out.is_some()) && args.score != "output" {
         return Err("probe: saved captures require --score output".into());
     }
@@ -610,6 +635,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         set: &set,
         data_sections: &data_sections,
     };
+    let mut tc_cuda = if methods.iter().any(|m| m.family == 'c') {
+        Some(TcCudaState::from_backend(&args.backend)?)
+    } else {
+        None
+    };
     let mut results: Vec<Option<Result<Scored, ProbeError>>> =
         (0..targets.len()).map(|_| None).collect();
     let mut rank2_targets: Vec<(String, TensorInfo)> = Vec::new();
@@ -630,6 +660,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &methods,
                 &statistics,
                 &store,
+                args.probe_experts,
+                tc_cuda.as_mut(),
             ));
         } else {
             rank2_targets.push((name.clone(), info.clone()));
@@ -1138,7 +1170,94 @@ impl Store<'_> {
             .get(info.shard_index as usize)
             .and_then(Option::as_ref)
             .ok_or("probe: missing tensor data section")?;
-        Ok(read_tensor_f32(shard, info, name, section)?)
+        Ok(crate::quantize::read_tensor_f32(
+            shard, info, name, section,
+        )?)
+    }
+
+    fn read_expert_slices(
+        &self,
+        name: &str,
+        info: &TensorInfo,
+        rows_per_expert: usize,
+        cols: usize,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<f32>>, ProbeError> {
+        let shard = self.set.shard(info.shard_index)?;
+        let section = self
+            .data_sections
+            .get(info.shard_index as usize)
+            .and_then(Option::as_ref)
+            .ok_or("probe: missing tensor data section")?;
+        validate_payload(info, name, section)?;
+        let slice_elems = rows_per_expert * cols;
+        if let Some(format) = match info.dtype {
+            mcf::DType::NVFP4 => Some(mcf::ExpertFormat::NvFp4),
+            mcf::DType::MXFP8 => Some(mcf::ExpertFormat::MxFp8),
+            mcf::DType::MXFP4 => Some(mcf::ExpertFormat::MxFp4),
+            _ => None,
+        } {
+            let raw = shard.read_range(info.data_off, info.data_size)?;
+            let layout = mcf::native_experts_layout(format, &shape_as_u64(&info.shape), raw.len())?;
+            let mut out = Vec::with_capacity(selected.len());
+            for &expert in selected {
+                let mut slice = vec![0.0f32; slice_elems];
+                mcf::decode_native_expert_slice_to_f32(&raw, &layout, expert, &mut slice)?;
+                out.push(slice);
+            }
+            return Ok(out);
+        }
+        if matches!(
+            info.dtype,
+            mcf::DType::F32 | mcf::DType::BF16 | mcf::DType::F16
+        ) {
+            let elem_bytes = info
+                .dtype
+                .element_size()
+                .ok_or("probe: float dtype missing element size")?;
+            let slice_bytes = slice_elems
+                .checked_mul(elem_bytes)
+                .ok_or("probe: expert slice byte size overflows")?;
+            let mut out = Vec::with_capacity(selected.len());
+            for &expert in selected {
+                let off = info
+                    .data_off
+                    .checked_add((expert * slice_bytes) as u64)
+                    .ok_or("probe: expert slice offset overflows")?;
+                let raw = shard.read_range(off, slice_bytes as u64)?;
+                let vals = match info.dtype {
+                    mcf::DType::F32 => raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .take(slice_elems)
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect(),
+                    mcf::DType::BF16 => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .take(slice_elems)
+                        .map(|c| mcf::bf16_to_f32(u16::from_le_bytes(*c)))
+                        .collect(),
+                    mcf::DType::F16 => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .take(slice_elems)
+                        .map(|c| mcf::fp16_to_f32(u16::from_le_bytes(*c)))
+                        .collect(),
+                    _ => unreachable!(),
+                };
+                out.push(vals);
+            }
+            return Ok(out);
+        }
+        let source = crate::quantize::read_tensor_f32(shard, info, name, section)?;
+        Ok(selected
+            .iter()
+            .map(|&expert| source[expert * slice_elems..(expert + 1) * slice_elems].to_vec())
+            .collect())
     }
 }
 
@@ -1249,7 +1368,7 @@ fn score(
             ));
             continue;
         }
-        let (payload, _min_clip, _max_clip) = quantize_tensor(
+        let (payload, _min_clip, _max_clip) = quantize_tensor_with_tc_cuda(
             name,
             source.as_slice(),
             tensor_rows,
@@ -1259,6 +1378,7 @@ fn score(
             None,
             weighting,
             method_factor,
+            None,
         )?;
         let bytes = payload.len() as u64;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
@@ -1291,8 +1411,29 @@ fn score(
     })
 }
 
-/// Quantises one rank-3 stacked expert tensor with each stacked method and
-/// measures call-weighted per-expert output error.
+fn select_probe_experts(inputs: &[capture::Input<'_>], limit: usize) -> Vec<usize> {
+    let mut active: Vec<usize> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(expert, input)| (!input.values.is_empty()).then_some(expert))
+        .collect();
+    if limit > 0 && active.len() > limit {
+        active.sort_by(|&a, &b| {
+            inputs[b]
+                .calls
+                .cmp(&inputs[a].calls)
+                .then_with(|| a.cmp(&b))
+        });
+        active.truncate(limit);
+        active.sort_unstable();
+    }
+    active
+}
+
+/// Quantises a bounded sample of active experts from a rank-3 stacked expert
+/// tensor with each stacked method and measures call-weighted per-expert
+/// output error while reporting full-stack byte sizes.
+#[allow(clippy::too_many_arguments)]
 fn score_stacked(
     name: &str,
     info: &TensorInfo,
@@ -1300,6 +1441,8 @@ fn score_stacked(
     methods: &[QuantMethod],
     statistics: &Statistics,
     store: &Store<'_>,
+    probe_experts: usize,
+    mut tc_cuda: Option<&mut TcCudaState>,
 ) -> Result<Scored, ProbeError> {
     let &[experts, rows_per_expert, cols] = info.shape.as_slice() else {
         return Ok(Scored::Skipped(format!(
@@ -1318,14 +1461,10 @@ fn score_stacked(
             "{name}: rank-3 stacked expert requires nq*/tq*/tc*"
         )));
     }
-    let source = store.read(name, info)?;
-    let expected = experts
-        .checked_mul(rows_per_expert)
-        .and_then(|n| n.checked_mul(cols))
-        .ok_or_else(|| format!("{name}: stacked tensor too large"))?;
-    if source.len() != expected {
+    let selected = select_probe_experts(inputs, probe_experts);
+    if selected.is_empty() {
         return Ok(Scored::Skipped(format!(
-            "{name}: source has the wrong element count"
+            "{name}: no captured activation rows"
         )));
     }
     let supplied = statistics
@@ -1342,95 +1481,114 @@ fn score_stacked(
         .into());
     }
 
-    let mut reference_outputs: Vec<Option<Vec<f32>>> = Vec::with_capacity(experts);
+    let expert_slices = store.read_expert_slices(name, info, rows_per_expert, cols, &selected)?;
+    let slice_elems = rows_per_expert * cols;
+    let mut reference_outputs: Vec<Vec<f32>> = Vec::with_capacity(selected.len());
     let mut off_route_any = false;
-    let mut any_rows = false;
-    for (expert, input) in inputs.iter().enumerate() {
-        let rows = input.values.as_ref();
-        if rows.is_empty() {
-            reference_outputs.push(None);
-            continue;
-        }
-        any_rows = true;
-        if input.calls == 0 {
+    for (slot, &expert) in selected.iter().enumerate() {
+        let rows = inputs[expert].values.as_ref();
+        if inputs[expert].calls == 0 {
             off_route_any = true;
         }
+        if expert_slices[slot].len() != slice_elems {
+            return Ok(Scored::Skipped(format!(
+                "{name}: source has the wrong element count"
+            )));
+        }
         let n = rows.len() / cols;
-        let start = expert * rows_per_expert * cols;
-        let weights = &source[start..start + rows_per_expert * cols];
-        let reference = matvec_rows(weights, rows_per_expert, cols, rows, n);
-        reference_outputs.push(Some(reference));
-    }
-    if !any_rows {
-        return Ok(Scored::Skipped(format!(
-            "{name}: no captured activation rows"
-        )));
-    }
-    let has_factor = statistics
-        .calibration
-        .as_ref()
-        .is_some_and(|calibration| calibration.contains(name));
-    let fallback_imp: Option<ImportanceTensor> = if supplied.is_none() && !has_factor {
-        let values = samples.importance[name]
-            .values
-            .chunks_exact(cols)
-            .flat_map(|raw| normalised(raw).unwrap_or_else(|| vec![1.0; cols]))
-            .collect();
-        Some(ImportanceTensor {
-            slices: experts,
+        reference_outputs.push(matvec_rows(
+            &expert_slices[slot],
+            rows_per_expert,
             cols,
-            values,
-        })
-    } else {
-        None
+            rows,
+            n,
+        ));
+    }
+
+    let cal_ref = statistics.calibration.as_ref();
+    let shared_cal = match cal_ref {
+        Some(cal) if cal.has_shared_factor(name) => Some(cal),
+        _ => None,
     };
-    let importance_arg = supplied.or(fallback_imp.as_ref());
+    let shared_nt = match shared_cal {
+        Some(cal) if allowed.iter().any(|m| matches!(m.family, 'n' | 't')) => {
+            cal.factor_slice(name, 0, cols)?
+        }
+        _ => None,
+    };
+    let shared_tc = match shared_cal {
+        Some(cal) if allowed.iter().any(|m| m.family == 'c') => {
+            cal.factor_fwht64_slice(name, 0, cols)?
+        }
+        _ => None,
+    };
+    let shape_u64_vec = shape_as_u64(&info.shape);
     let mut candidates = Vec::with_capacity(allowed.len());
     for method in allowed {
-        let (payload, bytes) = if method.keep {
-            (Vec::new(), info.data_size)
+        let bytes = if method.keep {
+            info.data_size
         } else {
-            let (payload, _, _) = quantize_stacked_tensor(
+            mcf::expected_tensor_size(&shape_u64_vec, method.dtype)?
+        };
+        if method.keep {
+            candidates.push((
+                method.name.clone(),
+                Candidate {
+                    bytes,
+                    abs_mse: 0.0,
+                    rel_mse: 0.0,
+                },
+            ));
+            continue;
+        }
+
+        let mut weighted_err = 0f64;
+        let mut weighted_ref = 0f64;
+        let mut weight_sum = 0f64;
+        for (slot, &expert) in selected.iter().enumerate() {
+            let per_expert_factor = if method.family == 'c' {
+                match (&shared_tc, cal_ref) {
+                    (Some(shared), _) => Some(Arc::clone(shared)),
+                    (None, Some(cal)) => cal.factor_fwht64_slice(name, expert, cols)?,
+                    _ => None,
+                }
+            } else if matches!(method.family, 'n' | 't') {
+                match (&shared_nt, cal_ref) {
+                    (Some(shared), _) => Some(Arc::clone(shared)),
+                    (None, Some(cal)) => cal.factor_slice(name, expert, cols)?,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let imp_slice = supplied.and_then(|imp| imp.slice(expert));
+            let own_imp = match (imp_slice, &per_expert_factor) {
+                (None, Some(factor)) => normalised(factor.diag()),
+                (None, None) => samples
+                    .importance
+                    .get(name)
+                    .and_then(|imp| imp.slice(expert))
+                    .and_then(normalised),
+                _ => None,
+            };
+            let (payload, _, _) = quantize_tensor_with_tc_cuda(
                 name,
-                &source,
-                experts,
+                expert_slices[slot].as_slice(),
                 rows_per_expert,
                 cols,
                 method,
                 None,
                 None,
-                importance_arg,
-                statistics.calibration.as_ref(),
+                imp_slice.or(own_imp.as_deref()),
+                per_expert_factor.as_deref(),
+                tc_cuda.as_deref_mut(),
             )?;
-            let bytes = payload.len() as u64;
-            (payload, bytes)
-        };
-        let decoded = if method.keep {
-            None
-        } else {
-            Some(decode_payload(
-                &payload,
-                method,
-                experts * rows_per_expert,
-                cols,
-            )?)
-        };
-        let mut weighted_err = 0f64;
-        let mut weighted_ref = 0f64;
-        let mut weight_sum = 0f64;
-        for expert in 0..experts {
+            let decoded = decode_payload(&payload, method, rows_per_expert, cols)?;
+            drop(payload);
             let rows = inputs[expert].values.as_ref();
-            let Some(reference) = &reference_outputs[expert] else {
-                continue;
-            };
             let n = rows.len() / cols;
-            let output = if let Some(decoded) = &decoded {
-                let start = expert * rows_per_expert * cols;
-                let weights = &decoded[start..start + rows_per_expert * cols];
-                matvec_rows(weights, rows_per_expert, cols, rows, n)
-            } else {
-                reference.clone()
-            };
+            let output = matvec_rows(&decoded, rows_per_expert, cols, rows, n);
+            let reference = &reference_outputs[slot];
             let mut error = 0f64;
             let mut ref_sum = 0f64;
             for (got, want) in output.iter().zip(reference.iter()) {
@@ -1879,5 +2037,201 @@ mod tests {
         let err = check_stacked_capture("huge", 4096, 64, 8, &mut used, 1 << 20).unwrap_err();
         assert!(err.to_string().contains("capture cap"), "{err}");
         assert_eq!(used, before, "a rejected plan must not consume the cap");
+    }
+
+    #[test]
+    fn capture_only_accepts_calibration_or_importance_without_capture_out_and_rejects_none() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProbeArgs,
+        }
+
+        let cal_only = Cli::try_parse_from([
+            "probe",
+            "model.mcf",
+            "--capture-only",
+            "--calibration-out",
+            "cal.safetensors",
+        ])
+        .expect("parse --capture-only --calibration-out")
+        .args;
+        assert!(validate_capture_only(&cal_only).is_ok());
+
+        let imp_only = Cli::try_parse_from([
+            "probe",
+            "model.mcf",
+            "--capture-only",
+            "--importance-out",
+            "imp.safetensors",
+        ])
+        .expect("parse --capture-only --importance-out")
+        .args;
+        assert!(validate_capture_only(&imp_only).is_ok());
+
+        let bare = Cli::try_parse_from(["probe", "model.mcf", "--capture-only"])
+            .expect("parse bare --capture-only")
+            .args;
+        let err = validate_capture_only(&bare).expect_err("reject empty --capture-only");
+        assert!(
+            err.contains("--capture-out")
+                && err.contains("--calibration-out")
+                && err.contains("--importance-out"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn select_probe_experts_skips_inactive_and_picks_highest_call_counts() {
+        let row = [1.0f32; 4];
+        let inputs = vec![
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&[]),
+                calls: 0,
+            },
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&row),
+                calls: 3,
+            },
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&row),
+                calls: 10,
+            },
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&[]),
+                calls: 0,
+            },
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&row),
+                calls: 10,
+            },
+            capture::Input {
+                values: std::borrow::Cow::Borrowed(&row),
+                calls: 0,
+            },
+        ];
+
+        assert_eq!(select_probe_experts(&inputs, 0), vec![1, 2, 4, 5]);
+        assert_eq!(select_probe_experts(&inputs, 2), vec![2, 4]);
+        assert_eq!(select_probe_experts(&inputs, 3), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn score_stacked_reports_full_stack_bytes_when_sampling_subset_of_experts() {
+        let dir = std::env::temp_dir().join(format!("mantle-probe-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("stacked.mcf");
+
+        let experts = 4usize;
+        let rows = 16usize;
+        let cols = 128usize;
+        let shape = [experts as u64, rows as u64, cols as u64];
+        let codes: Vec<u8> = (0..experts * rows * cols / 2)
+            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 5 + 1) & 0x0F) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..experts * rows * cols / 32)
+            .map(|i| 125 + (i % 5) as u8)
+            .collect();
+        let mx_payload =
+            mcf::encode_native_experts(mcf::ExpertFormat::MxFp4, &shape, &codes, &scales, None)
+                .expect("encode mxfp4");
+        let name = "layers.0.experts.w1.weight";
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        writer
+            .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+            .expect("flags");
+        writer.require_minor(8).expect("minor 8");
+        let mut data = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        data.align(64).expect("align");
+        let off = data.current_abs_offset().expect("off");
+        data.write_all(&mx_payload).expect("write mx");
+        data.end().expect("end");
+        writer
+            .write_section(
+                SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &mcf::encode_tensor_index_section(&[mcf::TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: mcf::DType::MXFP4,
+                    shape: shape.to_vec(),
+                    shard_index: 0,
+                    data_off: off,
+                    data_size: mx_payload.len() as u64,
+                }])
+                .expect("idx"),
+            )
+            .expect("write idx");
+        writer.finalise().expect("finalise");
+
+        let set = ContainerSet::open(&src).expect("open");
+        let primary = set.primary();
+        let idx_bytes = primary
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .expect("read idx")
+            .expect("missing idx");
+        let index = TensorIndex::parse(&idx_bytes).expect("parse idx");
+        let info = tensor_info_at(&index, 0).expect("tensor info");
+        let data_sections: Vec<Option<mcf::Section>> = (0..set.shard_count())
+            .map(|s| {
+                set.shard(s)
+                    .ok()
+                    .and_then(|f| f.section(SectionType::TENSOR_DATA).cloned())
+            })
+            .collect();
+        let store = Store {
+            set: &set,
+            data_sections: &data_sections,
+        };
+
+        let act_row: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.01) - 0.5).collect();
+        let mut samples = Samples::default();
+        samples.inputs.insert(
+            name.to_string(),
+            vec![
+                capture::Input {
+                    values: std::borrow::Cow::Borrowed(&act_row),
+                    calls: 2,
+                },
+                capture::Input {
+                    values: std::borrow::Cow::Borrowed(&act_row),
+                    calls: 9,
+                },
+                capture::Input {
+                    values: std::borrow::Cow::Borrowed(&[]),
+                    calls: 0,
+                },
+                capture::Input {
+                    values: std::borrow::Cow::Borrowed(&act_row),
+                    calls: 7,
+                },
+            ],
+        );
+
+        let tc2 = crate::quantize::parse_quant_method("tc2-64").expect("tc2");
+        let methods = [tc2.clone()];
+        let stats = Statistics {
+            importance: None,
+            calibration: None,
+        };
+        let scored = score_stacked(name, &info, &samples, &methods, &stats, &store, 2, None)
+            .expect("score_stacked");
+        let Scored::Probed { row, off_route } = scored else {
+            panic!("expected Scored::Probed");
+        };
+        assert!(!off_route);
+        assert_eq!(row.rows, experts * rows);
+        assert_eq!(row.cols, cols);
+        let want_bytes = mcf::expected_tensor_size(&shape, tc2.dtype).expect("expected tc2 size");
+        let (_, cand) = row.candidates.first().expect("tc2 candidate");
+        assert_eq!(cand.bytes, want_bytes);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

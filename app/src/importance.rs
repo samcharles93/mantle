@@ -1008,11 +1008,6 @@ impl Calibration {
         }
     }
 
-    /// Whether the calibration source has any entry for `name`.
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.source(name).is_some()
-    }
-
     /// Whether `name`'s calibration entry is a shared 2-D matrix rather than a
     /// per-expert 3-D stack.
     pub(crate) fn has_shared_factor(&self, name: &str) -> bool {

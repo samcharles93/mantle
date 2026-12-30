@@ -32,6 +32,7 @@ const KERNELS: &[&str] = &[
     "quant_batch_tq",
     "quant_batch_tc3",
     "quant_batch_tc2",
+    "tc_encode",
     "native_experts",
     "streams",
     "specache",

@@ -326,6 +326,88 @@ impl Blas {
         };
         check(status, OP)
     }
+
+    /// Trailing block-GPTQ update in row-major order:
+    /// `work[0..rows, c1..cols] -= err[0..rows, 0..bw] @ u_mat[c0..c1, c1..cols]`,
+    /// where `bw = c1 - c0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_sub_trailing_row_major(
+        &self,
+        work: &mut DeviceBuffer,
+        err: &DeviceBuffer,
+        u_mat: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+        c0: usize,
+        c1: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cublasGemmEx (GPTQ trailing)";
+        if rows == 0 || c1 >= cols {
+            return Ok(());
+        }
+        if c0 >= c1 {
+            return Err(CudaError::invalid(OP, "empty GPTQ column block"));
+        }
+        let bw = c1 - c0;
+        let tail = cols - c1;
+        work.require_len(
+            rows.checked_mul(cols)
+                .ok_or_else(|| CudaError::invalid(OP, "work len overflows"))?,
+            OP,
+        )?;
+        err.require_len(
+            rows.checked_mul(bw)
+                .ok_or_else(|| CudaError::invalid(OP, "err len overflows"))?,
+            OP,
+        )?;
+        u_mat.require_len(
+            cols.checked_mul(cols)
+                .ok_or_else(|| CudaError::invalid(OP, "u_mat len overflows"))?,
+            OP,
+        )?;
+
+        let m_cuda = dim(OP, "tail", tail)?;
+        let n_cuda = dim(OP, "rows", rows)?;
+        let k_cuda = dim(OP, "bw", bw)?;
+        let cols_cuda = dim(OP, "cols", cols)?;
+        let bw_cuda = dim(OP, "bw", bw)?;
+        let alpha = -1.0f32;
+        let beta = 1.0f32;
+        let u_ptr = u_mat.f32_const(OP)?;
+        let err_ptr = err.f32_const(OP)?;
+        let work_ptr = work.f32_ptr(OP)?;
+        let u_off = c0
+            .checked_mul(cols)
+            .and_then(|v| v.checked_add(c1))
+            .ok_or_else(|| CudaError::invalid(OP, "u_mat offset overflows"))?;
+        // SAFETY: `work`, `err`, and `u_mat` bounds cover `[0..rows, c1..cols]`,
+        // `[0..rows, 0..bw]`, and `[c0..c1, c1..cols]` respectively; `alpha` and
+        // `beta` live for the call.
+        let status = unsafe {
+            ffi::cublasGemmEx(
+                self.handle,
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                m_cuda,
+                n_cuda,
+                k_cuda,
+                std::ptr::from_ref(&alpha).cast(),
+                u_ptr.add(u_off).cast(),
+                CUBLAS_DATA_F32,
+                cols_cuda,
+                err_ptr.cast(),
+                CUBLAS_DATA_F32,
+                bw_cuda,
+                std::ptr::from_ref(&beta).cast(),
+                work_ptr.add(c1).cast(),
+                CUBLAS_DATA_F32,
+                cols_cuda,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        check(status, OP)
+    }
 }
 
 /// The dimensions of one batched projection.
