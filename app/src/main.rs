@@ -545,7 +545,7 @@ struct RunArgs {
     #[arg(long = "tokenizer-config", help_heading = ADVANCED)]
     tokenizer_config: Option<PathBuf>,
 
-    /// DSpark draft MCF; enables speculative decoding against it
+    /// DSpark or sidecar (DFlash2/DSpine2) draft MCF; enables speculative decoding against it
     #[arg(long = "draft-model", env = "MANTLE_DRAFT_MODEL", help_heading = ADVANCED)]
     draft_model: Option<PathBuf>,
 
@@ -656,6 +656,75 @@ impl DraftCodebookPlacementArg {
 pub(crate) enum DraftModelKind {
     DSpark,
     Sidecar(mantle_engine::SidecarArch),
+}
+
+impl DraftModelKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DSpark => "DSpark",
+            Self::Sidecar(mantle_engine::SidecarArch::DFlash2) => "DFlash2",
+            Self::Sidecar(mantle_engine::SidecarArch::DSpine2) => "DSpine2",
+        }
+    }
+
+    pub(crate) fn required_backend(self) -> &'static str {
+        match self {
+            Self::DSpark => "cpu",
+            Self::Sidecar(_) => "cuda",
+        }
+    }
+
+    pub(crate) fn cpu_only_reason(self) -> Option<&'static str> {
+        match self {
+            Self::DSpark => Some(
+                "DSpark (--draft-model / draft_model) runs on the CPU backend only (use --backend cpu / backend: cpu)",
+            ),
+            Self::Sidecar(_) => None,
+        }
+    }
+
+    fn incompatible_backend_error(self, backend: &str, context: &str) -> String {
+        let kind = self.label();
+        let required = self.required_backend();
+        match self {
+            Self::DSpark => format!(
+                "{context}: {kind} (--draft-model / draft_model) runs on the CPU backend only (got backend: {backend}; use backend: {required})"
+            ),
+            Self::Sidecar(_) => format!(
+                "{context}: {kind} (--draft-model / draft_model) requires CUDA (got backend: {backend}; use backend: {required})"
+            ),
+        }
+    }
+
+    /// Resolves the backend for `context`. When `inherited` is true and an
+    /// inherited global backend conflicts with this drafter's requirement,
+    /// defers to the required backend and returns a notice to emit at startup.
+    pub(crate) fn resolve_backend(
+        self,
+        backend: &str,
+        context: &str,
+        inherited: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let norm = backend.trim().to_ascii_lowercase();
+        let required = self.required_backend();
+        if norm == "auto" || norm == required {
+            return Ok((norm, None));
+        }
+        if inherited {
+            return Ok((
+                required.to_string(),
+                Some(format!(
+                    "{context}: {} drafter requires backend {required}; overriding inherited backend {norm} with {required}",
+                    self.label()
+                )),
+            ));
+        }
+        Err(self.incompatible_backend_error(&norm, context))
+    }
+
+    pub(crate) fn check_backend(self, backend: &str, context: &str) -> Result<(), String> {
+        self.resolve_backend(backend, context, false).map(|_| ())
+    }
 }
 
 /// Legacy fallback for containers written before `MODEL_INFO` carried a typed
@@ -1829,13 +1898,11 @@ pub(crate) fn render_conversation_with_tools(
     Ok(rendered)
 }
 
-fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
-    if let Some(path) = cli.draft_model.as_deref()
-        && matches!(inspect_draft_model_kind(path), Ok(DraftModelKind::DSpark))
-    {
-        return Some("--draft-model runs on the CPU backend only");
-    }
-    None
+fn cpu_only(draft_model: Option<&Path>) -> Result<Option<&'static str>, String> {
+    let Some(path) = draft_model else {
+        return Ok(None);
+    };
+    Ok(inspect_draft_model_kind(path)?.cpu_only_reason())
 }
 
 /// Reads the --image, --video and --audio files.
@@ -2044,38 +2111,46 @@ fn load_engine(
         .map(inspect_draft_model_kind)
         .transpose()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if let Some(kind) = draft_kind {
+        kind.check_backend(&backend, "load")
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
     if matches!(backend.as_str(), "cuda" | "vulkan")
         && let Some(why) = req.cpu_only
     {
         return Err(why.into());
     }
-    match draft_kind {
-        Some(DraftModelKind::DSpark) if matches!(backend.as_str(), "cuda" | "vulkan") => {
-            return Err("--draft-model runs on the CPU backend only".into());
-        }
-        Some(DraftModelKind::Sidecar(arch)) if matches!(backend.as_str(), "cpu" | "vulkan") => {
-            return Err(format!(
-                "sidecar draft model ({arch:?}) requires the CUDA backend, not {backend}"
-            )
-            .into());
-        }
-        _ => {}
+    if req.mtp && backend == "vulkan" {
+        return Err(
+            "--mtp is not supported on the Vulkan backend (use --backend cpu or --backend cuda)"
+                .into(),
+        );
     }
     if req.fp4_kv && matches!(backend.as_str(), "cpu" | "vulkan") {
         return Err(format!("--cache-type fp4 is only supported on CUDA, not {backend}").into());
     }
-    let force_cpu_for_dspark = matches!(draft_kind, Some(DraftModelKind::DSpark));
-    let force_cuda_for_sidecar = matches!(draft_kind, Some(DraftModelKind::Sidecar(_)));
-    let try_cuda = if force_cpu_for_dspark {
+    let forced_backend = draft_kind.map(DraftModelKind::required_backend);
+    let force_cpu = forced_backend == Some("cpu");
+    let force_cuda = forced_backend == Some("cuda");
+    if backend == "auto"
+        && force_cpu
+        && let Some(kind) = draft_kind
+    {
+        style::notice(&format!(
+            "backend auto: using CPU ({} --draft-model runs on the CPU backend only)",
+            kind.label()
+        ));
+    }
+    let try_cuda = if force_cpu {
         false
     } else {
         match backend.as_str() {
             "cpu" | "vulkan" => false,
             "cuda" => true,
-            _ => force_cuda_for_sidecar || req.cpu_only.is_none(),
+            _ => force_cuda || req.cpu_only.is_none(),
         }
     };
-    let try_vulkan = if force_cpu_for_dspark || force_cuda_for_sidecar {
+    let try_vulkan = if force_cpu || force_cuda {
         false
     } else {
         match backend.as_str() {
@@ -2088,7 +2163,7 @@ fn load_engine(
         match load_cuda(req, container, load_opts) {
             Ok(engine) => return Ok(engine),
             Err(error) => {
-                if force_cuda_for_sidecar {
+                if force_cuda {
                     return match error {
                         CudaLoadError::Unsupported(reason) => Err(reason.into()),
                         CudaLoadError::Load(err) | CudaLoadError::Failed(err) => Err(err),
@@ -2108,7 +2183,14 @@ fn load_engine(
     }
     if try_vulkan {
         match load_vulkan(req, container, load_opts) {
-            Ok(engine) => return Ok(engine),
+            Ok(engine) => {
+                if req.mtp {
+                    style::notice(
+                        "backend auto: --mtp is not supported on Vulkan; running without MTP",
+                    );
+                }
+                return Ok(engine);
+            }
             Err(error) => {
                 if let Some(notice) = resolve_vulkan_fallback(&backend, error)? {
                     style::notice(&notice);
@@ -3084,11 +3166,95 @@ mod tests {
         );
         let dflash_str = dflash.to_str().expect("utf8 path");
         let sidecar_args = run_args(&["--backend", "cuda", "--draft-model", dflash_str]);
-        assert_eq!(cpu_only(&sidecar_args), None);
+        assert_eq!(cpu_only(sidecar_args.draft_model.as_deref()), Ok(None));
         assert_eq!(
             inspect_draft_model_kind(&dflash),
             Ok(DraftModelKind::Sidecar(mantle_engine::SidecarArch::DFlash2))
         );
+        let dflash_cpu_args = run_args(&["--backend", "cpu", "--draft-model", dflash_str]);
+        let dflash_cpu_err = load_engine(
+            &bench_request(&dflash_cpu_args, &paths),
+            &container,
+            &load_opts,
+        )
+        .err()
+        .expect("must refuse DFlash2 on CPU");
+        assert!(
+            dflash_cpu_err.to_string().contains("DFlash2"),
+            "{dflash_cpu_err}"
+        );
+        assert!(
+            dflash_cpu_err.to_string().contains("backend: cuda"),
+            "{dflash_cpu_err}"
+        );
+
+        let dspine = write_stub_mcf(
+            "dspine2_stub.mcf",
+            br#"{"architectures":["Qwen4DSpine2DraftModel"]}"#,
+        );
+        let dspine_str = dspine.to_str().expect("utf8 path");
+        let dspine_vulkan_args = run_args(&["--backend", "vulkan", "--draft-model", dspine_str]);
+        let dspine_err = load_engine(
+            &bench_request(&dspine_vulkan_args, &paths),
+            &container,
+            &load_opts,
+        )
+        .err()
+        .expect("must refuse DSpine2 on Vulkan");
+        assert!(dspine_err.to_string().contains("DSpine2"), "{dspine_err}");
+        assert!(
+            dspine_err.to_string().contains("backend: cuda"),
+            "{dspine_err}"
+        );
+
+        let vulkan_mtp_args = run_args(&["--backend", "vulkan", "--mtp"]);
+        let vulkan_mtp_err = load_engine(
+            &bench_request(&vulkan_mtp_args, &paths),
+            &container,
+            &load_opts,
+        )
+        .err()
+        .expect("must refuse --mtp on Vulkan");
+        assert!(
+            vulkan_mtp_err.to_string().contains("Vulkan"),
+            "{vulkan_mtp_err}"
+        );
+        assert!(
+            vulkan_mtp_err.to_string().contains("--mtp"),
+            "{vulkan_mtp_err}"
+        );
+    }
+
+    #[test]
+    fn draft_model_kind_resolve_backend_handles_inherited_and_explicit_conflicts() {
+        let dspark = DraftModelKind::DSpark;
+        assert_eq!(dspark.label(), "DSpark");
+        assert_eq!(dspark.required_backend(), "cpu");
+        let (backend, notice) = dspark.resolve_backend("cuda", "models.ds", true).unwrap();
+        assert_eq!(backend, "cpu");
+        assert!(
+            notice
+                .unwrap()
+                .contains("overriding inherited backend cuda")
+        );
+        let err = dspark
+            .resolve_backend("cuda", "models.ds", false)
+            .unwrap_err();
+        assert!(err.contains("DSpark"), "{err}");
+        assert!(err.contains("CPU backend only"), "{err}");
+        assert!(err.contains("backend: cpu"), "{err}");
+
+        let dflash = DraftModelKind::Sidecar(mantle_engine::SidecarArch::DFlash2);
+        assert_eq!(dflash.label(), "DFlash2");
+        assert_eq!(dflash.required_backend(), "cuda");
+        let (backend, notice) = dflash.resolve_backend("cpu", "models.df", true).unwrap();
+        assert_eq!(backend, "cuda");
+        assert!(notice.unwrap().contains("overriding inherited backend cpu"));
+        let err = dflash
+            .resolve_backend("cpu", "models.df", false)
+            .unwrap_err();
+        assert!(err.contains("DFlash2"), "{err}");
+        assert!(err.contains("backend: cuda"), "{err}");
     }
 
     #[test]
@@ -3216,7 +3382,7 @@ mod tests {
             loops: args.loops,
             loops_optional: false,
             loop_exit: None,
-            cpu_only: cpu_only(args),
+            cpu_only: cpu_only(args.draft_model.as_deref()).expect("valid draft model"),
             profile: false,
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
@@ -3248,11 +3414,14 @@ mod tests {
     #[test]
     fn only_draft_model_requires_the_cpu_backend() {
         let audio = run_args(&["--backend", "cuda", "--audio", "a.wav"]);
-        assert_eq!(cpu_only(&audio), None);
+        assert_eq!(cpu_only(audio.draft_model.as_deref()), Ok(None));
         let image = run_args(&["--backend", "cuda", "--image", "a.png"]);
-        assert_eq!(cpu_only(&image), None);
+        assert_eq!(cpu_only(image.draft_model.as_deref()), Ok(None));
         let video = run_args(&["--backend", "cuda", "--video", "clips"]);
-        assert_eq!(cpu_only(&video), None);
+        assert_eq!(cpu_only(video.draft_model.as_deref()), Ok(None));
+
+        let missing = cpu_only(Some(Path::new("/nonexistent/mantle-missing-draft.mcf")));
+        assert!(missing.is_err(), "cpu_only must propagate inspect errors");
 
         let dspark = write_stub_mcf(
             "dspark_only_cpu.mcf",
@@ -3260,9 +3429,10 @@ mod tests {
         );
         let dspark_str = dspark.to_str().expect("utf8 path");
         let draft = run_args(&["--backend", "cuda", "--draft-model", dspark_str]);
-        assert_eq!(
-            cpu_only(&draft),
-            Some("--draft-model runs on the CPU backend only")
+        assert!(
+            cpu_only(draft.draft_model.as_deref())
+                .unwrap()
+                .is_some_and(|s| s.contains("CPU backend only"))
         );
         let container = dummy_container();
         let error = load_engine(
@@ -3272,12 +3442,8 @@ mod tests {
         )
         .err()
         .expect("must refuse");
-        assert!(
-            error
-                .to_string()
-                .contains("--draft-model runs on the CPU backend only"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("CPU backend only"), "{error}");
+        assert!(error.to_string().contains("DSpark"), "{error}");
     }
 
     /// The media flags make the user message one block per item, then the text.

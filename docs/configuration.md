@@ -7,7 +7,9 @@ then `config.yaml` (where a key exists), then compiled defaults.
 
 Manage the user config file (`$XDG_CONFIG_HOME/mantle/config.yaml`, falling back
 to `~/.config/mantle/config.yaml`) with `mantle config init`, `mantle config get`,
-and `mantle config set`:
+and `mantle config set`. Pass `--config <PATH>` (or set `MANTLE_CONFIG`) on
+`mantle run` or `mantle serve` to load a specific file; an explicit path that
+does not exist or contains invalid YAML fails immediately.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -23,12 +25,49 @@ and `mantle config set`:
 | `seed` | `null` | Sampling seed (`null` picks a random seed). |
 | `backend` | `auto` | Execution backend: `auto`, `cpu`, `cuda`, or `vulkan`. |
 
+### Per-model profiles (`models:`)
+
+Add a `models:` map in `config.yaml` to set defaults for a discovered `.mcf`
+stem (matched case-insensitively, with or without `.mcf`) or define a named
+alias by setting `model`. Unknown keys inside a profile are rejected.
+
+```yaml
+models:
+  qwen4-fast:
+    model: Qwen4-35B-A3B.nq4-32
+    backend: cuda
+    cache_type: q8
+    draft_model: drafters/Qwen4-35B-A3B-DSpine2-b8.nq4-32.mcf
+    draft_verify_rollback: replay
+    max_context: 16384
+    specache:
+      top_k: 256
+      hot_cache_slots: 2048
+      bits: 1
+```
+
+| Key | Description |
+| --- | --- |
+| `model` | Target `.mcf` name or path, turning the profile key into an alias. |
+| `backend` | `auto`, `cpu`, `cuda`, or `vulkan`. If omitted, an inherited top-level `backend` that conflicts with the profile's drafter kind defers to the drafter's required backend with a startup notice; an explicit incompatible `models.<name>.backend` fails startup. |
+| `cache_type` | KV cache precision: `f32`, `f16`, `q8`, or `fp4`. |
+| `max_context` | Context length cap in tokens. |
+| `loops` | Recurrent loop passes (`>= 1`). |
+| `mtp` / `mtp_steps` | Enable integrated MTP and optional draft steps per round (`>= 1`). Cannot be combined with `draft_model` or `lookup`. |
+| `draft_model` | External DSpark (CPU) or sidecar DFlash2/DSpine2 (CUDA) `.mcf`. Relative paths resolve under `models_dir`, then the config file's directory. Validated at `mantle serve` startup even under `backend: auto`. |
+| `draft_tokens` / `draft_confidence` | Draft block length (`0` uses the drafter default) and DSpark confidence threshold (`[0, 1]`). |
+| `draft_verify_rollback` | Hybrid CUDA verify-block rollback mode: `auto`, `snapshot`, or `replay`. |
+| `lookup` / `lookup_index` | Prompt-lookup draft width (`0` disables) and optional workspace directory to index. Cannot be combined with `mtp` or `draft_model`. |
+| `specache` | `true`/`false`, or a map `{ enabled, top_k, hot_cache_slots, bits }` (`bits` is `1` or `2`). |
+| `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` | Per-model sampling defaults layered over top-level config values. |
+
 ## Environment variables
 
 ### Paths, backend, and verification
 
 | Variable | CLI flag | Default | Description |
 | --- | --- | --- | --- |
+| `MANTLE_CONFIG` | `--config` | `~/.config/mantle/config.yaml` | Explicit YAML config file path for `mantle run` and `mantle serve`. |
 | `MANTLE_MODELS_DIR` | `--models-path` | config `models_dir` | Directory containing `.mcf` containers. |
 | `MANTLE_PACK_OUT_DIR` | `-o` / `--output` | `./out` | Default output directory for `mantle pack`. |
 | `MANTLE_BACKEND` | `--backend` | `auto` | Backend selection (`auto`, `cpu`, `cuda`, `vulkan`). |
@@ -36,7 +75,7 @@ and `mantle config set`:
 | `MANTLE_LOOPS` | `--loops` | model default | Recurrent loop passes for `mantle serve` on variable-loop models such as Dory2.0 (ignored on non-looped and fixed-depth models, clamped to each model's max). |
 | `MANTLE_VERIFY` | `--verify` | `off` | Integrity verification mode on load. |
 | `MANTLE_VERIFY_KEY` | `--verify-key` | unset | Public key path for mandatory signature verification. |
-| `MANTLE_DRAFT_MODEL` | `--draft-model` | unset | External DSpark draft `.mcf` for speculative decoding. |
+| `MANTLE_DRAFT_MODEL` | `--draft-model` | unset | External DSpark (CPU) or sidecar DFlash2/DSpine2 (CUDA) draft `.mcf` for speculative decoding. |
 | `MANTLE_MTP` | `--mtp` | off | Opt-in to integrated MTP drafter weights (never inferred from container). |
 | `MANTLE_MTP_STEPS` | `--mtp-steps` | drafter config | MTP draft tokens proposed per round. |
 | `MANTLE_SPECACHE` | `--specache` | off | Enable SpeCache tiered KV offloading on CUDA. |
@@ -101,6 +140,12 @@ These behaviours are currently configured in code rather than by env vars:
   - CUDA keeps the checkpoint's native `draft_width` (typically 32).
 - **CPU KV cache (`--cache-type`)**: CPU Sigma accepts `f32` (default), `f16`, and `q8` (`fp4` is CUDA-only).
 - **Persistent BF16 GEMM panels (`sigma_should_pack_bf16`)**: On Linux, `Sigma::load` pre-packs BF16 layer projections and `diffusion_head.weight` into contiguous `f32` column panels when `MemAvailable` covers `2 * container_size + 2 GiB`.
+
+### Sidecar drafters (`cuda/src/device/generate.rs`, `dflash2.rs`, `dspine2.rs`)
+
+- **`HOST_MOE_DEFAULT_SIDECAR_DRAFT_TOKENS = 3`**: When the target has host-offloaded routed MoE layers and `--draft-tokens` is unset, auto sidecar draft tokens are capped at `min(3, max_draft)` so verify-batch host-MoE work does not spend time verifying low-probability tail tokens. All-GPU targets use `max_draft`, and an explicit `--draft-tokens` overrides the cap.
+- **`DFLASH2_AUTO_CODEBOOK_HEADROOM = 512 MiB`**: Under `--draft-codebook-placement auto`, both BF16 `[vocab, rank]` selector codebooks are uploaded to VRAM only when `free_vram >= codebook_bf16_bytes + 512 MiB`; otherwise they stay on the host.
+- **KV cache compatibility (`fp4` and SpeCache)**: `DSpine2`'s QSA reader supports only `f16` or `q8` target KV caches, so `--cache-type fp4` and `--specache` return an unsupported error on `DSpine2`. `DFlash2`'s draft KV also supports only `f16` and `q8` (it maps `fp4` target KV to `q8` for its own draft KV).
 
 ### Prefix cache and workspace lookup index
 

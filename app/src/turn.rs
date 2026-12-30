@@ -855,6 +855,19 @@ pub(crate) fn validate_speculative_flags(
     Ok(())
 }
 
+/// Resolves effective MTP draft steps, aliasing `--draft-tokens` when `--mtp`
+/// is enabled and `--mtp-steps` is unset.
+pub(crate) fn resolve_mtp_steps(
+    mtp: bool,
+    mtp_steps: Option<usize>,
+    draft_tokens: usize,
+) -> Option<usize> {
+    if !mtp {
+        return None;
+    }
+    mtp_steps.or((draft_tokens > 0).then_some(draft_tokens))
+}
+
 /// Loads `path` with the run flags, ready to take turns.
 pub(crate) fn load(
     path: &Path,
@@ -869,9 +882,8 @@ pub(crate) fn load(
         cli.lookup,
         cli.lookup_index.as_deref(),
     )?;
-    let mtp_steps = cli
-        .mtp_steps
-        .or((cli.draft_tokens > 0).then_some(cli.draft_tokens));
+    let mtp_steps = resolve_mtp_steps(cli.mtp, cli.mtp_steps, cli.draft_tokens);
+    let cpu_only = cpu_only(cli.draft_model.as_deref())?;
     let opts = ModelLoadOpts {
         backend: cli.backend.clone(),
         cache_type: cli.cache_type.clone(),
@@ -882,7 +894,7 @@ pub(crate) fn load(
         no_swa: cli.no_swa,
         profile: cli.profile,
         show_plan: cli.show_plan,
-        cpu_only: cpu_only(cli),
+        cpu_only,
         mtp: cli.mtp,
         mtp_steps,
         draft_verify_rollback: cli.draft_verify_rollback,
@@ -927,15 +939,8 @@ pub(crate) fn load_for_serve(
         serve.lookup,
         serve.lookup_index.as_deref(),
     )?;
-    let mtp_steps = serve
-        .mtp_steps
-        .or((serve.draft_tokens > 0).then_some(serve.draft_tokens));
-    let cpu_only = serve.draft_model.as_deref().and_then(|draft| {
-        match crate::inspect_draft_model_kind(draft) {
-            Ok(crate::DraftModelKind::DSpark) => Some("--draft-model runs on the CPU backend only"),
-            _ => None,
-        }
-    });
+    let mtp_steps = resolve_mtp_steps(serve.mtp, serve.mtp_steps, serve.draft_tokens);
+    let cpu_only = cpu_only(serve.draft_model.as_deref())?;
     let opts = ModelLoadOpts {
         backend: serve.backend.clone(),
         cache_type: serve.cache_type.clone(),
@@ -1156,14 +1161,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 };
             match &opts.draft_model {
                 Some(draft) => {
-                    if let Ok(crate::DraftModelKind::Sidecar(arch)) =
-                        crate::inspect_draft_model_kind(draft)
-                    {
-                        return Err(format!(
-                            "sidecar draft model ({arch:?}) runs on CUDA only; cannot load on CPU"
-                        )
-                        .into());
-                    }
+                    crate::inspect_draft_model_kind(draft)?.check_backend("cpu", "load")?;
                     if opts.specache.is_some() {
                         style::notice(
                             "--specache is not available with --draft-model; decoding without it",
@@ -1495,6 +1493,41 @@ pub(crate) mod tests {
         .err()
         .expect("must refuse --mtp-steps 0");
         assert!(err.to_string().contains("at least 1"), "{err}");
+
+        assert_eq!(resolve_mtp_steps(false, None, 4), None);
+        assert_eq!(resolve_mtp_steps(true, None, 4), Some(4));
+        assert_eq!(resolve_mtp_steps(true, Some(2), 4), Some(2));
+        assert_eq!(resolve_mtp_steps(true, None, 0), None);
+    }
+
+    #[test]
+    fn load_for_serve_propagates_invalid_draft_model_error() {
+        let opts = ServeLoadOpts {
+            backend: "auto".into(),
+            cache_type: "f32".into(),
+            max_context: Some(64),
+            loops: None,
+            verify: "off".into(),
+            verify_key: None,
+            mtp: false,
+            mtp_steps: None,
+            draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
+            draft_model: Some(PathBuf::from("/nonexistent/mantle-serve-draft.mcf")),
+            draft_tokens: 0,
+            draft_confidence: 0.0,
+            draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
+            lookup: 0,
+            lookup_index: None,
+            prefix_cache_tokens: 0,
+            max_parked_sequences: 0,
+            specache: None,
+            sigma: crate::sigma::Request::default(),
+        };
+        let err = match load_for_serve(Path::new("missing.mcf"), &opts) {
+            Ok(_) => panic!("missing draft model must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("open draft model"), "{err}");
     }
 
     #[test]

@@ -469,6 +469,16 @@ fn parse_cpu_sigma_kv(cache_type: &str) -> (mantle_engine::kv::KvDtype, &'static
     }
 }
 
+#[cfg(any(feature = "cuda", test))]
+fn auto_cpu_fallback_notice(cache_type: &str, err_text: &str) -> String {
+    if cache_type != "f32" {
+        let (_, kv_label) = parse_cpu_sigma_kv(cache_type);
+        format!("backend auto: using CPU with {kv_label} KV ({err_text})")
+    } else {
+        format!("backend auto: using CPU ({err_text})")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_backend(
     path: &Path,
@@ -533,10 +543,7 @@ fn load_backend(
                         "backend auto: using CPU ({err}); quantize to k4/nq4 with \
                          `mantle quantize` to fit in VRAM"
                     ),
-                    _ if cache_type != "f32" => {
-                        format!("backend auto: using CPU with f32 KV ({err})")
-                    }
-                    _ => format!("backend auto: using CPU ({err})"),
+                    other => auto_cpu_fallback_notice(cache_type, &other.to_string()),
                 };
                 style::notice(&notice);
             }
@@ -1503,5 +1510,25 @@ mod tests {
         assert_eq!(ran.prompt_len, 2);
         assert_eq!(ran.result.stats.tokens_generated, 2);
         assert_eq!(driver.context_tokens(), &[1, 2]);
+    }
+
+    #[test]
+    fn auto_cpu_fallback_notice_reports_actual_kv_dtype() {
+        assert_eq!(
+            auto_cpu_fallback_notice("f32", "no driver"),
+            "backend auto: using CPU (no driver)"
+        );
+        assert_eq!(
+            auto_cpu_fallback_notice("f16", "no driver"),
+            "backend auto: using CPU with f16 KV (no driver)"
+        );
+        assert_eq!(
+            auto_cpu_fallback_notice("q8", "no driver"),
+            "backend auto: using CPU with q8 KV (no driver)"
+        );
+        assert_eq!(
+            auto_cpu_fallback_notice("fp4", "no driver"),
+            "backend auto: using CPU with f32 KV (no driver)"
+        );
     }
 }

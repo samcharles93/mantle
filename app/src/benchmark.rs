@@ -13,6 +13,7 @@ use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
+use mantle_engine::nextn_mtp::NextnMtpModel;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
@@ -574,6 +575,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let cache_type = crate::kv_dtype(&args.cache_type);
     let specache = args.specache.options();
+    let mtp_steps = crate::turn::resolve_mtp_steps(args.mtp, args.mtp_steps, args.draft_tokens);
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -596,7 +598,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             cpu_only: None,
             profile: args.profile,
             mtp: args.mtp,
-            mtp_steps: args.mtp_steps,
+            mtp_steps,
             draft_verify_rollback: args.draft_verify_rollback,
             draft_model: args.draft_model.as_deref(),
             draft_tokens: args.draft_tokens,
@@ -664,7 +666,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!("Warmup:   {} runs", args.warmup);
     println!("Runs:     {}", args.runs);
     if args.mtp {
-        match args.mtp_steps {
+        match mtp_steps {
             Some(steps) => println!("MTP:      enabled (steps={steps})"),
             None => println!("MTP:      enabled"),
         }
@@ -739,10 +741,15 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                         "--specache is not available with --mtp; benchmarking without it",
                     );
                 }
-                let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
-                let mut generator = Generator::new(model, sampler, decoder, stop);
-                let (results, meta) =
-                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
+                let (results, meta) = if instance.nextn_mtp.is_some() {
+                    let model = NextnMtpModel::new(*instance, mtp_steps)?;
+                    let mut generator = Generator::new(model, sampler, decoder, stop);
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+                } else {
+                    let model = InklingMtpModel::new(*instance, passes, mtp_steps)?;
+                    let mut generator = Generator::new(model, sampler, decoder, stop);
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+                };
                 (results, meta, resident_mib(), None)
             } else if let Some(draft) = &args.draft_model {
                 if specache.is_some() {

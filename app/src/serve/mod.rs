@@ -217,7 +217,7 @@ pub(crate) struct ServeArgs {
     )]
     pub decide_cache_size: usize,
 
-    /// DSpark draft MCF; enables speculative decoding against it
+    /// DSpark or sidecar (DFlash2/DSpine2) draft MCF; enables speculative decoding against it
     #[arg(
         long = "draft-model",
         value_name = "PATH",
@@ -245,7 +245,7 @@ pub(crate) struct ServeArgs {
     )]
     pub draft_confidence: f64,
 
-    /// Enable integrated Inkling MTP speculative decoding when present in the model
+    /// Enable integrated Inkling/Qwen4 MTP speculative decoding when present in the model
     #[arg(long = "mtp", env = "MANTLE_MTP", help_heading = "Performance")]
     pub mtp: bool,
 
@@ -547,52 +547,31 @@ fn validate_load_flags(flags: LoadFlagCheck<'_>, label: &str) -> Result<(), Stri
     if loops == Some(0) {
         return Err(format!("{label}: --loops must be at least 1"));
     }
-    if mtp && draft_model.is_some() {
+    crate::turn::validate_speculative_flags(
+        mtp,
+        mtp_steps,
+        draft_model.map(PathBuf::as_path),
+        lookup,
+        lookup_index.map(PathBuf::as_path),
+    )
+    .map_err(|err| format!("{label}: {err}"))?;
+    if mtp && backend.trim().eq_ignore_ascii_case("vulkan") {
         return Err(format!(
-            "{label}: --mtp and --draft-model cannot be combined"
+            "{label}: --mtp is not supported on the Vulkan backend (use --backend cpu or --backend cuda)"
         ));
     }
-    if lookup > 0 && (mtp || draft_model.is_some()) {
-        return Err(format!(
-            "{label}: --lookup cannot be combined with --mtp or --draft-model"
-        ));
+    if let Some(draft) = draft_model {
+        crate::inspect_draft_model_kind(draft)
+            .map_err(|err| format!("{label}: {err}"))?
+            .check_backend(backend, label)?;
     }
-    if mtp_steps.is_some() && !mtp {
-        return Err(format!("{label}: --mtp-steps requires --mtp"));
-    }
-    if mtp_steps == Some(0) {
-        return Err(format!("{label}: --mtp-steps must be at least 1"));
-    }
-    if let Some(draft) = draft_model
-        && backend != "auto"
+    if let Some(dir) = lookup_index
+        && !dir.is_dir()
     {
-        match crate::inspect_draft_model_kind(draft)? {
-            crate::DraftModelKind::DSpark => {
-                if backend != "cpu" {
-                    return Err(format!(
-                        "{label}: --draft-model runs on the CPU backend only"
-                    ));
-                }
-            }
-            crate::DraftModelKind::Sidecar(_) => {
-                if backend != "cuda" {
-                    return Err(format!(
-                        "{label}: sidecar --draft-model requires CUDA, not --backend {backend}"
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(dir) = lookup_index {
-        if lookup == 0 {
-            return Err(format!("{label}: --lookup-index requires --lookup"));
-        }
-        if !dir.is_dir() {
-            return Err(format!(
-                "{label}: --lookup-index {} is not an existing directory",
-                dir.display()
-            ));
-        }
+        return Err(format!(
+            "{label}: --lookup-index {} is not an existing directory",
+            dir.display()
+        ));
     }
     Ok(())
 }
@@ -674,9 +653,31 @@ fn build_model_profiles(
                 .register_alias(key.clone(), target_path)
                 .map_err(|err| format!("models.{key}: {err}"))?;
         }
-        let resolved_opts =
+        let mut resolved_opts =
             config::resolve_serve_load_opts(main_opts, profile, models_dir, config_dir)?;
-        validate_serve_load_opts(&resolved_opts, &format!("models.{key}"))?;
+        let label = format!("models.{key}");
+        if profile.backend.is_none()
+            && let Some(draft) = resolved_opts.draft_model.as_deref()
+            && !resolved_opts.backend.trim().eq_ignore_ascii_case("auto")
+            && crate::turn::validate_speculative_flags(
+                resolved_opts.mtp,
+                resolved_opts.mtp_steps,
+                Some(draft),
+                resolved_opts.lookup,
+                resolved_opts.lookup_index.as_deref(),
+            )
+            .is_ok()
+        {
+            let kind =
+                crate::inspect_draft_model_kind(draft).map_err(|err| format!("{label}: {err}"))?;
+            let (effective_backend, notice) =
+                kind.resolve_backend(&resolved_opts.backend, &label, true)?;
+            if let Some(msg) = notice {
+                style::notice(&msg);
+            }
+            resolved_opts.backend = effective_backend;
+        }
+        validate_serve_load_opts(&resolved_opts, &label)?;
         model_opts.insert(stem_key.clone(), resolved_opts);
         model_sampling.insert(stem_key, profile.sampler_overrides(cfg));
     }
@@ -2743,6 +2744,7 @@ mod tests {
                 .env_remove("MANTLE_MTP")
                 .env_remove("MANTLE_MTP_STEPS")
                 .env_remove("MANTLE_DRAFT_MODEL")
+                .env_remove("MANTLE_BACKEND")
                 .status()
                 .expect("re-exec");
             assert!(status.success());
@@ -2862,6 +2864,46 @@ mod tests {
         };
         let err = validate_args(&zero_loops).expect_err("--loops 0 must fail");
         assert!(err.contains("--loops"), "{err}");
+
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--draft-model",
+            "/nonexistent/mantle-missing-draft.mcf",
+        ])
+        .expect("parse missing --draft-model under auto");
+        let Some(crate::Commands::Serve(missing_draft)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&missing_draft)
+            .expect_err("missing --draft-model must fail fast under backend auto");
+        assert!(err.contains("open draft model"), "{err}");
+
+        let corrupt = write_stub("corrupt.mcf", br#"{"architectures":["UnknownModel"]}"#);
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--draft-model",
+            corrupt.to_str().expect("utf8"),
+        ])
+        .expect("parse corrupt --draft-model under auto");
+        let Some(crate::Commands::Serve(corrupt_draft)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&corrupt_draft)
+            .expect_err("unrecognised --draft-model must fail fast under backend auto");
+        assert!(err.contains("not a recognised draft model"), "{err}");
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve", "--backend", "vulkan", "--mtp"])
+                .expect("parse --backend vulkan --mtp");
+        let Some(crate::Commands::Serve(vulkan_mtp)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err =
+            validate_args(&vulkan_mtp).expect_err("--backend vulkan --mtp must fail at startup");
+        assert!(err.contains("Vulkan"), "{err}");
+        assert!(err.contains("--mtp"), "{err}");
     }
 
     #[test]
@@ -3624,6 +3666,15 @@ mod tests {
         });
     }
 
+    fn write_stub_drafter(path: &Path, arch: &str) {
+        let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        let json = format!(r#"{{"architectures":["{arch}"]}}"#);
+        w.write_section(mcf::SectionType::HF_CONFIG_JSON, 1, json.as_bytes())
+            .expect("cfg");
+        w.finalise().expect("finalise");
+        std::fs::write(path, w.into_inner().into_inner()).expect("write");
+    }
+
     #[test]
     fn build_model_profiles_registers_aliases_and_sampling_overrides() {
         let root = std::env::temp_dir().join(format!("mantle-serve-cfg-{}", std::process::id()));
@@ -3631,7 +3682,7 @@ mod tests {
         let models_dir = root.join("models");
         std::fs::create_dir_all(models_dir.join("drafters")).expect("mkdir");
         std::fs::write(models_dir.join("base.mcf"), b"stub").expect("write");
-        std::fs::write(models_dir.join("drafters/d.mcf"), b"stub").expect("write");
+        write_stub_drafter(&models_dir.join("drafters/d.mcf"), "Qwen3DSparkModel");
 
         let yaml = r#"
 models_dir: /unused
@@ -3683,6 +3734,162 @@ models:
         assert_eq!(model_sampling["base-draft"].min_p, Some(0.05));
         assert_eq!(model_sampling["base-draft"].repeat_penalty, Some(1.05));
         assert_eq!(model_sampling["base-draft"].seed, Some(123));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_model_profiles_defers_inherited_backend_and_rejects_explicit_mismatch() {
+        let root = std::env::temp_dir().join(format!(
+            "mantle-serve-profile-backend-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let models_dir = root.join("models");
+        std::fs::create_dir_all(models_dir.join("drafters")).expect("mkdir");
+        std::fs::write(models_dir.join("base.mcf"), b"stub").expect("write");
+        write_stub_drafter(&models_dir.join("drafters/dspark.mcf"), "Qwen3DSparkModel");
+        write_stub_drafter(
+            &models_dir.join("drafters/dflash2.mcf"),
+            "DFlash2DraftModel",
+        );
+
+        let make_opts = |backend: &str| ServeLoadOpts {
+            backend: backend.into(),
+            cache_type: "q8".into(),
+            max_context: Some(4096),
+            loops: None,
+            verify: "auto".into(),
+            verify_key: None,
+            mtp: false,
+            mtp_steps: None,
+            draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
+            draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
+            draft_model: None,
+            draft_tokens: 0,
+            draft_confidence: 0.0,
+            lookup: 0,
+            lookup_index: None,
+            prefix_cache_tokens: 1024,
+            max_parked_sequences: 16,
+            specache: None,
+            sigma: crate::sigma::Request::default(),
+        };
+
+        // Inherited global backend: cuda defers to cpu for DSpark.
+        let cfg: config::Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  dspark-inherited:
+    model: base
+    draft_model: drafters/dspark.mcf
+"#,
+        )
+        .expect("parse");
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let (opts, _) = build_model_profiles(
+            &cfg,
+            &make_opts("cuda"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect("inherited cuda must defer to cpu for DSpark");
+        assert_eq!(opts["dspark-inherited"].backend, "cpu");
+
+        // Explicit profile backend: cuda rejects DSpark loudly.
+        let cfg: config::Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  dspark-explicit:
+    model: base
+    backend: cuda
+    draft_model: drafters/dspark.mcf
+"#,
+        )
+        .expect("parse");
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let err = build_model_profiles(
+            &cfg,
+            &make_opts("cuda"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect_err("explicit cuda must reject DSpark");
+        assert!(err.contains("models.dspark-explicit"), "{err}");
+        assert!(err.contains("DSpark"), "{err}");
+        assert!(err.contains("CPU backend only"), "{err}");
+        assert!(err.contains("backend: cpu"), "{err}");
+
+        // Inherited global backend: cpu defers to cuda for DFlash2.
+        let cfg: config::Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  dflash-inherited:
+    model: base
+    draft_model: drafters/dflash2.mcf
+"#,
+        )
+        .expect("parse");
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let (opts, _) = build_model_profiles(
+            &cfg,
+            &make_opts("cpu"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect("inherited cpu must defer to cuda for DFlash2");
+        assert_eq!(opts["dflash-inherited"].backend, "cuda");
+
+        // Explicit profile backend: cpu rejects DFlash2 loudly.
+        let cfg: config::Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  dflash-explicit:
+    model: base
+    backend: cpu
+    draft_model: drafters/dflash2.mcf
+"#,
+        )
+        .expect("parse");
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let err = build_model_profiles(
+            &cfg,
+            &make_opts("cpu"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect_err("explicit cpu must reject DFlash2");
+        assert!(err.contains("models.dflash-explicit"), "{err}");
+        assert!(err.contains("DFlash2"), "{err}");
+        assert!(err.contains("backend: cuda"), "{err}");
+
+        // Explicit profile backend: vulkan rejects mtp loudly.
+        let cfg: config::Config = serde_yaml_ng::from_str(
+            r#"
+models:
+  vulkan-mtp:
+    model: base
+    backend: vulkan
+    mtp: true
+"#,
+        )
+        .expect("parse");
+        let mut catalog = ModelCatalog::new(Some(models_dir.clone()));
+        let err = build_model_profiles(
+            &cfg,
+            &make_opts("auto"),
+            &mut catalog,
+            Some(&models_dir),
+            None,
+        )
+        .expect_err("explicit vulkan + mtp must fail");
+        assert!(err.contains("models.vulkan-mtp"), "{err}");
+        assert!(err.contains("Vulkan"), "{err}");
+        assert!(err.contains("--mtp"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
