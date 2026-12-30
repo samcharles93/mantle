@@ -530,6 +530,9 @@ pub struct DeviceOptions {
     /// the planning budget and live free-VRAM checks without enabling manual
     /// `vram_budget` overrides.
     pub sidecar_vram_reserve: usize,
+    /// Sidecar architecture to be attached post-load, used to keep auto-QSA
+    /// SpeCache enabled for `DFlash2` while skipping it for `DSpine2`.
+    pub sidecar_arch: Option<SidecarArch>,
     /// Cached-int8 decode kernel. See [`Int8Decode`].
     pub int8_decode: Int8Decode,
     /// KV cache storage dtype. See [`DeviceKvType`].
@@ -597,6 +600,7 @@ impl Default for DeviceOptions {
             max_context: 4096,
             vram_budget: None,
             sidecar_vram_reserve: 0,
+            sidecar_arch: None,
             int8_decode: Int8Decode::Fast,
             kv_type: DeviceKvType::F16,
             graph_replay: true,

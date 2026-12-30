@@ -1653,10 +1653,11 @@ pub(super) fn resolve_auto_qsa_specache_with(
     }
     if !auto_enabled
         || options.kv_type == DeviceKvType::Fp4
-        // Skip auto-QSA SpeCache whenever a sidecar drafter reserves VRAM,
-        // because `DeviceOptions` does not distinguish DSpine2 (which reads
-        // dense target KV caches directly) from DFlash2.
-        || options.sidecar_vram_reserve > 0
+        // Skip auto-QSA SpeCache for DSpine2 (which reads dense target KV
+        // caches directly) and conservatively when a caller reserves sidecar
+        // VRAM without identifying the sidecar architecture.
+        || options.sidecar_arch == Some(SidecarArch::DSpine2)
+        || (options.sidecar_arch.is_none() && options.sidecar_vram_reserve > 0)
         || is_looped
         || is_latent_loop
         || placement != MoePlacement::Auto
@@ -2580,14 +2581,15 @@ mod tests {
             "auto-QSA SpeCache should engage when no sidecar reserve is set"
         );
 
-        let sidecar_opts = DeviceOptions {
+        let dflash_opts = DeviceOptions {
             sidecar_vram_reserve: 256 << 20,
+            sidecar_arch: Some(SidecarArch::DFlash2),
             ..base_opts
         };
         assert!(
             resolve_auto_qsa_specache_with(
                 &instance,
-                &sidecar_opts,
+                &dflash_opts,
                 MoePlacement::Auto,
                 1,
                 false,
@@ -2595,9 +2597,51 @@ mod tests {
                 tight_budget,
                 true,
             )
-            .expect("auto with sidecar")
+            .expect("auto with dflash2")
+            .is_some(),
+            "auto-QSA SpeCache should stay enabled for DFlash2"
+        );
+
+        let dspine_opts = DeviceOptions {
+            sidecar_vram_reserve: 256 << 20,
+            sidecar_arch: Some(SidecarArch::DSpine2),
+            ..base_opts
+        };
+        assert!(
+            resolve_auto_qsa_specache_with(
+                &instance,
+                &dspine_opts,
+                MoePlacement::Auto,
+                1,
+                false,
+                false,
+                tight_budget,
+                true,
+            )
+            .expect("auto with dspine2")
             .is_none(),
-            "auto-QSA SpeCache must be skipped when sidecar_vram_reserve > 0"
+            "auto-QSA SpeCache must be skipped for DSpine2"
+        );
+
+        let unknown_sidecar_opts = DeviceOptions {
+            sidecar_vram_reserve: 256 << 20,
+            sidecar_arch: None,
+            ..base_opts
+        };
+        assert!(
+            resolve_auto_qsa_specache_with(
+                &instance,
+                &unknown_sidecar_opts,
+                MoePlacement::Auto,
+                1,
+                false,
+                false,
+                tight_budget,
+                true,
+            )
+            .expect("auto with untyped sidecar reserve")
+            .is_none(),
+            "auto-QSA SpeCache must be skipped when sidecar_vram_reserve > 0 without sidecar_arch"
         );
 
         // Explicit SpeCache still passes through so attach_sidecar enforces

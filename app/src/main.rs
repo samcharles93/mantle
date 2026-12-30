@@ -2395,6 +2395,10 @@ fn load_cuda(
             || trimmed.eq_ignore_ascii_case("true")
             || trimmed.eq_ignore_ascii_case("yes")
     });
+    let sidecar_arch = match draft_kind {
+        Some(DraftModelKind::Sidecar(arch)) => Some(arch),
+        _ => None,
+    };
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
         max_context: match req.max_context {
@@ -2402,6 +2406,7 @@ fn load_cuda(
             Some(context) => context,
         },
         sidecar_vram_reserve,
+        sidecar_arch,
         kv_type: device_kv_type(load_opts.cache_type, req.fp4_kv),
         disable_swa: load_opts.disable_swa,
         fit_context: req
