@@ -222,27 +222,39 @@ test-aarch64 *args:
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="qemu-aarch64 -cpu max" \
         cargo test --target aarch64-unknown-linux-musl {{ args }}
 
-# Create an annotated v<commit-count> release tag on a clean HEAD
+# Tag HEAD with v<commit-count> and atomically push the branch and tag to origin
 [group('release')]
 release:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -n "$(git status --porcelain)" ]; then
-        echo "working tree is dirty; commit or stash changes before tagging" >&2
+        echo "working tree is dirty; commit or stash changes before releasing" >&2
         exit 1
     fi
     if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-        echo "cannot tag from a shallow clone; fetch full history first" >&2
+        echo "cannot release from a shallow clone; fetch full history first" >&2
+        exit 1
+    fi
+    branch="$(git symbolic-ref --quiet --short HEAD || true)"
+    if [ -z "$branch" ]; then
+        echo "HEAD is detached; check out a branch before releasing" >&2
         exit 1
     fi
     count="$(git rev-list --count HEAD)"
     tag="v${count}"
+    head_sha="$(git rev-parse HEAD)"
     if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-        echo "tag ${tag} already exists" >&2
-        exit 1
+        tag_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}")"
+        if [ "$tag_sha" != "$head_sha" ]; then
+            echo "tag ${tag} already exists on ${tag_sha:0:7}, not HEAD (${head_sha:0:7})" >&2
+            exit 1
+        fi
+        echo "reusing tag ${tag} on ${head_sha:0:7}"
+    else
+        git tag -a "$tag" -m "Mantle $tag"
+        echo "created tag ${tag} on ${head_sha:0:7}"
     fi
-    git tag -a "$tag" -m "Mantle $tag"
-    echo "created tag ${tag} on $(git rev-parse --short HEAD); push with: git push origin ${tag}"
+    git push --atomic origin "$branch" "$tag"
 
 # --- Internal steps composed by `check` (still callable directly by name) ---
 
