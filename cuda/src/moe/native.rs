@@ -2,6 +2,7 @@
 
 use super::{RoutedActivation, TableGateUpLayout};
 use crate::ffi;
+use crate::host_transfer::{AsyncEvent, PinnedByteBuffer};
 use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
 
 use mantle_engine::model::NativeExpertMat;
@@ -1050,16 +1051,41 @@ pub(super) fn alloc_native_staging(
     })
 }
 
+unsafe fn upload_raw_h2d(
+    stream: ffi::CudaStream,
+    dst: *mut u8,
+    src: *const u8,
+    bytes: usize,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    // SAFETY: caller validated `dst` and `src` cover `bytes` live bytes and
+    // `stream` is live.
+    let code = unsafe {
+        ffi::cudaMemcpyAsync(
+            dst.cast(),
+            src.cast(),
+            bytes,
+            ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+            stream,
+        )
+    };
+    check(code, op)
+}
+
 impl NativeExpertWeights {
-    /// Copies codes, scales, and optional per-expert factors for `expert_ids`
-    /// from host `mat` into slots `0..expert_ids.len()` of this staging buffer.
-    pub(super) fn stage_from_mat(
+    /// Packs codes, scales, and optional per-expert factors for `expert_ids`
+    /// from host `mat` into contiguous regions of `dst` and returns
+    /// `(codes_len, scales_len, factors_len)`.
+    pub(super) fn pack_into_pinned(
         &self,
-        cuda: &Cuda,
         mat: &NativeExpertMat,
         expert_ids: &[usize],
-    ) -> Result<(), CudaError> {
-        const OP: &str = "NativeExpertWeights::stage_from_mat";
+        dst: &mut [u8],
+    ) -> Result<(usize, usize, usize), CudaError> {
+        const OP: &str = "NativeExpertWeights::pack_into_pinned";
         if expert_ids.len() > self.experts() {
             return Err(CudaError::invalid(
                 OP,
@@ -1095,6 +1121,22 @@ impl NativeExpertWeights {
             ),
             None => None,
         };
+        let n = expert_ids.len();
+        let codes_len = n * codes_per;
+        let scales_len = n * scales_per;
+        let factors_len = if self.factors_dev.is_some() { n * 4 } else { 0 };
+        let total = codes_len + scales_len + factors_len;
+        if dst.len() < total {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "pinned stage {} B smaller than required {total} B",
+                    dst.len()
+                ),
+            ));
+        }
+        let (codes_dst, rest) = dst.split_at_mut(codes_len);
+        let (scales_dst, factors_dst) = rest.split_at_mut(scales_len);
         for (slot, &expert) in expert_ids.iter().enumerate() {
             if expert >= src.experts {
                 return Err(CudaError::invalid(
@@ -1106,22 +1148,75 @@ impl NativeExpertWeights {
             let c_bytes = raw
                 .get(c_src..c_src + codes_per)
                 .ok_or_else(|| CudaError::invalid(OP, "expert codes outside payload"))?;
-            self.codes
-                .upload_bytes_at(cuda, slot * codes_per, c_bytes)?;
+            codes_dst[slot * codes_per..(slot + 1) * codes_per].copy_from_slice(c_bytes);
 
             let s_src = scales_base + expert * scales_per;
             let s_bytes = raw
                 .get(s_src..s_src + scales_per)
                 .ok_or_else(|| CudaError::invalid(OP, "expert scales outside payload"))?;
-            self.scales
-                .upload_bytes_at(cuda, slot * scales_per, s_bytes)?;
+            scales_dst[slot * scales_per..(slot + 1) * scales_per].copy_from_slice(s_bytes);
 
-            if let (Some(f_base), Some(f_dev)) = (factors_base, &self.factors_dev) {
+            if let Some(f_base) = factors_base {
                 let f_src = f_base + expert * 4;
                 let f_bytes = raw
                     .get(f_src..f_src + 4)
                     .ok_or_else(|| CudaError::invalid(OP, "expert factor outside payload"))?;
-                f_dev.upload_bytes_at(cuda, slot, f_bytes)?;
+                factors_dst[slot * 4..(slot + 1) * 4].copy_from_slice(f_bytes);
+            }
+        }
+        Ok((codes_len, scales_len, factors_len))
+    }
+
+    /// Issues one coalesced `cudaMemcpyAsync` per buffer (`codes`, `scales`,
+    /// optional `factors_dev`) from a live pinned staging region onto `stream`.
+    ///
+    /// # Safety
+    ///
+    /// `src` must point to at least `codes_len + scales_len + factors_len` live
+    /// page-locked host bytes that remain unmodified until `stream` completes
+    /// the queued copies.
+    pub(super) unsafe fn upload_packed_on_stream(
+        &self,
+        stream: ffi::CudaStream,
+        src: *const u8,
+        codes_len: usize,
+        scales_len: usize,
+        factors_len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "NativeExpertWeights::upload_packed_on_stream";
+        if codes_len > self.codes.byte_len() || scales_len > self.scales.byte_len() {
+            return Err(CudaError::invalid(
+                OP,
+                "packed region exceeds staging device buffer",
+            ));
+        }
+        // SAFETY: caller guarantees `src` holds all packed bytes and `codes_len`
+        // / `scales_len` fit inside the device allocations checked above.
+        unsafe {
+            upload_raw_h2d(stream, self.codes.u8_ptr(OP)?, src, codes_len, OP)?;
+            upload_raw_h2d(
+                stream,
+                self.scales.u8_ptr(OP)?,
+                src.add(codes_len),
+                scales_len,
+                OP,
+            )?;
+            if factors_len > 0
+                && let Some(f_dev) = &self.factors_dev
+            {
+                if factors_len > f_dev.byte_len() {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "packed factors exceed staging device buffer",
+                    ));
+                }
+                upload_raw_h2d(
+                    stream,
+                    f_dev.f32_ptr(OP)?.cast::<u8>(),
+                    src.add(codes_len + scales_len),
+                    factors_len,
+                    OP,
+                )?;
             }
         }
         Ok(())
@@ -1129,14 +1224,17 @@ impl NativeExpertWeights {
 }
 
 /// Bounded device staging bank for host-resident native (`NVFP4` / `MXFP8`)
-/// stacked MoE experts.
+/// stacked MoE experts with a reusable contiguous pinned host buffer.
 ///
 /// Single-token decode stages active experts in chunks of up to `cap` using
 /// `routed_gate_up_act` and `routed_down_accum`. Prefill streams unique active
-/// experts in waves fitting within [`DEFAULT_NATIVE_STAGE_BYTES`].
+/// experts in waves across two ping-pong banks overlapping H2D DMA with MMA.
 pub struct NativeExpertStage {
     pub(super) gate_up: NativeExpertWeights,
     pub(super) down: NativeExpertWeights,
+    pinned: PinnedByteBuffer,
+    h2d_done: AsyncEvent,
+    h2d_pending: bool,
     cap: usize,
     decode_indices: Option<DeviceBuffer>,
     decode_weights: Option<DeviceBuffer>,
@@ -1144,8 +1242,8 @@ pub struct NativeExpertStage {
 }
 
 impl NativeExpertStage {
-    /// Allocates a staging bank for `cap` experts matching `gu_layout` and
-    /// `dn_layout`.
+    /// Allocates a staging bank and pinned host transfer buffer for `cap`
+    /// experts matching `gu_layout` and `dn_layout`.
     pub fn new(
         cuda: &Cuda,
         gu_layout: &NativeExpertLayout,
@@ -1154,14 +1252,39 @@ impl NativeExpertStage {
     ) -> Result<Self, CudaError> {
         let gate_up = alloc_native_staging(cuda, gu_layout, cap)?;
         let down = alloc_native_staging(cuda, dn_layout, cap)?;
+        let single_bytes = native_single_expert_bytes(gu_layout, dn_layout);
+        let pinned_bytes = cap
+            .checked_mul(single_bytes)
+            .ok_or_else(|| CudaError::invalid("NativeExpertStage::new", "pinned size overflows"))?;
+        let pinned = PinnedByteBuffer::alloc(pinned_bytes)?;
+        let h2d_done = AsyncEvent::new()?;
         Ok(Self {
             gate_up,
             down,
+            pinned,
+            h2d_done,
+            h2d_pending: false,
             cap,
             decode_indices: None,
             decode_weights: None,
             decode_act: None,
         })
+    }
+
+    /// Synchronises any pending H2D DMA reading `self.pinned`.
+    pub(crate) fn sync_h2d(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_done.synchronize();
+            self.h2d_pending = false;
+        }
+    }
+
+    /// Orders `stream` after the most recent H2D DMA into this bank.
+    pub(crate) fn wait_h2d_on(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        if self.h2d_pending {
+            self.h2d_done.wait_on(stream)?;
+        }
+        Ok(())
     }
 
     /// Maximum experts staged simultaneously in one wave.
@@ -1204,17 +1327,56 @@ impl NativeExpertStage {
             + self.decode_act.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
+    /// Packs `expert_ids` from host `gu_mat` and `dn_mat` into the reusable
+    /// pinned host buffer and issues coalesced async H2D transfers onto
+    /// `stream`, recording `h2d_done` on `stream`.
+    pub(crate) fn stage_experts_on_stream(
+        &mut self,
+        stream: ffi::CudaStream,
+        gu_mat: &NativeExpertMat,
+        dn_mat: &NativeExpertMat,
+        expert_ids: &[usize],
+    ) -> Result<(), CudaError> {
+        if expert_ids.is_empty() {
+            return Ok(());
+        }
+        // Ensure no previous DMA still reads `self.pinned` before overwriting it.
+        if self.h2d_pending {
+            self.h2d_done.synchronize()?;
+            self.h2d_pending = false;
+        }
+        let dst = self.pinned.as_mut_slice();
+        let (gu_c, gu_s, gu_f) = self.gate_up.pack_into_pinned(gu_mat, expert_ids, dst)?;
+        let gu_total = gu_c + gu_s + gu_f;
+        let (dn_c, dn_s, dn_f) =
+            self.down
+                .pack_into_pinned(dn_mat, expert_ids, &mut dst[gu_total..])?;
+        let base = self.pinned.as_ptr();
+        // SAFETY: `pack_into_pinned` wrote `gu_total + dn_c + dn_s + dn_f`
+        // bytes inside `self.pinned`, and `h2d_done` is recorded right after so
+        // callers wait before reusing or dropping `self.pinned`.
+        unsafe {
+            self.gate_up
+                .upload_packed_on_stream(stream, base, gu_c, gu_s, gu_f)?;
+            self.down
+                .upload_packed_on_stream(stream, base.add(gu_total), dn_c, dn_s, dn_f)?;
+        }
+        self.h2d_done.record(stream)?;
+        self.h2d_pending = true;
+        Ok(())
+    }
+
     /// Stages `expert_ids` from host `gu_mat` and `dn_mat` into slots
-    /// `0..expert_ids.len()` of this staging bank.
+    /// `0..expert_ids.len()` of this staging bank via coalesced pinned async
+    /// DMA on `cuda.stream`.
     pub fn stage_experts(
-        &self,
+        &mut self,
         cuda: &Cuda,
         gu_mat: &NativeExpertMat,
         dn_mat: &NativeExpertMat,
         expert_ids: &[usize],
     ) -> Result<(), CudaError> {
-        self.gate_up.stage_from_mat(cuda, gu_mat, expert_ids)?;
-        self.down.stage_from_mat(cuda, dn_mat, expert_ids)
+        self.stage_experts_on_stream(cuda.stream, gu_mat, dn_mat, expert_ids)
     }
 
     /// Executes single-token cold routed experts on the device by staging
@@ -1310,5 +1472,11 @@ impl NativeExpertStage {
             )?;
         }
         Ok(())
+    }
+}
+
+impl Drop for NativeExpertStage {
+    fn drop(&mut self) {
+        self.sync_h2d();
     }
 }

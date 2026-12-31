@@ -1,17 +1,21 @@
 //! Native NVFP4 and MXFP8 grouped batch and single-token routed FFN.
 
 use super::{
-    BatchChunkIo, DEFAULT_NATIVE_STAGE_BYTES, HostGroupScratch, MOE_BATCH_BUDGET_BYTES,
-    MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M, NATIVE_MMA_BK, NATIVE_MMA_BUDGET_BYTES,
-    NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N, NativeExpertStage, NativeExpertWeights,
-    RoutedActivation, RoutedScratch, SMALL_BATCH_DIRECT_MAX, TableGateUpLayout, activate,
-    build_expert_groups_tiled, check_router_buffer, native_mma_supported,
-    native_single_expert_bytes, plan_ptrs, project_router_row, route_batch, run_batch_chunks,
-    score_mode, validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
+    BatchChunkIo, HostGroupScratch, MOE_BATCH_BUDGET_BYTES, MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M,
+    NATIVE_MMA_BK, NATIVE_MMA_BUDGET_BYTES, NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N,
+    NativeExpertStage, NativeExpertWeights, RoutedActivation, RoutedScratch,
+    SMALL_BATCH_DIRECT_MAX, TableGateUpLayout, activate, build_expert_groups_tiled,
+    check_router_buffer, native_mma_supported, native_single_expert_bytes, plan_ptrs,
+    project_router_row, route_batch, run_batch_chunks, score_mode, validate_routed_batch_io,
+    validate_routed_shape, weighted_reduce_batch,
 };
+use crate::host_transfer::{AsyncEvent, CopyStream};
 use crate::{Blas, Cuda, CudaError, DType, DeviceBuffer, convert_f32_to_bf16_n, moe_router};
 use mantle_engine::RouterScore;
 use mantle_engine::model::NativeExpertMat;
+
+/// Per-bank VRAM budget for the two-bank ping-pong native expert stage (32 MiB total).
+const NATIVE_PING_PONG_BANK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct NativeBatchBufs {
     pub(super) cap_tokens: usize,
@@ -148,21 +152,47 @@ impl BatchChunkIo for NativeBatchBufs {
     }
 }
 
-/// Reusable prefill-scoped scratch for [`routed_ffn_batch`].
+/// Reusable prefill-scoped scratch for [`routed_ffn_batch`] and
+/// [`routed_native_host_batch_streamed`].
 ///
 /// Allocates lazily on first use with a bounded temporary VRAM budget and
-/// releases all device memory when dropped.
+/// releases all device and pinned host memory when dropped. `copy_stream` is
+/// declared last so events and staging banks drain before the stream drops.
 #[derive(Default)]
 pub struct NativeRoutedBatchScratch {
     pub(super) bufs: Option<NativeBatchBufs>,
     pub(super) host: HostGroupScratch,
-    pub(super) stage: Option<NativeExpertStage>,
+    pub(super) stages: [Option<NativeExpertStage>; 2],
+    pub(super) compute_done: [Option<AsyncEvent>; 2],
+    pub(super) compute_pending: [bool; 2],
+    pub(super) copy_stream: Option<CopyStream>,
+}
+
+impl Drop for NativeRoutedBatchScratch {
+    fn drop(&mut self) {
+        self.drain_stages();
+    }
 }
 
 impl NativeRoutedBatchScratch {
-    /// Ensures the shared wave-staging bank exists for host-resident native
-    /// (`NVFP4` / `MXFP8`) prefill streaming, halving capacity down to `1` on
-    /// OOM before returning an error.
+    fn drain_stages(&mut self) {
+        for bank in 0..2 {
+            if let Some(st) = self.stages[bank].as_mut() {
+                st.sync_h2d();
+            }
+            if self.compute_pending[bank] {
+                if let Some(ev) = self.compute_done[bank].as_ref() {
+                    let _ = ev.synchronize();
+                }
+                self.compute_pending[bank] = false;
+            }
+        }
+    }
+
+    /// Ensures the shared two-bank ping-pong staging banks exist for
+    /// host-resident native (`NVFP4` / `MXFP8`) prefill streaming, halving
+    /// capacity down to `1` and falling back to one bank on OOM before
+    /// returning an error.
     pub fn ensure_stage(
         &mut self,
         cuda: &Cuda,
@@ -171,25 +201,48 @@ impl NativeRoutedBatchScratch {
         experts: usize,
     ) -> Result<usize, CudaError> {
         let single_bytes = native_single_expert_bytes(&gu_mat.layout, &dn_mat.layout);
-        let target = (DEFAULT_NATIVE_STAGE_BYTES / single_bytes.max(1)).clamp(1, experts.max(1));
-        if let Some(st) = self.stage.as_ref()
-            && st.matches(&gu_mat.layout, &dn_mat.layout, target)
+        let target = (NATIVE_PING_PONG_BANK_BYTES / single_bytes.max(1)).clamp(1, experts.max(1));
+        if let Some(s0) = self.stages[0].as_ref()
+            && s0.matches(&gu_mat.layout, &dn_mat.layout, target)
+            && self.stages[1]
+                .as_ref()
+                .is_none_or(|s1| s1.matches(&gu_mat.layout, &dn_mat.layout, target))
         {
-            return Ok(st.cap());
+            return Ok(match self.stages[1].as_ref() {
+                Some(s1) => s0.cap().min(s1.cap()),
+                None => s0.cap(),
+            });
         }
-        self.stage = None;
+        self.drain_stages();
+        self.stages = [None, None];
         let mut cap = target;
         loop {
             match NativeExpertStage::new(cuda, &gu_mat.layout, &dn_mat.layout, cap) {
-                Ok(st) => {
-                    let actual = st.cap();
-                    self.stage = Some(st);
-                    return Ok(actual);
+                Ok(s0) => {
+                    self.stages[0] = Some(s0);
+                    break;
                 }
                 Err(_) if cap > 1 => cap = (cap / 2).max(1),
                 Err(err) => return Err(err),
             }
         }
+        let bank0_cap = self.stages[0].as_ref().expect("stage 0 allocated").cap();
+        if let Ok(s1) = NativeExpertStage::new(cuda, &gu_mat.layout, &dn_mat.layout, bank0_cap) {
+            self.stages[1] = Some(s1);
+            if self.copy_stream.is_none()
+                && let Ok(cs) = CopyStream::new()
+            {
+                self.copy_stream = Some(cs);
+            }
+            for ev_slot in &mut self.compute_done {
+                if ev_slot.is_none()
+                    && let Ok(ev) = AsyncEvent::new()
+                {
+                    *ev_slot = Some(ev);
+                }
+            }
+        }
+        Ok(bank0_cap)
     }
 
     pub(crate) fn ensure(
@@ -532,7 +585,10 @@ fn routed_native_host_chunk(
     activation: RoutedActivation,
     bufs: &mut NativeBatchBufs,
     host: &mut HostGroupScratch,
-    stage: &NativeExpertStage,
+    stages: &mut [Option<NativeExpertStage>; 2],
+    compute_done: &[Option<AsyncEvent>; 2],
+    compute_pending: &mut [bool; 2],
+    copy_stream: Option<&CopyStream>,
     out: &mut DeviceBuffer,
     n: usize,
     accumulate: bool,
@@ -579,7 +635,14 @@ fn routed_native_host_chunk(
     let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
 
     if grouped.num_tiles > 0 {
-        let bank_cap = stage.cap();
+        let bank_cap = match stages[1].as_ref() {
+            Some(s1) => stages[0]
+                .as_ref()
+                .expect("stage 0 allocated")
+                .cap()
+                .min(s1.cap()),
+            None => stages[0].as_ref().expect("stage 0 allocated").cap(),
+        };
         let num_tiles = grouped.num_tiles;
         // `build_expert_groups_tiled` emits tiles sorted by ascending global
         // expert id, so each wave owns a contiguous tile range and row range.
@@ -628,32 +691,104 @@ fn routed_native_host_chunk(
             bufs.ensure_f32_intermediates(cuda, slots, width)?;
         }
 
-        for wave in waves {
-            stage.stage_experts(cuda, gu_mat, dn_mat, &wave.expert_ids)?;
-            let ptrs = plan_ptrs(
-                &bufs.plan,
-                grouped,
-                wave.tile_begin,
-                wave.tile_count,
-                0,
-                grouped.total_active,
-                OP,
-            )?;
-            run_grouped_native_pair(
-                cuda,
-                &stage.gate_up,
-                &stage.down,
-                &ptrs,
-                wave.tile_count,
-                wave.row_begin,
-                wave.row_count,
-                x,
-                width,
-                layout,
-                activation,
-                use_mma,
-                bufs,
-            )?;
+        let use_ping_pong = stages[1].is_some()
+            && copy_stream.is_some()
+            && compute_done[0].is_some()
+            && compute_done[1].is_some();
+
+        if use_ping_pong {
+            let cs = copy_stream.expect("copy_stream checked");
+            let ev0 = compute_done[0].as_ref().expect("compute_done[0] checked");
+            let ev1 = compute_done[1].as_ref().expect("compute_done[1] checked");
+            let compute_evs = [ev0, ev1];
+
+            if compute_pending[0] {
+                compute_evs[0].wait_on(cs.raw)?;
+            }
+            stages[0]
+                .as_mut()
+                .expect("stage 0 allocated")
+                .stage_experts_on_stream(cs.raw, gu_mat, dn_mat, &waves[0].expert_ids)?;
+
+            for w in 0..waves.len() {
+                let cur_bank = w & 1;
+                let next_bank = cur_bank ^ 1;
+
+                // Queue Wave w+1 H2D onto CopyStream before launching Wave w MMA
+                // so PCIe DMA overlaps with Tensor Core compute on cuda.stream.
+                if w + 1 < waves.len() {
+                    if compute_pending[next_bank] {
+                        compute_evs[next_bank].wait_on(cs.raw)?;
+                    }
+                    stages[next_bank]
+                        .as_mut()
+                        .expect("stage allocated")
+                        .stage_experts_on_stream(
+                            cs.raw,
+                            gu_mat,
+                            dn_mat,
+                            &waves[w + 1].expert_ids,
+                        )?;
+                }
+
+                let cur_stage = stages[cur_bank].as_ref().expect("stage allocated");
+                cur_stage.wait_h2d_on(cuda.stream)?;
+                let ptrs = plan_ptrs(
+                    &bufs.plan,
+                    grouped,
+                    waves[w].tile_begin,
+                    waves[w].tile_count,
+                    0,
+                    grouped.total_active,
+                    OP,
+                )?;
+                run_grouped_native_pair(
+                    cuda,
+                    &cur_stage.gate_up,
+                    &cur_stage.down,
+                    &ptrs,
+                    waves[w].tile_count,
+                    waves[w].row_begin,
+                    waves[w].row_count,
+                    x,
+                    width,
+                    layout,
+                    activation,
+                    use_mma,
+                    bufs,
+                )?;
+                compute_evs[cur_bank].record(cuda.stream)?;
+                compute_pending[cur_bank] = true;
+            }
+        } else {
+            let stage = stages[0].as_mut().expect("stage 0 allocated");
+            for wave in &waves {
+                stage.stage_experts(cuda, gu_mat, dn_mat, &wave.expert_ids)?;
+                let ptrs = plan_ptrs(
+                    &bufs.plan,
+                    grouped,
+                    wave.tile_begin,
+                    wave.tile_count,
+                    0,
+                    grouped.total_active,
+                    OP,
+                )?;
+                run_grouped_native_pair(
+                    cuda,
+                    &stage.gate_up,
+                    &stage.down,
+                    &ptrs,
+                    wave.tile_count,
+                    wave.row_begin,
+                    wave.row_count,
+                    x,
+                    width,
+                    layout,
+                    activation,
+                    use_mma,
+                    bufs,
+                )?;
+            }
         }
     }
 
@@ -731,7 +866,10 @@ pub fn routed_native_host_batch_streamed(
         .cap_tokens;
     let bufs = scratch.bufs.as_mut().expect("native batch bufs allocated");
     let host = &mut scratch.host;
-    let stage = scratch.stage.as_ref().expect("native stage allocated");
+    let stages = &mut scratch.stages;
+    let compute_done = &scratch.compute_done;
+    let compute_pending = &mut scratch.compute_pending;
+    let copy_stream = scratch.copy_stream.as_ref();
     if n <= cap {
         return routed_native_host_chunk(
             cuda,
@@ -750,7 +888,10 @@ pub fn routed_native_host_batch_streamed(
             activation,
             bufs,
             host,
-            stage,
+            stages,
+            compute_done,
+            compute_pending,
+            copy_stream,
             out,
             n,
             accumulate,
@@ -784,7 +925,10 @@ pub fn routed_native_host_batch_streamed(
                 activation,
                 bufs,
                 host,
-                stage,
+                stages,
+                compute_done,
+                compute_pending,
+                copy_stream,
                 chunk_out,
                 cur,
                 accumulate,

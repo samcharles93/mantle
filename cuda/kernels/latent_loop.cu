@@ -459,9 +459,12 @@ __global__ void relu2_quant_f32_kernel(
     }
 }
 
+template <bool HasResAdd, bool HasResGate>
 __global__ void rmsnorm_film_f32_kernel(
     float* __restrict__ out,
-    const float* __restrict__ x,
+    float* __restrict__ x,
+    const float* __restrict__ residual_add,
+    const float* __restrict__ residual_gate,
     const float* __restrict__ norm_w,
     const float* __restrict__ scale,
     const float* __restrict__ shift,
@@ -474,7 +477,8 @@ __global__ void rmsnorm_film_f32_kernel(
 ) {
     const int r = (int)blockIdx.x;
     const size_t row_off = (size_t)r * (size_t)hidden;
-    const float* x_r = x + row_off;
+    float* x_r = x + row_off;
+    const float* res_r = HasResAdd ? (residual_add + row_off) : nullptr;
     float* out_r = out + row_off;
     const float* ih_r = (input_h != nullptr) ? (input_h + row_off) : nullptr;
 
@@ -482,10 +486,34 @@ __global__ void rmsnorm_film_f32_kernel(
     __shared__ float inv_rms;
     const int tid = (int)threadIdx.x;
 
+    // Cache up to 8 elements per thread in registers (covers hidden <= 4096 at
+    // block = 512 and hidden <= 2048 at block = 256) so pass 2 avoids re-reading x.
+    float regs[8];
+    const bool use_regs = (hidden <= blockDim.x * 8);
+
     float sum_sq = 0.0f;
-    for (int i = tid; i < hidden; i += blockDim.x) {
-        const float v = x_r[i];
-        sum_sq += v * v;
+    if (use_regs) {
+        int k = 0;
+        for (int i = tid; i < hidden; i += blockDim.x, ++k) {
+            float v = x_r[i];
+            if constexpr (HasResAdd) {
+                const float ra = res_r[i];
+                v += HasResGate ? (residual_gate[i] * ra) : ra;
+                x_r[i] = v;
+            }
+            regs[k & 7] = v;
+            sum_sq += v * v;
+        }
+    } else {
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            float v = x_r[i];
+            if constexpr (HasResAdd) {
+                const float ra = res_r[i];
+                v += HasResGate ? (residual_gate[i] * ra) : ra;
+                x_r[i] = v;
+            }
+            sum_sq += v * v;
+        }
     }
     const float total = mantle_block_sum_f32(sum_sq, warp_smem);
     if (tid == 0) {
@@ -494,12 +522,14 @@ __global__ void rmsnorm_film_f32_kernel(
     __syncthreads();
 
     const float sc = inv_rms;
-    for (int base = 0; base < hidden; base += blockDim.x) {
+    int k = 0;
+    for (int base = 0; base < hidden; base += blockDim.x, ++k) {
         const int i = base + tid;
         const int valid = i < hidden;
         float y = 0.0f;
         if (valid) {
-            y = x_r[i] * sc * norm_w[i];
+            const float v = use_regs ? regs[k & 7] : x_r[i];
+            y = v * sc * norm_w[i];
             if (scale != nullptr) {
                 y = scale[i] * y + shift[i];
             }
@@ -794,9 +824,11 @@ int mantleCudaRelu2QuantF32(
     return cudaGetLastError();
 }
 
-int mantleCudaRmsNormFilmQuantF32(
+int mantleCudaGatedResidualRmsNormFilmQuantF32(
     float* out,
-    const float* x,
+    float* x,
+    const float* residual_add,
+    const float* residual_gate,
     const float* norm_w,
     const float* scale,
     const float* shift,
@@ -812,6 +844,9 @@ int mantleCudaRmsNormFilmQuantF32(
     if (!out || !x || !norm_w || n_rows <= 0 || hidden <= 0) {
         return cudaErrorInvalidValue;
     }
+    if (!residual_add && residual_gate) {
+        return cudaErrorInvalidValue;
+    }
     if ((scale == nullptr) != (shift == nullptr)) {
         return cudaErrorInvalidValue;
     }
@@ -822,11 +857,40 @@ int mantleCudaRmsNormFilmQuantF32(
         return cudaErrorInvalidValue;
     }
     int block = 256;
-    if (hidden < 256) block = 128;
-    if (hidden < 128) block = 64;
-    rmsnorm_film_f32_kernel<<<n_rows, block, 0, stream>>>(
-        out, x, norm_w, scale, shift, input_mix, input_h, xq, xs, eps, hidden);
+    if (hidden >= 2048) block = 512;
+    else if (hidden < 128) block = 64;
+    else if (hidden < 256) block = 128;
+    if (!residual_add) {
+        rmsnorm_film_f32_kernel<false, false><<<n_rows, block, 0, stream>>>(
+            out, x, nullptr, nullptr, norm_w, scale, shift, input_mix, input_h, xq, xs, eps, hidden);
+    } else if (!residual_gate) {
+        rmsnorm_film_f32_kernel<true, false><<<n_rows, block, 0, stream>>>(
+            out, x, residual_add, nullptr, norm_w, scale, shift, input_mix, input_h, xq, xs, eps, hidden);
+    } else {
+        rmsnorm_film_f32_kernel<true, true><<<n_rows, block, 0, stream>>>(
+            out, x, residual_add, residual_gate, norm_w, scale, shift, input_mix, input_h, xq, xs, eps, hidden);
+    }
     return cudaGetLastError();
+}
+
+int mantleCudaRmsNormFilmQuantF32(
+    float* out,
+    const float* x,
+    const float* norm_w,
+    const float* scale,
+    const float* shift,
+    const float* input_mix,
+    const float* input_h,
+    int8_t* xq,
+    float* xs,
+    float eps,
+    int n_rows,
+    int hidden,
+    cudaStream_t stream
+) {
+    return mantleCudaGatedResidualRmsNormFilmQuantF32(
+        out, const_cast<float*>(x), nullptr, nullptr, norm_w, scale, shift, input_mix, input_h,
+        xq, xs, eps, n_rows, hidden, stream);
 }
 
 int mantleCudaRmsNormFilmF32(

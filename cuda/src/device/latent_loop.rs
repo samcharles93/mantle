@@ -41,12 +41,13 @@ use crate::{
     add_vectors_n, add2, apply_rope_pair, apply_rope_rows, apply_rope_rows_dev,
     attention_batch_fp4_biased, attention_batch_mixed_biased, attention_prefill_f16,
     attention_prefill_f16_supported, attention_prefill_fp4, attention_prefill_q8, concat_3_rows,
-    decode_chunks, decode_head_warps, deltanet_conv_silu_batch, gated_residual, gdp_recurrent,
-    group_rmsnorm_gated, group_rmsnorm_gated_in_place, hadamard_heads, logit_softcap_n,
-    loop_state_update_exit, mul_broadcast, relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film,
-    rmsnorm_film_quant, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
-    small_bf16_matmul2_f32, small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows,
-    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
+    decode_chunks, decode_head_warps, deltanet_conv_silu_batch, gated_residual,
+    gated_residual_rmsnorm_film_quant, gdp_recurrent, group_rmsnorm_gated,
+    group_rmsnorm_gated_in_place, hadamard_heads, logit_softcap_n, loop_state_update_exit,
+    mul_broadcast, relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film, rmsnorm_film_quant,
+    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, small_bf16_matmul2_f32,
+    small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
 };
 
@@ -1962,24 +1963,22 @@ fn run_latent_loop_core_layers_inner(
     let passes = ll.passes;
     let kv_mode = ll.cfg.kv_mode;
 
-    for (layer_index, layer) in ll.layers[..n_in].iter_mut().enumerate() {
-        run_latent_loop_layer_decode(
-            cuda,
-            blas,
-            layer,
-            layer_index,
-            0,
-            0,
-            pos,
-            dev_meta,
-            hidden,
-            rms_epsilon,
-            mode,
-            scratch,
-            &mut ll.scratch,
-            graphs.as_deref_mut(),
-        )?;
-    }
+    run_latent_loop_layer_range(
+        cuda,
+        blas,
+        &mut ll.layers,
+        0..n_in,
+        0,
+        None,
+        pos,
+        dev_meta,
+        hidden,
+        rms_epsilon,
+        mode,
+        scratch,
+        &mut ll.scratch,
+        graphs.as_deref_mut(),
+    )?;
 
     copy_d2d(cuda, &ll.scratch.input_h, 0, &scratch.x, 0, hidden)?;
     copy_d2d(cuda, &ll.scratch.state, 0, &scratch.x, 0, hidden)?;
@@ -2014,28 +2013,22 @@ fn run_latent_loop_core_layers_inner(
             )?;
         }
 
-        for (offset, layer) in ll.layers[n_in..rec_end].iter_mut().enumerate() {
-            let kv_slot = match (&layer.mixer, kv_mode) {
-                (DeviceLatentLoopMixer::FullAttn(_), LoopKvMode::LastLoop) => 0,
-                _ => t,
-            };
-            run_latent_loop_layer_decode(
-                cuda,
-                blas,
-                layer,
-                n_in + offset,
-                t,
-                kv_slot,
-                pos,
-                dev_meta,
-                hidden,
-                rms_epsilon,
-                mode,
-                scratch,
-                &mut ll.scratch,
-                graphs.as_deref_mut(),
-            )?;
-        }
+        run_latent_loop_layer_range(
+            cuda,
+            blas,
+            &mut ll.layers,
+            n_in..rec_end,
+            t,
+            Some(kv_mode),
+            pos,
+            dev_meta,
+            hidden,
+            rms_epsilon,
+            mode,
+            scratch,
+            &mut ll.scratch,
+            graphs.as_deref_mut(),
+        )?;
 
         matvec_selected(
             cuda,
@@ -2063,24 +2056,23 @@ fn run_latent_loop_core_layers_inner(
 
     copy_d2d(cuda, &scratch.x, 0, &ll.scratch.state, 0, hidden)?;
 
-    for (offset, layer) in ll.layers[rec_end..].iter_mut().enumerate() {
-        run_latent_loop_layer_decode(
-            cuda,
-            blas,
-            layer,
-            rec_end + offset,
-            0,
-            0,
-            pos,
-            dev_meta,
-            hidden,
-            rms_epsilon,
-            mode,
-            scratch,
-            &mut ll.scratch,
-            graphs.as_deref_mut(),
-        )?;
-    }
+    let total_layers = ll.layers.len();
+    run_latent_loop_layer_range(
+        cuda,
+        blas,
+        &mut ll.layers,
+        rec_end..total_layers,
+        0,
+        None,
+        pos,
+        dev_meta,
+        hidden,
+        rms_epsilon,
+        mode,
+        scratch,
+        &mut ll.scratch,
+        graphs,
+    )?;
 
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
     let head_ready = lm_head_quantised_width_for_screen(output, mode, screen);
@@ -2144,6 +2136,95 @@ fn mixer_wants_quant_input(mixer: &DeviceLatentLoopMixer, mode: Int8Decode, hidd
     }
 }
 
+#[derive(Clone, Copy)]
+enum PendingResidual {
+    None,
+    Ungated,
+    Gated {
+        layer_index: usize,
+        cond_slot: usize,
+    },
+}
+
+/// Runs a contiguous range of latent-loop layers, deferring each layer's
+/// residual add (except the last) so the next layer fuses it into its
+/// RMSNorm/FiLM/quant kernel.
+#[allow(clippy::too_many_arguments)]
+fn run_latent_loop_layer_range(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLatentLoopLayer],
+    range: std::ops::Range<usize>,
+    cond_slot: usize,
+    kv_mode: Option<LoopKvMode>,
+    pos: usize,
+    dev_meta: Option<&DeviceBuffer>,
+    hidden: usize,
+    eps: f32,
+    mode: Int8Decode,
+    scratch: &mut Scratch,
+    lls: &mut LatentLoopDeviceScratch,
+    mut graphs: Option<&mut GraphCache>,
+) -> Result<(), DeviceError> {
+    let end = range.end;
+    let mut pending = PendingResidual::None;
+    for layer_index in range {
+        let defer_residual = layer_index + 1 < end;
+        let (before, rest) = layers.split_at_mut(layer_index);
+        let layer = &mut rest[0];
+        let pending_gate = match pending {
+            PendingResidual::None => None,
+            PendingResidual::Ungated => Some(None),
+            PendingResidual::Gated {
+                layer_index: prev_idx,
+                cond_slot: prev_slot,
+            } => {
+                let gate = before[prev_idx]
+                    .cond
+                    .as_ref()
+                    .map(|c| &c.slots[prev_slot].gate);
+                Some(gate)
+            }
+        };
+        let visit_slot = match (&layer.mixer, kv_mode) {
+            (DeviceLatentLoopMixer::FullAttn(_), Some(LoopKvMode::LastLoop)) => 0,
+            (_, Some(_)) => cond_slot,
+            (_, None) => 0,
+        };
+        run_latent_loop_layer_decode(
+            cuda,
+            blas,
+            layer,
+            layer_index,
+            cond_slot,
+            visit_slot,
+            pos,
+            dev_meta,
+            hidden,
+            eps,
+            mode,
+            pending_gate,
+            defer_residual,
+            scratch,
+            lls,
+            graphs.as_deref_mut(),
+        )?;
+        pending = if defer_residual {
+            if layer.cond.is_some() {
+                PendingResidual::Gated {
+                    layer_index,
+                    cond_slot,
+                }
+            } else {
+                PendingResidual::Ungated
+            }
+        } else {
+            PendingResidual::None
+        };
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_latent_loop_layer_decode(
     cuda: &Cuda,
@@ -2157,6 +2238,8 @@ fn run_latent_loop_layer_decode(
     hidden: usize,
     eps: f32,
     mode: Int8Decode,
+    pending_gate: Option<Option<&DeviceBuffer>>,
+    defer_residual: bool,
     scratch: &mut Scratch,
     lls: &mut LatentLoopDeviceScratch,
     graphs: Option<&mut GraphCache>,
@@ -2182,29 +2265,53 @@ fn run_latent_loop_layer_decode(
         } else {
             mixer_quant.then_some(hidden)
         };
-        let section = span!(
-            cuda,
-            Op::RmsNorm,
-            cost::norm(hidden, norm_ready),
-            "rmsnorm_film [1x{hidden}]"
-        );
-        rmsnorm_film_quant(
-            cuda,
-            &mut lls.y,
-            &scratch.x,
-            &layer.norm,
-            Some((&slot.scale, &slot.shift)),
-            None,
-            norm_ready.map(|cols| QuantTarget {
-                xq: &mut scratch.x_quant,
-                xs: &mut scratch.x_scale,
-                cols,
-            }),
-            eps,
-            1,
-            hidden,
-        )?;
-        drop(section);
+        let quant = norm_ready.map(|cols| QuantTarget {
+            xq: &mut scratch.x_quant,
+            xs: &mut scratch.x_scale,
+            cols,
+        });
+        if let Some(gate) = pending_gate {
+            let section = span!(
+                cuda,
+                Op::ResidualNorm,
+                cost::norm(hidden, norm_ready),
+                "res_rmsnorm_film [1x{hidden}]"
+            );
+            gated_residual_rmsnorm_film_quant(
+                cuda,
+                &mut lls.y,
+                &mut scratch.x,
+                Some((&lls.mixer_out, gate)),
+                &layer.norm,
+                Some((&slot.scale, &slot.shift)),
+                None,
+                quant,
+                eps,
+                1,
+                hidden,
+            )?;
+            drop(section);
+        } else {
+            let section = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(hidden, norm_ready),
+                "rmsnorm_film [1x{hidden}]"
+            );
+            rmsnorm_film_quant(
+                cuda,
+                &mut lls.y,
+                &scratch.x,
+                &layer.norm,
+                Some((&slot.scale, &slot.shift)),
+                None,
+                quant,
+                eps,
+                1,
+                hidden,
+            )?;
+            drop(section);
+        }
 
         if cond.rank > 0
             && let (Some(down), Some(up), Some(ag)) =
@@ -2271,31 +2378,58 @@ fn run_latent_loop_layer_decode(
         }
     } else {
         let norm_ready = mixer_quant.then_some(hidden);
-        let section = span!(
-            cuda,
-            Op::RmsNorm,
-            cost::norm(hidden, norm_ready),
-            "rmsnorm [1x{hidden}]"
-        );
-        ResidualRmsNorm {
-            x: &mut scratch.x,
-            branch: None,
-            post_weight: None,
-            scale: 1.0,
-            norm_weight: &layer.norm,
-            out: &mut lls.y,
-            quant: norm_ready.map(|cols| QuantTarget {
-                xq: &mut scratch.x_quant,
-                xs: &mut scratch.x_scale,
-                cols,
-            }),
-            eps,
-            n: hidden,
-            round_x: false,
-            round_norm: false,
+        if let Some(gate) = pending_gate {
+            let section = span!(
+                cuda,
+                Op::ResidualNorm,
+                cost::norm(hidden, norm_ready),
+                "res_rmsnorm [1x{hidden}]"
+            );
+            gated_residual_rmsnorm_film_quant(
+                cuda,
+                &mut lls.y,
+                &mut scratch.x,
+                Some((&lls.mixer_out, gate)),
+                &layer.norm,
+                None,
+                None,
+                norm_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps,
+                1,
+                hidden,
+            )?;
+            drop(section);
+        } else {
+            let section = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(hidden, norm_ready),
+                "rmsnorm [1x{hidden}]"
+            );
+            ResidualRmsNorm {
+                x: &mut scratch.x,
+                branch: None,
+                post_weight: None,
+                scale: 1.0,
+                norm_weight: &layer.norm,
+                out: &mut lls.y,
+                quant: norm_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps,
+                n: hidden,
+                round_x: false,
+                round_norm: false,
+            }
+            .run(cuda)?;
+            drop(section);
         }
-        .run(cuda)?;
-        drop(section);
         y_ready = norm_ready;
     }
 
@@ -2412,12 +2546,14 @@ fn run_latent_loop_layer_decode(
         }
     }
 
-    let _res = span!(cuda, Op::Residual, Cost::traffic(0), "residual [{hidden}]");
-    if let Some(cond) = &layer.cond {
-        let gate = &cond.slots[cond_slot].gate;
-        gated_residual(cuda, &mut scratch.x, &lls.mixer_out, gate, 1, hidden)?;
-    } else {
-        add_vectors_n(cuda, &mut scratch.x, &lls.mixer_out, hidden)?;
+    if !defer_residual {
+        let _res = span!(cuda, Op::Residual, Cost::traffic(0), "residual [{hidden}]");
+        if let Some(cond) = &layer.cond {
+            let gate = &cond.slots[cond_slot].gate;
+            gated_residual(cuda, &mut scratch.x, &lls.mixer_out, gate, 1, hidden)?;
+        } else {
+            add_vectors_n(cuda, &mut scratch.x, &lls.mixer_out, hidden)?;
+        }
     }
     Ok(())
 }

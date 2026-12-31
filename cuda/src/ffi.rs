@@ -4112,22 +4112,6 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaRmsNormFilmQuantF32(
-        out: *mut f32,
-        x: *const f32,
-        norm_w: *const f32,
-        scale: *const f32,
-        shift: *const f32,
-        input_mix: *const f32,
-        input_h: *const f32,
-        xq: *mut i8,
-        xs: *mut f32,
-        eps: f32,
-        n_rows: i32,
-        hidden: i32,
-        stream: CudaStream,
-    ) -> i32;
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaAdapterUpAddQuantQ8Dp4aF32(
         y: *mut f32,
         adapter_mid: *const f32,

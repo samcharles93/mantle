@@ -398,6 +398,144 @@ pub fn relu2_in_place(cuda: &Cuda, x: &mut DeviceBuffer, n_elems: usize) -> Resu
     )
 }
 
+unsafe extern "C" {
+    fn mantleCudaGatedResidualRmsNormFilmQuantF32(
+        out: *mut f32,
+        x: *mut f32,
+        residual_add: *const f32,
+        residual_gate: *const f32,
+        norm_w: *const f32,
+        scale: *const f32,
+        shift: *const f32,
+        input_mix: *const f32,
+        input_h: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        eps: f32,
+        n_rows: i32,
+        hidden: i32,
+        stream: crate::ffi::CudaStream,
+    ) -> i32;
+}
+
+/// Shared validator and launcher for [`rmsnorm_film_quant`] and
+/// [`gated_residual_rmsnorm_film_quant`].
+#[allow(clippy::too_many_arguments)]
+fn launch_rmsnorm_film_quant(
+    op: &'static str,
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x_ptr: *mut f32,
+    residual: Option<(&DeviceBuffer, Option<&DeviceBuffer>)>,
+    norm_w: &DeviceBuffer,
+    film: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    mix: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    quant: Option<QuantTarget<'_>>,
+    eps: f32,
+    n_rows: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    let nr_c = dim(op, "n_rows", n_rows)?;
+    let h_c = dim(op, "hidden", hidden)?;
+    let total = n_rows
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(op, "n_rows * hidden overflows"))?;
+    require_at_least(op, out, total, "out")?;
+    require_at_least(op, norm_w, hidden, "norm_w")?;
+    let (res_ptr, res_gate_ptr) = match residual {
+        Some((res, gate)) => {
+            require_at_least(op, res, total, "residual_add")?;
+            let gate_ptr = match gate {
+                Some(g) => {
+                    require_at_least(op, g, hidden, "residual_gate")?;
+                    g.f32_const(op)?
+                }
+                None => std::ptr::null(),
+            };
+            (res.f32_const(op)?, gate_ptr)
+        }
+        None => (std::ptr::null(), std::ptr::null()),
+    };
+    let (scale_ptr, shift_ptr) = match film {
+        Some((scale, shift)) => {
+            require_at_least(op, scale, hidden, "scale")?;
+            require_at_least(op, shift, hidden, "shift")?;
+            (scale.f32_const(op)?, shift.f32_const(op)?)
+        }
+        None => (std::ptr::null(), std::ptr::null()),
+    };
+    let (mix_ptr, ih_ptr) = match mix {
+        Some((input_mix, input_h)) => {
+            require_at_least(op, input_mix, hidden, "input_mix")?;
+            require_at_least(op, input_h, total, "input_h")?;
+            (input_mix.f32_const(op)?, input_h.f32_const(op)?)
+        }
+        None => (std::ptr::null(), std::ptr::null()),
+    };
+    if let Some(ref q) = quant
+        && (n_rows != 1 || !hidden.is_multiple_of(32) || q.cols != hidden)
+    {
+        return Err(CudaError::invalid(
+            op,
+            "quantized rmsnorm_film requires n_rows == 1, hidden % 32 == 0, and cols == hidden",
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(op, quant, Some(hidden))?;
+    let out_ptr = out.f32_ptr(op)?;
+    let nw_ptr = norm_w.f32_const(op)?;
+    // SAFETY: all pointers are validated buffers covering the checked dimensions.
+    check(
+        unsafe {
+            mantleCudaGatedResidualRmsNormFilmQuantF32(
+                out_ptr,
+                x_ptr,
+                res_ptr,
+                res_gate_ptr,
+                nw_ptr,
+                scale_ptr,
+                shift_ptr,
+                mix_ptr,
+                ih_ptr,
+                xq_ptr,
+                xs_ptr,
+                eps,
+                nr_c,
+                h_c,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
+/// Fuses an in-place (optionally gated) residual addition into `x`
+/// (`x += residual_gate * residual_add` or `x += residual_add`) with RMSNorm +
+/// optional FiLM (`scale * y + shift`) + optional `input_mix * input_h` +
+/// optional inline block-32 int8 quantization when `n_rows == 1 && hidden % 32 == 0`.
+pub fn gated_residual_rmsnorm_film_quant(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &mut DeviceBuffer,
+    residual: Option<(&DeviceBuffer, Option<&DeviceBuffer>)>,
+    norm_w: &DeviceBuffer,
+    film: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    mix: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    quant: Option<QuantTarget<'_>>,
+    eps: f32,
+    n_rows: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaGatedResidualRmsNormFilmQuantF32";
+    let total = n_rows
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * hidden overflows"))?;
+    require_at_least(OP, x, total, "x")?;
+    let x_ptr = x.f32_ptr(OP)?;
+    launch_rmsnorm_film_quant(
+        OP, cuda, out, x_ptr, residual, norm_w, film, mix, quant, eps, n_rows, hidden,
+    )
+}
+
 /// Fused RMSNorm + optional FiLM (`scale * y + shift`) + optional
 /// `input_mix * input_h` + optional inline block-32 int8 quantization when
 /// `n_rows == 1 && hidden % 32 == 0`.
@@ -414,62 +552,13 @@ pub fn rmsnorm_film_quant(
     hidden: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaRmsNormFilmQuantF32";
-    let nr_c = dim(OP, "n_rows", n_rows)?;
-    let h_c = dim(OP, "hidden", hidden)?;
     let total = n_rows
         .checked_mul(hidden)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * hidden overflows"))?;
-    require_at_least(OP, out, total, "out")?;
     require_at_least(OP, x, total, "x")?;
-    require_at_least(OP, norm_w, hidden, "norm_w")?;
-    let (scale_ptr, shift_ptr) = match film {
-        Some((scale, shift)) => {
-            require_at_least(OP, scale, hidden, "scale")?;
-            require_at_least(OP, shift, hidden, "shift")?;
-            (scale.f32_const(OP)?, shift.f32_const(OP)?)
-        }
-        None => (std::ptr::null(), std::ptr::null()),
-    };
-    let (mix_ptr, ih_ptr) = match mix {
-        Some((input_mix, input_h)) => {
-            require_at_least(OP, input_mix, hidden, "input_mix")?;
-            require_at_least(OP, input_h, total, "input_h")?;
-            (input_mix.f32_const(OP)?, input_h.f32_const(OP)?)
-        }
-        None => (std::ptr::null(), std::ptr::null()),
-    };
-    if let Some(ref q) = quant
-        && (n_rows != 1 || !hidden.is_multiple_of(32) || q.cols != hidden)
-    {
-        return Err(CudaError::invalid(
-            OP,
-            "quantized rmsnorm_film requires n_rows == 1, hidden % 32 == 0, and cols == hidden",
-        ));
-    }
-    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
-    let out_ptr = out.f32_ptr(OP)?;
-    let x_ptr = x.f32_const(OP)?;
-    let nw_ptr = norm_w.f32_const(OP)?;
-    // SAFETY: all pointers are validated buffers covering the checked dimensions.
-    check(
-        unsafe {
-            ffi::mantleCudaRmsNormFilmQuantF32(
-                out_ptr,
-                x_ptr,
-                nw_ptr,
-                scale_ptr,
-                shift_ptr,
-                mix_ptr,
-                ih_ptr,
-                xq_ptr,
-                xs_ptr,
-                eps,
-                nr_c,
-                h_c,
-                cuda.stream,
-            )
-        },
-        OP,
+    let x_ptr = x.f32_const(OP)? as *mut f32;
+    launch_rmsnorm_film_quant(
+        OP, cuda, out, x_ptr, None, norm_w, film, mix, quant, eps, n_rows, hidden,
     )
 }
 
