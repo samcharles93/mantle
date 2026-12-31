@@ -46,6 +46,7 @@ mod probe;
 mod probe_kl;
 mod prompt;
 mod quantize;
+mod remote;
 mod serve;
 mod show;
 mod sigma;
@@ -95,6 +96,22 @@ struct CompletionsArgs {
     /// Shell to print completions for
     #[arg(value_enum)]
     shell: clap_complete::Shell,
+}
+
+/// Arguments for `mantle worker`.
+#[derive(Args, Debug)]
+struct WorkerArgs {
+    /// Address to listen on for remote inference requests
+    #[arg(long, default_value = "0.0.0.0:9140")]
+    bind: String,
+
+    /// Directory of .mcf models
+    #[arg(long = "models-path", env = "MANTLE_MODELS_DIR")]
+    models_path: Option<PathBuf>,
+
+    /// Serve model tensor ranges on demand to remote clients
+    #[arg(long = "tensor-share")]
+    tensor_share: bool,
 }
 
 /// Parses a human-readable byte size: plain bytes, or a number with a
@@ -200,6 +217,8 @@ enum Commands {
     Run(Box<RunArgs>),
     /// Serve models over an OpenAI-compatible HTTP/1.1 API
     Serve(Box<serve::ServeArgs>),
+    /// Serve models to remote clients
+    Worker(WorkerArgs),
     /// List the models, grouped by family
     #[command(name = "list-models", visible_alias = "ls", alias = "models")]
     ListModels(show::ListModelsArgs),
@@ -597,6 +616,15 @@ struct RunArgs {
     /// Directory of workspace files to index for prompt-lookup drafting
     #[arg(long = "lookup-index", value_name = "DIR", help_heading = ADVANCED)]
     lookup_index: Option<PathBuf>,
+
+    /// Remote worker addresses to probe before loading (comma-separated host:port)
+    #[arg(
+        long = "remote",
+        value_delimiter = ',',
+        env = "MANTLE_REMOTE",
+        help_heading = ADVANCED
+    )]
+    remote: Vec<String>,
 
     #[command(flatten, next_help_heading = ADVANCED)]
     specache: SpecacheArgs,
@@ -1259,6 +1287,11 @@ fn main() {
             let serve_matches = matches.subcommand_matches("serve").expect("serve matches");
             serve::run(*args, serve_matches)
         }
+        Some(Commands::Worker(args)) => remote::run_worker(remote::WorkerCliArgs {
+            bind: args.bind,
+            models_path: args.models_path,
+            tensor_share: args.tensor_share,
+        }),
         Some(Commands::Inspect(args)) => inspect::run(args),
         Some(Commands::Quantize(args)) => quantize::run(args).map_err(Into::into),
         Some(Commands::Probe(args)) => probe::run(args),
@@ -1545,6 +1578,17 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     let stdout_tty = std::io::stdout().is_terminal();
     let mode = prompt_mode(&mut cli, stdin_tty, stdout_tty, &mut std::io::stdin())?;
     let seed = cli.seed.unwrap_or_else(random_seed);
+    let remote_raw = if !cli.remote.is_empty() {
+        cli.remote.clone()
+    } else {
+        cfg.remote_workers()
+    };
+    if !remote_raw.is_empty() {
+        let addrs = remote::parse_remote_addrs(&remote_raw);
+        if !addrs.is_empty() {
+            let _cluster = remote::probe_cluster(&addrs);
+        }
+    }
 
     let resolved = resolve_run_models(
         &cli,
@@ -1622,6 +1666,7 @@ fn configure_run_targets(
             min_p: cfg.min_p,
             models_dir: cfg.models_dir.clone(),
             backend: cfg.backend.clone(),
+            remote: cfg.remote.clone(),
             default_model: cfg.default_model.clone(),
             temperature: cfg.temperature,
             top_k: cfg.top_k,

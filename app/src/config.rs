@@ -99,6 +99,11 @@ pub struct Config {
     pub steps: Option<i64>,
     pub seed: Option<i64>,
     pub backend: String,
+    /// Remote GPU workers (`host:port`), comma-separated for several.
+    /// `MANTLE_REMOTE` overrides this when set. Skipped when unset so
+    /// existing config files serialise unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -116,6 +121,7 @@ const KEYS: &[&str] = &[
     "steps",
     "seed",
     "backend",
+    "remote",
 ];
 
 fn canonical_key(raw: &str) -> String {
@@ -147,6 +153,16 @@ fn parse_i64(key: &str, raw: &str) -> Result<i64, String> {
         .map_err(|_| format!("{key}: expected an integer, got {raw:?}"))
 }
 
+/// Splits a comma-separated list of remote worker addresses (`host:port`),
+/// trimming each entry and dropping empties.
+pub fn parse_remote_workers(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 impl Config {
     /// What `config init` writes. Unset keys print as `null`. Temperature,
     /// top_k, top_p and repeat_penalty come from the model when unset. An
@@ -176,6 +192,7 @@ impl Config {
             "steps" => Ok(fmt_opt(self.steps.map(|v| v.to_string()))),
             "seed" => Ok(fmt_opt(self.seed.map(|v| v.to_string()))),
             "backend" => Ok(self.backend.clone()),
+            "remote" => Ok(fmt_opt(self.remote.clone())),
             _ => Err(unknown_key_err(raw_key)),
         }
     }
@@ -281,6 +298,13 @@ impl Config {
                 }
                 self.backend = norm;
             }
+            "remote" => {
+                self.remote = if is_clear_literal(value) || value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
             _ => return Err(unknown_key_err(raw_key)),
         }
         let formatted = self.get_key(&key)?;
@@ -302,6 +326,7 @@ impl Config {
             "steps" => self.steps = None,
             "seed" => self.seed = None,
             "backend" => self.backend.clear(),
+            "remote" => self.remote = None,
             _ => return Err(unknown_key_err(raw_key)),
         }
         Ok(key)
@@ -467,6 +492,18 @@ impl Config {
             repeat_penalty: self.repeat_penalty.map(|v| v as f32),
             seed: self.seed,
         }
+    }
+
+    /// Remote GPU workers to run against: `MANTLE_REMOTE` when set and
+    /// non-empty, otherwise the config file's `remote` key. Both take
+    /// comma-separated `host:port` entries.
+    pub fn remote_workers(&self) -> Vec<String> {
+        let raw = std::env::var("MANTLE_REMOTE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.remote.clone());
+        raw.map_or_else(Vec::new, |value| parse_remote_workers(&value))
     }
 }
 
@@ -1140,6 +1177,16 @@ mod tests {
         assert_eq!(parsed.seed, Some(7));
         assert_eq!(parsed.models_dir, "");
         assert!(serde_yaml_ng::from_slice::<Config>(b"min_p: [").is_err());
+    }
+
+    #[test]
+    fn remote_workers_split_commas_and_drop_empties() {
+        assert_eq!(
+            parse_remote_workers("carina:9140, helix:9140,,nebula:9140"),
+            ["carina:9140", "helix:9140", "nebula:9140"]
+        );
+        assert_eq!(parse_remote_workers("carina:9140"), ["carina:9140"]);
+        assert!(parse_remote_workers(" , ,").is_empty());
     }
 
     #[test]

@@ -9,6 +9,126 @@ const MAX_HOST_DENSE_DECODE_STRIDE: usize = 8;
 /// Default number of prefetched layers sampled before locking in the stride.
 const HOST_DENSE_CALIB_SAMPLES: usize = 2;
 
+/// Contiguous range `[start, end)` of transformer layers assigned to one
+/// pipeline stage out of `total_layers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerShardRange {
+    pub start: usize,
+    pub end: usize,
+    pub total_layers: usize,
+}
+
+impl LayerShardRange {
+    pub fn full(total_layers: usize) -> Self {
+        Self {
+            start: 0,
+            end: total_layers,
+            total_layers,
+        }
+    }
+
+    pub fn new(start: usize, end: usize, total_layers: usize) -> Result<Self, DeviceError> {
+        if start >= end || end > total_layers {
+            return Err(shape(
+                "layer_shard",
+                format!("invalid range {start}..{end} for {total_layers} layers"),
+            ));
+        }
+        Ok(Self {
+            start,
+            end,
+            total_layers,
+        })
+    }
+
+    pub fn contains(&self, layer_index: usize) -> bool {
+        layer_index >= self.start && layer_index < self.end
+    }
+
+    pub fn is_first_stage(&self) -> bool {
+        self.start == 0
+    }
+
+    pub fn is_last_stage(&self) -> bool {
+        self.end == self.total_layers
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+
+    /// Computes a contiguous split point `k` assigning `[0..k)` to the local
+    /// stage and `[k..total_layers)` to the remote stage, minimising deviation
+    /// from the proportional VRAM share `local_free / (local_free + remote_free)`.
+    pub fn split_by_vram(
+        total_layers: usize,
+        weights_per_layer: &[u64],
+        local_free: u64,
+        remote_free: u64,
+    ) -> (Self, Self) {
+        if total_layers == 0 {
+            let empty = Self {
+                start: 0,
+                end: 0,
+                total_layers: 0,
+            };
+            return (empty, empty);
+        }
+
+        let total_free = u128::from(local_free).saturating_add(u128::from(remote_free));
+        let total_bytes: u128 = (0..total_layers)
+            .map(|i| u128::from(weights_per_layer.get(i).copied().unwrap_or(0)))
+            .sum();
+
+        let split = if total_free == 0 {
+            total_layers / 2
+        } else if total_bytes == 0 {
+            let rounded = (total_layers as u128)
+                .saturating_mul(u128::from(local_free))
+                .saturating_add(total_free / 2)
+                / total_free;
+            (rounded as usize).min(total_layers)
+        } else {
+            // Compare `prefix * total_free` against `total_bytes * local_free`
+            // in u128 to avoid rounding drift and division by zero when one
+            // side reports zero free VRAM.
+            let target_scaled = total_bytes.saturating_mul(u128::from(local_free));
+            let mut prefix: u128 = 0;
+            let mut best_k = 0usize;
+            let mut best_err = target_scaled;
+
+            for k in 1..=total_layers {
+                prefix = prefix.saturating_add(u128::from(
+                    weights_per_layer.get(k - 1).copied().unwrap_or(0),
+                ));
+                let err = prefix.saturating_mul(total_free).abs_diff(target_scaled);
+                if err < best_err {
+                    best_err = err;
+                    best_k = k;
+                }
+            }
+            best_k
+        };
+
+        (
+            Self {
+                start: 0,
+                end: split,
+                total_layers,
+            },
+            Self {
+                start: split,
+                end: total_layers,
+                total_layers,
+            },
+        )
+    }
+}
+
 /// Parses `MANTLE_HOST_DENSE_DECODE`, enabled by default and disabled for
 /// `0`/`false`/`off`/`no`.
 pub(super) fn host_dense_decode_env_enabled(value: Option<&str>) -> bool {

@@ -36,6 +36,7 @@ pub mod multimodal;
 pub mod nextn_mtp;
 pub mod prefill;
 pub mod profile;
+pub mod remote;
 pub mod runner;
 pub mod runtime;
 pub mod session;
