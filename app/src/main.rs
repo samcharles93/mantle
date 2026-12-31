@@ -220,7 +220,7 @@ enum Commands {
     /// Serve models to remote clients
     Worker(WorkerArgs),
     /// List the models, grouped by family
-    #[command(name = "list-models", visible_alias = "ls", alias = "models")]
+    #[command(name = "list-models", aliases = ["ls", "models"])]
     ListModels(show::ListModelsArgs),
     /// Show one model's details
     Show(show::ShowArgs),
@@ -233,7 +233,7 @@ enum Commands {
     /// re-quantizing.
     Pack(pack::PackArgs),
     /// Make a smaller, quantised copy of an .mcf
-    #[command(visible_aliases = ["quant", "quantise", "q"])]
+    #[command(aliases = ["quant", "quantise", "q"])]
     Quantize(quantize::QuantizeArgs),
     /// Verify container integrity, structure, and optional signature
     Verify(verify::VerifyArgs),
