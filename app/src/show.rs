@@ -347,9 +347,9 @@ pub(crate) fn render_families_styled(
 
     let name_w = groups
         .iter()
-        .flat_map(|g| g.iter())
-        .map(|v| {
-            crate::text::sanitize_terminal(&v.name, false)
+        .flat_map(|g| catalog::display_variant_names(g))
+        .map(|label| {
+            crate::text::sanitize_terminal(&label, false)
                 .chars()
                 .count()
         })
@@ -440,8 +440,9 @@ fn append_styled_family(
         let _ = writeln!(out, "\x1b[1m{family}\x1b[0m  {}", about.join(sep));
     }
 
+    let labels = catalog::display_variant_names(group);
     let last = group.len().saturating_sub(1);
-    for (idx, variant) in group.iter().enumerate() {
+    for (idx, (variant, label)) in group.iter().zip(labels).enumerate() {
         let branch = if idx == last { "└─" } else { "├─" };
         let is_default = default_model.is_some_and(|name| name.eq_ignore_ascii_case(&variant.name));
         let star = if is_default {
@@ -449,7 +450,7 @@ fn append_styled_family(
         } else {
             " "
         };
-        let v_name = crate::text::sanitize_terminal(&variant.name, false);
+        let v_name = crate::text::sanitize_terminal(&label, false);
         let name_pad = name_w.saturating_sub(v_name.chars().count());
         let name_fmt = if is_default {
             format!("\x1b[1m{v_name}\x1b[0m{}", " ".repeat(name_pad))

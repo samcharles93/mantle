@@ -479,16 +479,56 @@ impl Menu<'_> {
     }
 }
 
-/// One menu row per variant: name, size, quantisation, fit.
-pub fn variant_rows(variants: &[ModelInfo], context: usize, available: Option<u64>) -> Vec<String> {
-    let width = variants.iter().map(|v| v.name.len()).max().unwrap_or(0);
-    let quant_width = variants.iter().map(|v| v.quant.len()).max().unwrap_or(0);
+/// Returns one display label per entry in `variants`. Whenever two variants in
+/// the same family share the same derived `info.name` (for example two
+/// quantisation recipes that both summarise to `q8+nq4-32`), every variant in
+/// that family falls back to its container filename stem (unless the stem is a
+/// 40-character commit hash) so sibling rows stay distinguishable and uniform.
+pub fn display_variant_names(variants: &[ModelInfo]) -> Vec<String> {
+    let mut name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for v in variants {
+        *name_counts.entry(v.name.to_lowercase()).or_default() += 1;
+    }
+    let mut colliding_families: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for v in variants {
+        if name_counts
+            .get(&v.name.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            colliding_families.insert(v.family.to_lowercase());
+        }
+    }
     variants
         .iter()
         .map(|v| {
+            if colliding_families.contains(&v.family.to_lowercase()) {
+                let stem = file_stem_name(&v.path);
+                if !stem.is_empty() && !is_commit_hash(&stem) {
+                    return stem;
+                }
+            }
+            v.name.clone()
+        })
+        .collect()
+}
+
+/// One menu row per variant: name, size, quantisation, fit.
+pub fn variant_rows(variants: &[ModelInfo], context: usize, available: Option<u64>) -> Vec<String> {
+    let labels = display_variant_names(variants);
+    let width = labels.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+    let quant_width = variants.iter().map(|v| v.quant.len()).max().unwrap_or(0);
+    variants
+        .iter()
+        .zip(labels)
+        .map(|(v, label)| {
+            let pad = width.saturating_sub(label.chars().count());
             let line = format!(
-                "{:<width$}  {:>8}  {:<quant_width$}  {}",
-                v.name,
+                "{label}{}  {:>8}  {:<quant_width$}  {}",
+                " ".repeat(pad),
                 crate::human::bytes(v.size),
                 v.quant,
                 fit_label(v, context, available)

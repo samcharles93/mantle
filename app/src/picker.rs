@@ -101,6 +101,15 @@ pub(crate) fn model_matches_query(
     base_dir: Option<&Path>,
     query: &str,
 ) -> Option<FuzzyMatch> {
+    model_matches_query_with_name(model, &model.name, base_dir, query)
+}
+
+fn model_matches_query_with_name(
+    model: &ModelInfo,
+    display_name: &str,
+    base_dir: Option<&Path>,
+    query: &str,
+) -> Option<FuzzyMatch> {
     let rel = catalog::relative_display(&model.path, base_dir);
     let thinks = if model.thinks { "thinks" } else { "" };
     let vision = if model.vision { "vision" } else { "" };
@@ -108,8 +117,9 @@ pub(crate) fn model_matches_query(
     let drafter = if model.is_drafter { "drafter" } else { "" };
     fuzzy_match(
         query,
-        &model.name,
+        display_name,
         &[
+            &model.name,
             &model.family,
             &model.quant,
             &model.arch,
@@ -120,6 +130,20 @@ pub(crate) fn model_matches_query(
             &rel,
         ],
     )
+}
+
+/// True when `display_name` already ends with `.{quant}` (case-insensitively),
+/// so printing `quant` again in the metadata column would duplicate it.
+fn quant_is_redundant(display_name: &str, quant: &str) -> bool {
+    if quant.is_empty() {
+        return true;
+    }
+    let Some(prefix_len) = display_name.len().checked_sub(quant.len() + 1) else {
+        return false;
+    };
+    display_name.is_char_boundary(prefix_len)
+        && display_name.as_bytes()[prefix_len] == b'.'
+        && display_name[prefix_len + 1..].eq_ignore_ascii_case(quant)
 }
 
 fn lower_chars(text: &str) -> Vec<char> {
@@ -333,6 +357,7 @@ struct PickerState {
     title: String,
     base_dir: Option<PathBuf>,
     all_models: Vec<ModelInfo>,
+    display_names: std::collections::HashMap<PathBuf, String>,
     default_model: Option<String>,
     allow_all: bool,
     context: usize,
@@ -363,10 +388,17 @@ impl PickerState {
         } else {
             Mode::Families
         };
+        let display_names: std::collections::HashMap<PathBuf, String> = req
+            .models
+            .iter()
+            .zip(catalog::display_variant_names(req.models))
+            .map(|(m, label)| (m.path.clone(), label))
+            .collect();
         let mut state = Self {
             title: crate::text::sanitize_terminal(req.title, false).into_owned(),
             base_dir: req.base_dir.map(Path::to_path_buf),
             all_models: req.models.to_vec(),
+            display_names,
             default_model: req.default_model.map(str::to_string),
             allow_all: req.allow_all,
             context: req.context,
@@ -385,16 +417,51 @@ impl PickerState {
         state
     }
 
+    fn display_name<'a>(&'a self, info: &'a ModelInfo) -> &'a str {
+        self.display_names
+            .get(&info.path)
+            .map(String::as_str)
+            .unwrap_or(&info.name)
+    }
+
+    fn scoped_family(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Variants {
+                family,
+                from_families: true,
+                ..
+            } if self.query.trim().is_empty() => Some(family.as_str()),
+            _ => None,
+        }
+    }
+
     fn can_toggle_drafters(&self) -> bool {
+        if let Some(family) = self.scoped_family() {
+            let has_d = self
+                .all_models
+                .iter()
+                .any(|m| m.is_drafter && m.family == family);
+            let has_n = self
+                .all_models
+                .iter()
+                .any(|m| !m.is_drafter && m.family == family);
+            return has_d && has_n;
+        }
         self.has_drafters && self.has_non_drafters
     }
 
     fn hidden_drafter_count(&self) -> usize {
         if self.show_drafters {
-            0
-        } else {
-            self.all_models.iter().filter(|m| m.is_drafter).count()
+            return 0;
         }
+        if let Some(family) = self.scoped_family() {
+            return self
+                .all_models
+                .iter()
+                .filter(|m| m.is_drafter && m.family == family)
+                .count();
+        }
+        self.all_models.iter().filter(|m| m.is_drafter).count()
     }
 
     fn visible_models(&self) -> Vec<ModelInfo> {
@@ -440,7 +507,13 @@ impl PickerState {
                 let mut matched: Vec<(i64, bool, ModelInfo, Vec<usize>)> = visible
                     .into_iter()
                     .filter_map(|info| {
-                        let m = model_matches_query(&info, self.base_dir.as_deref(), query)?;
+                        let label = self.display_name(&info);
+                        let m = model_matches_query_with_name(
+                            &info,
+                            label,
+                            self.base_dir.as_deref(),
+                            query,
+                        )?;
                         let is_def = self.is_default(&info.name);
                         Some((m.score, is_def, info, m.name_hits))
                     })
@@ -448,7 +521,12 @@ impl PickerState {
                 matched.sort_by(|a, b| {
                     b.0.cmp(&a.0)
                         .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+                        .then_with(|| {
+                            self.display_name(&a.2)
+                                .to_lowercase()
+                                .cmp(&self.display_name(&b.2).to_lowercase())
+                        })
+                        .then_with(|| a.2.path.cmp(&b.2.path))
                 });
                 for (_, is_default, info, hits) in matched {
                     next.push(VisibleItem::Variant {
@@ -471,7 +549,12 @@ impl PickerState {
                 } else {
                     visible
                 };
-                scoped.sort_by_cached_key(|m| m.name.to_lowercase());
+                scoped.sort_by(|a, b| {
+                    self.display_name(a)
+                        .to_lowercase()
+                        .cmp(&self.display_name(b).to_lowercase())
+                        .then_with(|| a.path.cmp(&b.path))
+                });
                 if query.is_empty() {
                     if self.allow_all && scoped.len() > 1 {
                         next.push(VisibleItem::AllVariants {
@@ -490,7 +573,13 @@ impl PickerState {
                     let mut matched: Vec<(i64, bool, ModelInfo, Vec<usize>)> = scoped
                         .into_iter()
                         .filter_map(|info| {
-                            let m = model_matches_query(&info, self.base_dir.as_deref(), query)?;
+                            let label = self.display_name(&info);
+                            let m = model_matches_query_with_name(
+                                &info,
+                                label,
+                                self.base_dir.as_deref(),
+                                query,
+                            )?;
                             let is_def = self.is_default(&info.name);
                             Some((m.score, is_def, info, m.name_hits))
                         })
@@ -498,7 +587,12 @@ impl PickerState {
                     matched.sort_by(|a, b| {
                         b.0.cmp(&a.0)
                             .then_with(|| b.1.cmp(&a.1))
-                            .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+                            .then_with(|| {
+                                self.display_name(&a.2)
+                                    .to_lowercase()
+                                    .cmp(&self.display_name(&b.2).to_lowercase())
+                            })
+                            .then_with(|| a.2.path.cmp(&b.2.path))
                     });
                     for (_, is_default, info, hits) in matched {
                         next.push(VisibleItem::Variant {
@@ -1052,15 +1146,18 @@ impl PickerState {
                     }
                 }
                 VisibleItem::Variant { info, .. } => {
-                    max_name = max_name.max(info.name.chars().count());
-                    max_quant = max_quant.max(info.quant.chars().count());
+                    let label = self.display_name(info);
+                    max_name = max_name.max(label.chars().count());
+                    if !quant_is_redundant(label, &info.quant) {
+                        max_quant = max_quant.max(info.quant.chars().count());
+                    }
                 }
                 VisibleItem::AllVariants { .. } => {}
             }
         }
         let name_cap = row_width.saturating_sub(24).max(12);
         let name_col = max_name.min(name_cap);
-        let quant_col = max_quant.min(14);
+        let quant_col = max_quant.min(20);
 
         let list_items: Vec<ListItem> = self
             .items
@@ -1145,7 +1242,9 @@ impl PickerState {
 
                 if variants.len() == 1 {
                     let v = &variants[0];
-                    self.push_single_meta(&mut spans, &mut used, v, row_width, quant_col, theme);
+                    self.push_single_meta(
+                        &mut spans, &mut used, v, row_width, quant_col, false, theme,
+                    );
                 } else {
                     let count_str = format!("  {:>2} variants ▸", variants.len());
                     if used + count_str.chars().count() <= row_width {
@@ -1190,7 +1289,9 @@ impl PickerState {
                 }
                 used += 2;
 
-                let clean_name = crate::text::sanitize_terminal(&info.name, false);
+                let raw_name = self.display_name(info);
+                let clean_name = crate::text::sanitize_terminal(raw_name, false);
+                let hide_quant = quant_is_redundant(raw_name, &info.quant);
                 let name_len = clean_name.chars().count();
                 let base_style = if is_sel {
                     theme.selected
@@ -1227,12 +1328,15 @@ impl PickerState {
                     used += truncated.chars().count();
                 }
 
-                self.push_single_meta(&mut spans, &mut used, info, row_width, quant_col, theme);
+                self.push_single_meta(
+                    &mut spans, &mut used, info, row_width, quant_col, hide_quant, theme,
+                );
             }
         }
         Line::from(spans)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_single_meta(
         &self,
         spans: &mut Vec<Span<'static>>,
@@ -1240,6 +1344,7 @@ impl PickerState {
         info: &ModelInfo,
         row_width: usize,
         quant_col: usize,
+        hide_quant: bool,
         theme: &Theme,
     ) {
         let size_str = format!("  {:>8}", crate::human::bytes(info.size));
@@ -1248,16 +1353,20 @@ impl PickerState {
             spans.push(Span::raw(size_str));
         }
         if row_width >= 48 && quant_col > 0 {
-            let clean_q = crate::text::sanitize_terminal(&info.quant, false);
-            let q_shown = truncate_chars(&clean_q, quant_col);
-            let q_pad = quant_col.saturating_sub(q_shown.chars().count());
             let q_width = 2 + quant_col;
             if *used + q_width <= row_width {
                 *used += q_width;
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(q_shown, theme.quant));
-                if q_pad > 0 {
-                    spans.push(Span::raw(" ".repeat(q_pad)));
+                if hide_quant {
+                    spans.push(Span::raw(" ".repeat(q_width)));
+                } else {
+                    let clean_q = crate::text::sanitize_terminal(&info.quant, false);
+                    let q_shown = truncate_chars(&clean_q, quant_col);
+                    let q_pad = quant_col.saturating_sub(q_shown.chars().count());
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(q_shown, theme.quant));
+                    if q_pad > 0 {
+                        spans.push(Span::raw(" ".repeat(q_pad)));
+                    }
                 }
             }
         }
@@ -1845,5 +1954,82 @@ mod tests {
                 assert!(text.contains("Resize"), "missing tiny guard at {w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn duplicate_variant_names_disambiguate_and_scope_drafter_badge() {
+        let mut v1 = model(
+            "Inkling-2-Mini.q8+nq4-32",
+            "Inkling-2-Mini",
+            "q8+nq4-32",
+            15 << 30,
+            false,
+        );
+        v1.path = PathBuf::from("/models/Inkling-2-Mini/Inkling-2-Mini.nq4-32-q8-gptq.mcf");
+        let mut v2 = model(
+            "Inkling-2-Mini.q8+nq4-32",
+            "Inkling-2-Mini",
+            "q8+nq4-32",
+            16 << 30,
+            false,
+        );
+        v2.path = PathBuf::from("/models/Inkling-2-Mini/Inkling-2-Mini.nvfp4-nq4-q8.mcf");
+        let mut v3 = model(
+            "Inkling-2-Mini.q8+tq-64+nq4-32",
+            "Inkling-2-Mini",
+            "q8+tq-64+nq4-32",
+            13 << 30,
+            false,
+        );
+        v3.path = PathBuf::from("/models/Inkling-2-Mini/Inkling-2-Mini.nvfp4-tq64-q8.mcf");
+        let drafter = model(
+            "Inkling-2-Mini-DFlash2.nq4-32",
+            "Inkling-2-Mini-DFlash2",
+            "nq4-32",
+            266 << 20,
+            true,
+        );
+        let models = vec![v1, v2, v3, drafter];
+
+        let mut state = PickerState::new(&req(&models));
+        assert_eq!(state.hidden_drafter_count(), 1);
+        assert!(state.can_toggle_drafters());
+
+        // Drill into Inkling-2-Mini: unrelated drafters should not show in header/footer.
+        assert_eq!(
+            state.handle_event(&key(KeyCode::Right), 10),
+            Action::Continue
+        );
+        assert_eq!(state.hidden_drafter_count(), 0);
+        assert!(!state.can_toggle_drafters());
+        assert_eq!(state.header_badge(), " 3 variants ");
+
+        let theme = Theme::new(false);
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| state.render(frame, &theme))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..12)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Inkling-2-Mini.nq4-32-q8-gptq"),
+            "missing gptq stem:\n{text}"
+        );
+        assert!(
+            text.contains("Inkling-2-Mini.nvfp4-nq4-q8"),
+            "missing nvfp4 stem:\n{text}"
+        );
+        assert!(
+            text.contains("q8+tq-64+nq4-32"),
+            "quant should not truncate:\n{text}"
+        );
+        assert!(
+            !text.contains("drafters hidden"),
+            "unrelated drafters leaked into family header:\n{text}"
+        );
     }
 }
