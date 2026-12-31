@@ -59,6 +59,82 @@ const DFLASH2_GRAPH_CAP: usize = 16;
 /// target-model buckets.
 const DFLASH2_PROFILE_OP: Op = Op::SidecarDraft;
 
+pub(super) trait StashedVerifyBlock {
+    const COMMIT_LABEL: &'static str;
+    fn verify_seq_len_mut(&mut self) -> &mut usize;
+    fn verify_taps_mut(&mut self) -> &mut Vec<DeviceBuffer>;
+    fn commit_stashed(
+        &mut self,
+        ctx: &SidecarTargetCtx<'_>,
+        tap_refs: &[&DeviceBuffer],
+        accepted_count: usize,
+    ) -> Result<(), DeviceError>;
+}
+
+pub(super) fn commit_stashed_block<T: StashedVerifyBlock>(
+    owner: &mut T,
+    ctx: &SidecarTargetCtx<'_>,
+    accepted_count: usize,
+) -> Result<(), DeviceError> {
+    if accepted_count == 0 {
+        *owner.verify_seq_len_mut() = 0;
+        return Ok(());
+    }
+    let verify_seq_len = *owner.verify_seq_len_mut();
+    if accepted_count > verify_seq_len {
+        return Err(shape(
+            T::COMMIT_LABEL,
+            format!(
+                "accepted_count {accepted_count} exceeds stashed verify_seq_len {verify_seq_len}"
+            ),
+        ));
+    }
+    let stashed = std::mem::take(owner.verify_taps_mut());
+    let tap_refs: Vec<&DeviceBuffer> = stashed.iter().collect();
+    let res = owner.commit_stashed(ctx, &tap_refs, accepted_count);
+    *owner.verify_taps_mut() = stashed;
+    res?;
+    *owner.verify_seq_len_mut() = 0;
+    Ok(())
+}
+
+pub(super) fn apply_draft_confidence(
+    target: &mut f64,
+    last_draft_conf: &mut Vec<f32>,
+    confidence: f64,
+) -> Result<(), DeviceError> {
+    if !(0.0..=1.0).contains(&confidence) {
+        return Err(unsupported(format!(
+            "draft confidence {confidence} outside [0, 1]"
+        )));
+    }
+    *target = confidence;
+    if confidence == 0.0 {
+        last_draft_conf.clear();
+    }
+    Ok(())
+}
+
+pub(super) fn update_adaptive_block_len(
+    adaptive: Option<AdaptiveDraft>,
+    max_tokens: usize,
+    last_block_n: usize,
+    last_actual_n: usize,
+    accepted_drafts: usize,
+    current_block_len: &mut usize,
+) {
+    if let Some(policy) = adaptive
+        && policy.adapt_block_len
+    {
+        if max_tokens < 2 || last_actual_n == 0 {
+            *current_block_len = 2.min(max_tokens.max(1));
+        } else {
+            *current_block_len =
+                next_adaptive_block_len(last_block_n, last_actual_n, accepted_drafts, max_tokens);
+        }
+    }
+}
+
 /// Device-resident weights for one DFlash 2 transformer + conv layer.
 struct DeviceDFlash2Layer {
     input_layernorm: DeviceBuffer,
@@ -2426,6 +2502,27 @@ impl DeviceDFlash2 {
     }
 }
 
+impl StashedVerifyBlock for DeviceDFlash2 {
+    const COMMIT_LABEL: &'static str = "dflash2.commit_block";
+
+    fn verify_seq_len_mut(&mut self) -> &mut usize {
+        &mut self.verify_seq_len
+    }
+
+    fn verify_taps_mut(&mut self) -> &mut Vec<DeviceBuffer> {
+        &mut self.verify_taps
+    }
+
+    fn commit_stashed(
+        &mut self,
+        ctx: &SidecarTargetCtx<'_>,
+        tap_refs: &[&DeviceBuffer],
+        accepted_count: usize,
+    ) -> Result<(), DeviceError> {
+        self.commit_tap_buffers(ctx, tap_refs, self.verify_start_pos, accepted_count)
+    }
+}
+
 impl DeviceSidecarDrafter for DeviceDFlash2 {
     fn kind_name(&self) -> &'static str {
         "dflash2"
@@ -2502,26 +2599,7 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
         ctx: &SidecarTargetCtx<'_>,
         accepted_count: usize,
     ) -> Result<(), DeviceError> {
-        if accepted_count == 0 {
-            self.verify_seq_len = 0;
-            return Ok(());
-        }
-        if accepted_count > self.verify_seq_len {
-            return Err(shape(
-                "dflash2.commit_block",
-                format!(
-                    "accepted_count {accepted_count} exceeds stashed verify_seq_len {}",
-                    self.verify_seq_len
-                ),
-            ));
-        }
-        let verify_taps = std::mem::take(&mut self.verify_taps);
-        let tap_refs: Vec<&DeviceBuffer> = verify_taps.iter().collect();
-        let res = self.commit_tap_buffers(ctx, &tap_refs, self.verify_start_pos, accepted_count);
-        self.verify_taps = verify_taps;
-        res?;
-        self.verify_seq_len = 0;
-        Ok(())
+        commit_stashed_block(self, ctx, accepted_count)
     }
 
     fn draft_greedy(
@@ -2585,16 +2663,7 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
     }
 
     fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
-        if !(0.0..=1.0).contains(&confidence) {
-            return Err(unsupported(format!(
-                "draft confidence {confidence} outside [0, 1]"
-            )));
-        }
-        self.confidence = confidence;
-        if confidence == 0.0 {
-            self.last_draft_conf.clear();
-        }
-        Ok(())
+        apply_draft_confidence(&mut self.confidence, &mut self.last_draft_conf, confidence)
     }
 
     fn confidence(&self) -> f64 {
@@ -2606,21 +2675,14 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
     }
 
     fn on_round_accepted(&mut self, accepted_drafts: usize) {
-        if let Some(policy) = self.adaptive
-            && policy.adapt_block_len
-        {
-            let max_tokens = self.max_draft_tokens();
-            if max_tokens < 2 || self.last_actual_n == 0 {
-                self.current_block_len = 2.min(max_tokens.max(1));
-            } else {
-                self.current_block_len = next_adaptive_block_len(
-                    self.last_block_n,
-                    self.last_actual_n,
-                    accepted_drafts,
-                    max_tokens,
-                );
-            }
-        }
+        update_adaptive_block_len(
+            self.adaptive,
+            self.max_draft_tokens(),
+            self.last_block_n,
+            self.last_actual_n,
+            accepted_drafts,
+            &mut self.current_block_len,
+        );
     }
 
     fn on_explicit_draft_tokens(&mut self, explicit: bool) {

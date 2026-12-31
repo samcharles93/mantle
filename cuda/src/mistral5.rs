@@ -1,22 +1,8 @@
 //! Safe host wrappers for NemoChonk / Mistral 5 CUDA kernels.
 
 use crate::ffi;
+use crate::latent_loop::require_at_least;
 use crate::{Cuda, CudaError, DeviceBuffer, check, count, dim};
-
-fn require_at_least(
-    op: &'static str,
-    buf: &DeviceBuffer,
-    need: usize,
-    label: &str,
-) -> Result<(), CudaError> {
-    if buf.len() < need {
-        return Err(CudaError::invalid(
-            op,
-            format!("{label} has {} elements, need at least {need}", buf.len()),
-        ));
-    }
-    Ok(())
-}
 
 /// Checked product of element counts. Plain `*` wraps on overflow in release
 /// builds, which would silently shrink a bounds check, so multi-factor shape

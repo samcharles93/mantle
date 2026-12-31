@@ -1444,6 +1444,37 @@ namespace
     }
   }
 
+  template <typename Q, typename S, typename XSharedKernel, typename BaseKernel>
+  __host__ inline int qmv_launch_xshared(XSharedKernel xshared_kernel,
+                                         BaseKernel base_kernel,
+                                         const Q *q, const S *scales,
+                                         const float *x, float *y, int rows,
+                                         int blocksPerRow, int cols,
+                                         cudaStream_t stream)
+  {
+    if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int warps_per_block = threads / WARP_SIZE;
+    dim3 block(threads);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
+    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const bool use_xshared =
+        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
+    if (use_xshared)
+    {
+      xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols);
+    }
+    else
+    {
+      base_kernel<<<grid, block, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols);
+    }
+    return (int)cudaGetLastError();
+  }
+
   // `extern "C"` reopens for the exported launchers; everything between the
   // two markers is C++-only.
 } // namespace
@@ -2090,28 +2121,10 @@ extern "C"
                                                int blocksPerRow, int cols,
                                                cudaStream_t stream)
   {
-    if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 || cols <= 0)
-      return cudaErrorInvalidValue;
-    const int threads = 256;
-    const int warps_per_block = threads / WARP_SIZE;
-    dim3 block(threads);
-    dim3 grid(static_cast<unsigned>(
-        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
-    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
-    const bool use_xshared =
-        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
-    if (use_xshared)
-    {
-      quant_matvec_int8_blocks_f32_xshared_kernel<<<grid, block, shared_x_bytes,
-                                                    stream>>>(
-          q, scales, x, y, rows, blocksPerRow, cols);
-    }
-    else
-    {
-      quant_matvec_int8_blocks_f32_kernel<<<grid, block, 0, stream>>>(
-          q, scales, x, y, rows, blocksPerRow, cols);
-    }
-    return (int)cudaGetLastError();
+    return qmv_launch_xshared(
+        quant_matvec_int8_blocks_f32_xshared_kernel,
+        quant_matvec_int8_blocks_f32_kernel,
+        q, scales, x, y, rows, blocksPerRow, cols, stream);
   }
 
   int mantleCudaQuantMatVecInt8BlocksF32(const int8_t *q, const float *scales,
@@ -2175,28 +2188,10 @@ extern "C"
                                  int blocksPerRow, int cols,
                                  cudaStream_t stream)
   {
-    if (!qData || !scalesF16 || !x || !y || rows <= 0 || blocksPerRow <= 0 ||
-        cols <= 0)
-      return cudaErrorInvalidValue;
-    const int threads = 256;
-    const int warps_per_block = threads / WARP_SIZE;
-    dim3 block(threads);
-    dim3 grid(static_cast<unsigned>(
-        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
-    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
-    const bool use_xshared =
-        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
-    if (use_xshared)
-    {
-      quant_matvec_q4_f32_xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
-          qData, scalesF16, x, y, rows, blocksPerRow, cols);
-    }
-    else
-    {
-      quant_matvec_q4_f32_kernel<<<grid, block, 0, stream>>>(
-          qData, scalesF16, x, y, rows, blocksPerRow, cols);
-    }
-    return (int)cudaGetLastError();
+    return qmv_launch_xshared(
+        quant_matvec_q4_f32_xshared_kernel,
+        quant_matvec_q4_f32_kernel,
+        qData, scalesF16, x, y, rows, blocksPerRow, cols, stream);
   }
 
   int mantleCudaQuantMatVecK4F32(const uint8_t *qData,

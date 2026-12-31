@@ -18,19 +18,24 @@ __device__ __forceinline__ void mantle_pdl_wait() {
 #define MANTLE_PDL_TRIGGER() mantle_pdl_trigger()
 #define MANTLE_PDL_WAIT() mantle_pdl_wait()
 
-inline bool mantle_pdl_enabled() {
+template <int MinMajor>
+inline bool mantle_device_cc_at_least() {
     static int cached = -1;
     if (cached < 0) {
         int dev = 0;
         int major = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            cached = (major >= 9) ? 1 : 0;
+            cached = (major >= MinMajor) ? 1 : 0;
         } else {
             cached = 0;
         }
     }
     return cached != 0;
+}
+
+inline bool mantle_pdl_enabled() {
+    return mantle_device_cc_at_least<9>();
 }
 
 template <typename... ExpTypes, typename... ActTypes>

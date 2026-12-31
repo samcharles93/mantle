@@ -2571,6 +2571,25 @@ pub fn rmsnorm(
     )
 }
 
+/// Shared validation and launch for an in-place binary `f32` op over the
+/// first `n` elements.
+pub(crate) fn launch_binary_f32_in_place(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    n: usize,
+    op: &'static str,
+    kernel: unsafe extern "C" fn(*mut f32, *const f32, i32, ffi::CudaStream) -> i32,
+) -> Result<(), CudaError> {
+    dst.require_len(n, op)?;
+    src.require_len(n, op)?;
+    let n_cuda = dim(op, "n", n)?;
+    let dst_ptr = dst.f32_ptr(op)?;
+    let src_ptr = src.f32_const(op)?;
+    // SAFETY: both buffers hold at least `n` f32 elements and the stream is live.
+    check(unsafe { kernel(dst_ptr, src_ptr, n_cuda, cuda.stream) }, op)
+}
+
 /// `dst[i] += src[i]` for the first `n` elements. The launch is asynchronous.
 pub fn add_vectors_n(
     cuda: &Cuda,
@@ -2578,16 +2597,13 @@ pub fn add_vectors_n(
     src: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaAddVectorsF32";
-    dst.require_len(n, OP)?;
-    src.require_len(n, OP)?;
-    let n_cuda = dim(OP, "n", n)?;
-    let dst_ptr = dst.f32_ptr(OP)?;
-    let src_ptr = src.f32_const(OP)?;
-    // SAFETY: both buffers hold at least `n` f32 elements and the stream is live.
-    check(
-        unsafe { ffi::mantleCudaAddVectorsF32(dst_ptr, src_ptr, n_cuda, cuda.stream) },
-        OP,
+    launch_binary_f32_in_place(
+        cuda,
+        dst,
+        src,
+        n,
+        "mantleCudaAddVectorsF32",
+        ffi::mantleCudaAddVectorsF32,
     )
 }
 

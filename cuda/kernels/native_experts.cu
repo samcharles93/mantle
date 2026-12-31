@@ -2044,18 +2044,7 @@ __global__ void __launch_bounds__(NE_MMA_THREADS) native_grouped_gate_up_act_mma
   }
 }
 static bool ne_native_mma_device_supported() {
-  static int cached = -1;
-  if (cached < 0) {
-    int dev = 0;
-    int major = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-      cached = (major >= 8) ? 1 : 0;
-    } else {
-      cached = 0;
-    }
-  }
-  return cached != 0;
+  return mantle_device_cc_at_least<8>();
 }
 
 extern "C" int mantleCudaNativeMmaSupported() {

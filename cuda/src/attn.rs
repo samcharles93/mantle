@@ -3719,7 +3719,7 @@ pub fn attention_decode_mixed_biased(
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
 ) -> Result<(), CudaError> {
-    attention_decode_mixed_biased_impl(
+    attention_decode_mixed_biased_masked(
         cuda,
         q,
         out,
@@ -3732,8 +3732,8 @@ pub fn attention_decode_mixed_biased(
         cache_v_scales,
         use_q8_k,
         use_q8_v,
-        Some((pos, start)),
-        None,
+        pos,
+        start,
         kv_stride,
         head_dim,
         n_head,
@@ -3745,10 +3745,6 @@ pub fn attention_decode_mixed_biased(
         softcap,
         extras,
         None,
-        None,
-        None,
-        0,
-        0,
     )
 }
 
@@ -4121,11 +4117,7 @@ pub fn attention_inner_mixed_cache(
     scale: f32,
     softcap: f32,
 ) -> Result<(), CudaError> {
-    attention_decode_mixed_biased(
-        cuda,
-        q,
-        out,
-        splits,
+    let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
         cache_k_q8,
@@ -4134,6 +4126,60 @@ pub fn attention_inner_mixed_cache(
         cache_v_scales,
         use_q8_k,
         use_q8_v,
+    };
+    decode_mixed_sides(
+        cuda,
+        q,
+        out,
+        splits,
+        &sides,
+        pos,
+        start,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        ring,
+        scale,
+        softcap,
+    )
+}
+
+/// Dispatch one mixed-cache decode row through a checked CacheSides.
+#[allow(clippy::too_many_arguments)]
+fn decode_mixed_sides(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    sides: &CacheSides<'_>,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    attention_decode_mixed_biased(
+        cuda,
+        q,
+        out,
+        splits,
+        sides.cache_k_f16,
+        sides.cache_v_f16,
+        sides.cache_k_q8,
+        sides.cache_v_q8,
+        sides.cache_k_scales,
+        sides.cache_v_scales,
+        sides.use_q8_k,
+        sides.use_q8_v,
         pos,
         start,
         kv_stride,
@@ -4457,10 +4503,7 @@ pub fn attention_inner_mixed_cache_batch(
     window: usize,
     ring: bool,
 ) -> Result<(), CudaError> {
-    attention_batch_mixed_biased(
-        cuda,
-        q,
-        out,
+    let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
         cache_k_q8,
@@ -4469,6 +4512,59 @@ pub fn attention_inner_mixed_cache_batch(
         cache_v_scales,
         use_q8_k,
         use_q8_v,
+    };
+    batch_mixed_sides(
+        cuda,
+        q,
+        out,
+        &sides,
+        n_tokens,
+        start_pos,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        scale,
+        softcap,
+        window,
+        ring,
+    )
+}
+
+/// Dispatch a mixed-cache decode batch through a checked CacheSides.
+#[allow(clippy::too_many_arguments)]
+fn batch_mixed_sides(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    sides: &CacheSides<'_>,
+    n_tokens: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    ring: bool,
+) -> Result<(), CudaError> {
+    attention_batch_mixed_biased(
+        cuda,
+        q,
+        out,
+        sides.cache_k_f16,
+        sides.cache_v_f16,
+        sides.cache_k_q8,
+        sides.cache_v_q8,
+        sides.cache_k_scales,
+        sides.cache_v_scales,
+        sides.use_q8_k,
+        sides.use_q8_v,
         n_tokens,
         start_pos,
         kv_stride,

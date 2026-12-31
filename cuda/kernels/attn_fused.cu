@@ -5,6 +5,7 @@
 
 #include "kv_fp4.h"
 #include "quant_act.h"
+#include "reduce_utils.cuh"
 #include "rope.h"
 
 // Kernels used to keep the fused attention pipeline fully on the device:
@@ -485,15 +486,11 @@ __host__ int mantleCudaSplitFusedQGateF32(
     int head_dim,
     cudaStream_t stream)
 {
-  if (!q || !gate || !fused || n_head <= 0 || head_dim <= 0) {
+  if (!q || !gate || !fused) {
     return cudaErrorInvalidValue;
   }
-  const size_t total = (size_t)n_head * (size_t)head_dim;
-  const int block = 256;
-  const size_t grid = (total + block - 1) / block;
-  split_fused_q_gate_f32_kernel<<<grid, block, 0, stream>>>(
-      q, gate, fused, n_head, head_dim);
-  return cudaGetLastError();
+  return mantle_launch_2d_f32(
+      split_fused_q_gate_f32_kernel, n_head, head_dim, stream, q, gate, fused);
 }
 
 // Excise one disjoint chunk [src_pos, src_pos + count) -> [dst_pos, dst_pos + count)

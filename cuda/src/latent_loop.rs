@@ -8,7 +8,7 @@
 use crate::fused::{QuantTarget, quant_target_ptrs};
 use crate::{Cuda, CudaError, DeviceBuffer, check, dim, ffi};
 
-fn require_at_least(
+pub(crate) fn require_at_least(
     operation: &'static str,
     buffer: &DeviceBuffer,
     min_elems: usize,

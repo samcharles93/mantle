@@ -34,10 +34,7 @@ __host__ int mantleCudaQuantMatVecCachedBatchDp4a(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!q || !scales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    return launchBatchDp4a(CachedInt8Weights{q, scales}, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+    return launchBlock32BatchDp4a<CachedInt8Weights>(q, scales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
 }
 
 __host__ int mantleCudaQuantMatVecCachedBatchMMA(
@@ -53,10 +50,7 @@ __host__ int mantleCudaQuantMatVecCachedBatchMMA(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!q || !scales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    return launchBatchMMA(CachedInt8Weights{q, scales}, q, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+    return launchBlock32BatchMMA<CachedInt8Weights>(q, scales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
 }
 
 __host__ int mantleCudaQuantMatVecCachedBatchMMAHilo(
@@ -74,11 +68,7 @@ __host__ int mantleCudaQuantMatVecCachedBatchMMAHilo(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!q || !scales || !x || !xq || !xsc || (xq2 == nullptr) != (xsc2 == nullptr) || !y || rows <= 0 || n <= 0 || cols <= 0 ||
-        blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    return launchBatchMMAHilo(CachedInt8Weights{q, scales}, q, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+    return launchBlock32BatchMMAHilo<CachedInt8Weights>(q, scales, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
 
 // --- Raw K6 batched launchers ---

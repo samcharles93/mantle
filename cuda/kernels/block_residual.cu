@@ -829,6 +829,49 @@ __global__ void mul_sigmoid_f32_kernel(
     }
 }
 
+template <bool BF16, typename WeightPtr>
+int launch_message_gate_down(
+    float* out_rank,
+    const float* input,
+    const float* message,
+    int64_t message_offset,
+    WeightPtr w_down,
+    float eps,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    if (!out_rank || !input || !message || message_offset < 0 || !w_down ||
+        hidden <= 0 || rank <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    message_gate_down_kernel<BF16><<<rank, 256, 0, stream>>>(
+        out_rank, input, message + message_offset, w_down, eps, hidden);
+    return cudaGetLastError();
+}
+
+template <bool BF16, typename WeightPtr>
+int launch_message_gate_up_blend(
+    float* input,
+    const float* message,
+    int64_t message_offset,
+    const float* rank_in,
+    WeightPtr w_forget,
+    WeightPtr w_gain,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    if (!input || !message || message_offset < 0 || !rank_in || !w_forget || !w_gain ||
+        hidden <= 0 || rank <= 0 || rank > 256) {
+        return cudaErrorInvalidValue;
+    }
+    int grid = (hidden + 3) / 4;
+    message_gate_up_blend_kernel<BF16><<<grid, 128, 0, stream>>>(
+        input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank);
+    return cudaGetLastError();
+}
+
 } // namespace
 
 extern "C" {
@@ -1110,13 +1153,8 @@ int mantleCudaMessageGateDownF32(
     int rank,
     cudaStream_t stream
 ) {
-    if (!out_rank || !input || !message || message_offset < 0 || !w_down ||
-        hidden <= 0 || rank <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    message_gate_down_kernel<false><<<rank, 256, 0, stream>>>(
-        out_rank, input, message + message_offset, w_down, eps, hidden);
-    return cudaGetLastError();
+    return launch_message_gate_down<false>(
+        out_rank, input, message, message_offset, w_down, eps, hidden, rank, stream);
 }
 
 int mantleCudaMessageGateDownBF16(
@@ -1130,13 +1168,8 @@ int mantleCudaMessageGateDownBF16(
     int rank,
     cudaStream_t stream
 ) {
-    if (!out_rank || !input || !message || message_offset < 0 || !w_down ||
-        hidden <= 0 || rank <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    message_gate_down_kernel<true><<<rank, 256, 0, stream>>>(
-        out_rank, input, message + message_offset, w_down, eps, hidden);
-    return cudaGetLastError();
+    return launch_message_gate_down<true>(
+        out_rank, input, message, message_offset, w_down, eps, hidden, rank, stream);
 }
 
 int mantleCudaMessageGateUpBlendF32(
@@ -1150,14 +1183,8 @@ int mantleCudaMessageGateUpBlendF32(
     int rank,
     cudaStream_t stream
 ) {
-    if (!input || !message || message_offset < 0 || !rank_in || !w_forget || !w_gain ||
-        hidden <= 0 || rank <= 0 || rank > 256) {
-        return cudaErrorInvalidValue;
-    }
-    int grid = (hidden + 3) / 4;
-    message_gate_up_blend_kernel<false><<<grid, 128, 0, stream>>>(
-        input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank);
-    return cudaGetLastError();
+    return launch_message_gate_up_blend<false>(
+        input, message, message_offset, rank_in, w_forget, w_gain, hidden, rank, stream);
 }
 
 int mantleCudaMessageGateUpBlendBF16(
@@ -1171,14 +1198,8 @@ int mantleCudaMessageGateUpBlendBF16(
     int rank,
     cudaStream_t stream
 ) {
-    if (!input || !message || message_offset < 0 || !rank_in || !w_forget || !w_gain ||
-        hidden <= 0 || rank <= 0 || rank > 256) {
-        return cudaErrorInvalidValue;
-    }
-    int grid = (hidden + 3) / 4;
-    message_gate_up_blend_kernel<true><<<grid, 128, 0, stream>>>(
-        input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank);
-    return cudaGetLastError();
+    return launch_message_gate_up_blend<true>(
+        input, message, message_offset, rank_in, w_forget, w_gain, hidden, rank, stream);
 }
 
 int mantleCudaBlockResidualRmsNormQuantF32(

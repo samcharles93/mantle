@@ -257,6 +257,93 @@ __global__ void mamba_ssm_scan_decode_batch_kernel(
     }
 }
 
+template <typename StateT, typename ConvKernel>
+__host__ inline int launch_mamba_conv_silu_dt(
+    ConvKernel conv_kernel,
+    bool batch_grid,
+    const float* proj,
+    const float* conv_w,
+    const float* conv_bias,
+    const float* dt_bias,
+    StateT conv_state,
+    float* xbc_out,
+    float* z_out,
+    float* dt_out,
+    int n_rows,
+    int d_in_proj,
+    int inner,
+    int conv_channels,
+    int head_count,
+    int klen,
+    int has_bias,
+    float t_min,
+    float t_max,
+    float t_floor,
+    cudaStream_t stream
+) {
+    if (!proj || !conv_w || !dt_bias || !conv_state || !xbc_out || !z_out || !dt_out) {
+        return cudaErrorInvalidValue;
+    }
+    if (has_bias != 0 && !conv_bias) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_rows <= 0 || inner <= 0 || conv_channels < inner || head_count <= 0 || klen <= 0 ||
+        d_in_proj < inner + conv_channels + head_count) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr int kBlock = 256;
+    const unsigned conv_x = (unsigned)(((size_t)conv_channels + kBlock - 1) / kBlock);
+    const dim3 conv_grid = batch_grid ? dim3(conv_x, (unsigned)n_rows, 1) : dim3(conv_x, 1, 1);
+    conv_kernel<<<conv_grid, kBlock, 0, stream>>>(
+        proj, conv_w, conv_bias, conv_state, xbc_out, z_out, n_rows, d_in_proj, inner,
+        conv_channels, klen, has_bias);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const size_t total_dt = (size_t)n_rows * (size_t)head_count;
+    size_t dt_grid = (total_dt + kBlock - 1) / kBlock;
+    if (dt_grid > 4096) dt_grid = 4096;
+    mamba_dt_extract_softplus_clamp_kernel<<<(unsigned)dt_grid, kBlock, 0, stream>>>(
+        proj, dt_bias, dt_out, n_rows, d_in_proj, inner + conv_channels, head_count, t_min, t_max,
+        t_floor);
+    return cudaGetLastError();
+}
+
+template <typename StateT, typename ScanKernel>
+__host__ inline int launch_mamba_ssm_scan(
+    ScanKernel scan_kernel,
+    bool batch_grid,
+    const float* xbc,
+    const float* dt,
+    const float* a_log,
+    const float* d_vec,
+    StateT state,
+    float* out,
+    int n_rows,
+    int head_count,
+    int head_dim,
+    int d_state,
+    int group_size,
+    cudaStream_t stream
+) {
+    if (!xbc || !dt || !a_log || !d_vec || !state || !out) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_rows <= 0 || head_count <= 0 || head_dim <= 0 || d_state <= 0 || group_size <= 0 ||
+        (head_count % group_size) != 0 || d_state > 1024) {
+        return cudaErrorInvalidValue;
+    }
+    const int groups = head_count / group_size;
+    dim3 grid(head_count, head_dim, batch_grid ? n_rows : 1);
+    dim3 block(d_state, 1, 1);
+    size_t smem = (size_t)d_state * sizeof(float);
+    scan_kernel<<<grid, block, smem, stream>>>(
+        xbc, dt, a_log, d_vec, state, out, n_rows, head_count, head_dim, d_state, groups,
+        group_size);
+    return cudaGetLastError();
+}
+
 } // namespace
 
 extern "C" {
@@ -371,32 +458,10 @@ __host__ int mantleCudaMambaConvSiluDtPrefill(
     float t_floor,
     cudaStream_t stream
 ) {
-    if (!proj || !conv_w || !dt_bias || !conv_state || !xbc_out || !z_out || !dt_out) {
-        return cudaErrorInvalidValue;
-    }
-    if (has_bias != 0 && !conv_bias) {
-        return cudaErrorInvalidValue;
-    }
-    if (n_rows <= 0 || inner <= 0 || conv_channels < inner || head_count <= 0 || klen <= 0 ||
-        d_in_proj < inner + conv_channels + head_count) {
-        return cudaErrorInvalidValue;
-    }
-    constexpr int kBlock = 256;
-    const unsigned conv_grid = (unsigned)(((size_t)conv_channels + kBlock - 1) / kBlock);
-    mamba_conv_silu_prefill_kernel<<<conv_grid, kBlock, 0, stream>>>(
-        proj, conv_w, conv_bias, conv_state, xbc_out, z_out, n_rows, d_in_proj, inner,
-        conv_channels, klen, has_bias);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return err;
-    }
-    const size_t total_dt = (size_t)n_rows * (size_t)head_count;
-    size_t dt_grid = (total_dt + kBlock - 1) / kBlock;
-    if (dt_grid > 4096) dt_grid = 4096;
-    mamba_dt_extract_softplus_clamp_kernel<<<(unsigned)dt_grid, kBlock, 0, stream>>>(
-        proj, dt_bias, dt_out, n_rows, d_in_proj, inner + conv_channels, head_count, t_min, t_max,
-        t_floor);
-    return cudaGetLastError();
+    return launch_mamba_conv_silu_dt(
+        mamba_conv_silu_prefill_kernel, false, proj, conv_w, conv_bias, dt_bias, conv_state,
+        xbc_out, z_out, dt_out, n_rows, d_in_proj, inner, conv_channels, head_count, klen,
+        has_bias, t_min, t_max, t_floor, stream);
 }
 
 __host__ int mantleCudaMambaSSMScanPrefill(
@@ -413,21 +478,9 @@ __host__ int mantleCudaMambaSSMScanPrefill(
     int group_size,
     cudaStream_t stream
 ) {
-    if (!xbc || !dt || !a_log || !d_vec || !state || !out) {
-        return cudaErrorInvalidValue;
-    }
-    if (n_rows <= 0 || head_count <= 0 || head_dim <= 0 || d_state <= 0 || group_size <= 0 ||
-        (head_count % group_size) != 0 || d_state > 1024) {
-        return cudaErrorInvalidValue;
-    }
-    const int groups = head_count / group_size;
-    dim3 grid(head_count, head_dim, 1);
-    dim3 block(d_state, 1, 1);
-    size_t smem = (size_t)d_state * sizeof(float);
-    mamba_ssm_scan_prefill_kernel<<<grid, block, smem, stream>>>(
-        xbc, dt, a_log, d_vec, state, out, n_rows, head_count, head_dim, d_state, groups,
-        group_size);
-    return cudaGetLastError();
+    return launch_mamba_ssm_scan(
+        mamba_ssm_scan_prefill_kernel, false, xbc, dt, a_log, d_vec, state, out, n_rows,
+        head_count, head_dim, d_state, group_size, stream);
 }
 
 __host__ int mantleCudaMambaConvSiluDtDecodeBatch(
@@ -451,32 +504,10 @@ __host__ int mantleCudaMambaConvSiluDtDecodeBatch(
     float t_floor,
     cudaStream_t stream
 ) {
-    if (!proj || !conv_w || !dt_bias || !conv_state_ptrs || !xbc_out || !z_out || !dt_out) {
-        return cudaErrorInvalidValue;
-    }
-    if (has_bias != 0 && !conv_bias) {
-        return cudaErrorInvalidValue;
-    }
-    if (n_seqs <= 0 || inner <= 0 || conv_channels < inner || head_count <= 0 || klen <= 0 ||
-        d_in_proj < inner + conv_channels + head_count) {
-        return cudaErrorInvalidValue;
-    }
-    constexpr int kBlock = 256;
-    dim3 conv_grid((unsigned)(((size_t)conv_channels + kBlock - 1) / kBlock), (unsigned)n_seqs, 1);
-    mamba_conv_silu_decode_batch_kernel<<<conv_grid, kBlock, 0, stream>>>(
-        proj, conv_w, conv_bias, conv_state_ptrs, xbc_out, z_out, n_seqs, d_in_proj, inner,
-        conv_channels, klen, has_bias);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return err;
-    }
-    const size_t total_dt = (size_t)n_seqs * (size_t)head_count;
-    size_t dt_grid = (total_dt + kBlock - 1) / kBlock;
-    if (dt_grid > 4096) dt_grid = 4096;
-    mamba_dt_extract_softplus_clamp_kernel<<<(unsigned)dt_grid, kBlock, 0, stream>>>(
-        proj, dt_bias, dt_out, n_seqs, d_in_proj, inner + conv_channels, head_count, t_min, t_max,
-        t_floor);
-    return cudaGetLastError();
+    return launch_mamba_conv_silu_dt(
+        mamba_conv_silu_decode_batch_kernel, true, proj, conv_w, conv_bias, dt_bias,
+        conv_state_ptrs, xbc_out, z_out, dt_out, n_seqs, d_in_proj, inner, conv_channels,
+        head_count, klen, has_bias, t_min, t_max, t_floor, stream);
 }
 
 __host__ int mantleCudaMambaSSMScanDecodeBatch(
@@ -493,21 +524,9 @@ __host__ int mantleCudaMambaSSMScanDecodeBatch(
     int group_size,
     cudaStream_t stream
 ) {
-    if (!xbc || !dt || !a_log || !d_vec || !state_ptrs || !out) {
-        return cudaErrorInvalidValue;
-    }
-    if (n_seqs <= 0 || head_count <= 0 || head_dim <= 0 || d_state <= 0 || group_size <= 0 ||
-        (head_count % group_size) != 0 || d_state > 1024) {
-        return cudaErrorInvalidValue;
-    }
-    const int groups = head_count / group_size;
-    dim3 grid(head_count, head_dim, n_seqs);
-    dim3 block(d_state, 1, 1);
-    size_t smem = (size_t)d_state * sizeof(float);
-    mamba_ssm_scan_decode_batch_kernel<<<grid, block, smem, stream>>>(
-        xbc, dt, a_log, d_vec, state_ptrs, out, n_seqs, head_count, head_dim, d_state, groups,
-        group_size);
-    return cudaGetLastError();
+    return launch_mamba_ssm_scan(
+        mamba_ssm_scan_decode_batch_kernel, true, xbc, dt, a_log, d_vec, state_ptrs, out, n_seqs,
+        head_count, head_dim, d_state, group_size, stream);
 }
 
 } // extern "C"

@@ -11,9 +11,8 @@
 //! - Mixer-only blocks with no FFN (`Mistral5Ffn::None`).
 
 use mantle_engine::runtime::{
-    DsaIndexerMode, GdpChannelOrder, GdpLayer, Instance, LatentMoeExperts, LatentShortcutMoeLayer,
-    Layer, Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, StackedMat,
-    WideResidualConn,
+    DsaIndexerMode, GdpChannelOrder, Instance, LatentMoeExperts, LatentShortcutMoeLayer, Layer,
+    Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, StackedMat, WideResidualConn,
 };
 
 use super::looped::copy_d2d;
@@ -355,7 +354,7 @@ pub(super) fn validate_mistral5(
         }
         check_wide_conn(&m5.attn_conn, streams, &what)?;
         if let Some(gdp) = layer.gdp.as_deref() {
-            validate_gdp(gdp, hidden, index, &what)?;
+            super::latent_loop::validate_gdp(gdp, hidden, index, true, &what)?;
         } else {
             let heads = if layer.head_count > 0 {
                 layer.head_count
@@ -536,49 +535,6 @@ fn check_wide_conn(
         || conn.retention_logit.len() != streams
     {
         return Err(what("wide residual connection logit length mismatch"));
-    }
-    Ok(())
-}
-
-fn validate_gdp(
-    gdp: &GdpLayer,
-    hidden: usize,
-    index: usize,
-    what: &impl Fn(&str) -> DeviceError,
-) -> Result<(), DeviceError> {
-    if gdp.num_key_heads == 0
-        || gdp.num_value_heads == 0
-        || gdp.head_key_dim == 0
-        || gdp.head_value_dim == 0
-        || gdp.num_householder == 0
-        || gdp.num_key_heads != gdp.num_value_heads
-    {
-        return Err(what("invalid mistral5 GDP head dimensions"));
-    }
-    let conv_dim = gdp.conv_dim();
-    if gdp.conv.cols == 0
-        || gdp.conv.rows != conv_dim
-        || gdp.conv.data.len() != conv_dim * gdp.conv.cols
-    {
-        return Err(what("GDP conv1d shape mismatch"));
-    }
-    if gdp.norm.len() != gdp.v_dim()
-        || gdp.a_log.len() != gdp.num_value_heads
-        || gdp.dt_bias.len() != gdp.num_value_heads
-    {
-        return Err(what("GDP vector length mismatch"));
-    }
-    for (w, cols, rows, name) in [
-        (&gdp.q_proj, hidden, gdp.q_dim(), "gdp.q_proj"),
-        (&gdp.k_proj, hidden, gdp.k_dim(), "gdp.k_proj"),
-        (&gdp.v_proj, hidden, gdp.v_proj_dim(), "gdp.v_proj"),
-        (&gdp.a_proj, hidden, gdp.num_value_heads, "gdp.a_proj"),
-        (&gdp.b_proj, hidden, gdp.b_dim(), "gdp.b_proj"),
-        (&gdp.z_proj, hidden, gdp.v_dim(), "gdp.z_proj"),
-        (&gdp.out_proj, gdp.v_dim(), hidden, "gdp.out_proj"),
-    ] {
-        check_weight_shape(w, cols, rows, name)?;
-        require_device_weight(w, &format!("layer {index} {name}"))?;
     }
     Ok(())
 }

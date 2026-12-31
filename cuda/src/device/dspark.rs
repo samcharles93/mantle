@@ -14,9 +14,13 @@ use std::collections::{HashMap, HashSet};
 
 use mantle_engine::dspark::{
     AdaptiveCriterion, AdaptiveDraft, DSparkConfig, DSparkLayerWeights, DSparkWeights,
-    next_adaptive_block_len, should_stop_after_logits, should_stop_before_markov,
+    should_stop_after_logits, should_stop_before_markov,
 };
 use mantle_engine::runtime::Weight;
+
+use super::dflash2::{
+    StashedVerifyBlock, apply_draft_confidence, commit_stashed_block, update_adaptive_block_len,
+};
 
 use super::graphs::{BoundedGraphs, GraphCache, GraphStats, graphs_env_enabled};
 use super::kv_cache::{DeviceKvStorage, allocate_kv_storage};
@@ -1813,6 +1817,27 @@ impl DeviceDSpark {
     }
 }
 
+impl StashedVerifyBlock for DeviceDSpark {
+    const COMMIT_LABEL: &'static str = "dspark.commit_block";
+
+    fn verify_seq_len_mut(&mut self) -> &mut usize {
+        &mut self.verify_seq_len
+    }
+
+    fn verify_taps_mut(&mut self) -> &mut Vec<DeviceBuffer> {
+        &mut self.verify_taps
+    }
+
+    fn commit_stashed(
+        &mut self,
+        ctx: &SidecarTargetCtx<'_>,
+        tap_refs: &[&DeviceBuffer],
+        accepted_count: usize,
+    ) -> Result<(), DeviceError> {
+        self.commit_tap_buffers(ctx, tap_refs, self.verify_start_pos, accepted_count)
+    }
+}
+
 impl DeviceSidecarDrafter for DeviceDSpark {
     fn kind_name(&self) -> &'static str {
         "dspark"
@@ -1910,26 +1935,7 @@ impl DeviceSidecarDrafter for DeviceDSpark {
         ctx: &SidecarTargetCtx<'_>,
         accepted_count: usize,
     ) -> Result<(), DeviceError> {
-        if accepted_count == 0 {
-            self.verify_seq_len = 0;
-            return Ok(());
-        }
-        if accepted_count > self.verify_seq_len {
-            return Err(shape(
-                "dspark.commit_block",
-                format!(
-                    "accepted_count {accepted_count} exceeds stashed verify_seq_len {}",
-                    self.verify_seq_len
-                ),
-            ));
-        }
-        let verify_taps = std::mem::take(&mut self.verify_taps);
-        let tap_refs: Vec<&DeviceBuffer> = verify_taps.iter().collect();
-        let res = self.commit_tap_buffers(ctx, &tap_refs, self.verify_start_pos, accepted_count);
-        self.verify_taps = verify_taps;
-        res?;
-        self.verify_seq_len = 0;
-        Ok(())
+        commit_stashed_block(self, ctx, accepted_count)
     }
 
     fn draft_greedy(
@@ -1986,16 +1992,7 @@ impl DeviceSidecarDrafter for DeviceDSpark {
     }
 
     fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
-        if !(0.0..=1.0).contains(&confidence) {
-            return Err(unsupported(format!(
-                "draft confidence {confidence} outside [0, 1]"
-            )));
-        }
-        self.confidence = confidence;
-        if confidence == 0.0 {
-            self.last_draft_conf.clear();
-        }
-        Ok(())
+        apply_draft_confidence(&mut self.confidence, &mut self.last_draft_conf, confidence)
     }
 
     fn confidence(&self) -> f64 {
@@ -2007,21 +2004,14 @@ impl DeviceSidecarDrafter for DeviceDSpark {
     }
 
     fn on_round_accepted(&mut self, accepted_drafts: usize) {
-        if let Some(policy) = self.adaptive
-            && policy.adapt_block_len
-        {
-            let max_tokens = self.max_draft_tokens();
-            if max_tokens < 2 || self.last_actual_n == 0 {
-                self.current_block_len = 2.min(max_tokens.max(1));
-            } else {
-                self.current_block_len = next_adaptive_block_len(
-                    self.last_block_n,
-                    self.last_actual_n,
-                    accepted_drafts,
-                    max_tokens,
-                );
-            }
-        }
+        update_adaptive_block_len(
+            self.adaptive,
+            self.max_draft_tokens(),
+            self.last_block_n,
+            self.last_actual_n,
+            accepted_drafts,
+            &mut self.current_block_len,
+        );
     }
 
     #[cfg(test)]

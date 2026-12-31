@@ -281,69 +281,49 @@ mod avx2 {
         }
     }
 
-    /// Processes whole eight-lane chunks and returns the consumed length.
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn fast_exp_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+    /// Applies `op` to whole eight-lane chunks and returns the consumed length.
+    #[inline(always)]
+    unsafe fn apply_chunks<F>(dst: &mut [f32], src: &[f32], mut op: F) -> usize
+    where
+        F: FnMut(__m256) -> __m256,
+    {
         let n = src.len();
         let mut i = 0usize;
-        // SAFETY: `i + 8 <= n` on entry to each iteration and `dst` is at least
-        // as long as `src` (checked by the caller), so both accesses are inside.
+        // SAFETY: `i + 8 <= n` on every iteration and `dst` is at least `n`
+        // long, checked by the caller.
         unsafe {
             while i + 8 <= n {
                 let x = _mm256_loadu_ps(src.as_ptr().add(i));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), fast_exp8(x));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), op(x));
                 i += 8;
             }
         }
         i
+    }
+
+    /// Processes whole eight-lane chunks and returns the consumed length.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn fast_exp_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+        // SAFETY: AVX2 enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| fast_exp8(x)) }
     }
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn sigmoid_chunks(dst: &mut [f32], src: &[f32]) -> usize {
-        let n = src.len();
-        let mut i = 0usize;
-        // SAFETY: `i + 8 <= n` on every iteration and `dst` is at least `n`
-        // long, checked by the caller.
-        unsafe {
-            while i + 8 <= n {
-                let x = _mm256_loadu_ps(src.as_ptr().add(i));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), sigmoid8(x));
-                i += 8;
-            }
-        }
-        i
+        // SAFETY: AVX2 enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| sigmoid8(x)) }
     }
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn silu_chunks(dst: &mut [f32], src: &[f32]) -> usize {
-        let n = src.len();
-        let mut i = 0usize;
-        // SAFETY: `i + 8 <= n` on every iteration and `dst` is at least `n`
-        // long, checked by the caller.
-        unsafe {
-            while i + 8 <= n {
-                let x = _mm256_loadu_ps(src.as_ptr().add(i));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), silu8(x));
-                i += 8;
-            }
-        }
-        i
+        // SAFETY: AVX2 enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| silu8(x)) }
     }
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn gelu_chunks(dst: &mut [f32], src: &[f32]) -> usize {
-        let n = src.len();
-        let mut i = 0usize;
-        // SAFETY: `i + 8 <= n` on every iteration and `dst` is at least `n`
-        // long, checked by the caller.
-        unsafe {
-            while i + 8 <= n {
-                let x = _mm256_loadu_ps(src.as_ptr().add(i));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), gelu8(x));
-                i += 8;
-            }
-        }
-        i
+        // SAFETY: AVX2 enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| gelu8(x)) }
     }
 }
 

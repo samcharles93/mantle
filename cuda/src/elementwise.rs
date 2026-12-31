@@ -529,6 +529,31 @@ pub fn silu_f32_in_place(cuda: &Cuda, x: &mut DeviceBuffer) -> Result<(), CudaEr
     silu_f32_in_place_n(cuda, x, x.len)
 }
 
+/// Shared launch for the gated activations: `out[i] = act(gate[i]) * up[i]`.
+fn gated_activation_mul_n(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+    n: usize,
+    op: &'static str,
+    kernel: unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, ffi::CudaStream) -> i32,
+) -> Result<(), CudaError> {
+    out.require_len(n, op)?;
+    gate.require_len(n, op)?;
+    up.require_len(n, op)?;
+    let n_cuda = dim(op, "n", n)?;
+    let out_ptr = out.f32_ptr(op)?;
+    let gate_ptr = gate.f32_const(op)?;
+    let up_ptr = up.f32_const(op)?;
+    // SAFETY: all three buffers hold at least `n` f32 elements and the stream
+    // is live.
+    check(
+        unsafe { kernel(gate_ptr, up_ptr, out_ptr, n_cuda, cuda.stream) },
+        op,
+    )
+}
+
 /// `out[i] = silu(gate[i]) * up[i]` for the first `n` elements.
 pub fn silu_mul_n(
     cuda: &Cuda,
@@ -537,19 +562,14 @@ pub fn silu_mul_n(
     up: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaSiluMulF32";
-    out.require_len(n, OP)?;
-    gate.require_len(n, OP)?;
-    up.require_len(n, OP)?;
-    let n_cuda = dim(OP, "n", n)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    let gate_ptr = gate.f32_const(OP)?;
-    let up_ptr = up.f32_const(OP)?;
-    // SAFETY: all three buffers hold at least `n` f32 elements and the stream
-    // is live.
-    check(
-        unsafe { ffi::mantleCudaSiluMulF32(gate_ptr, up_ptr, out_ptr, n_cuda, cuda.stream) },
-        OP,
+    gated_activation_mul_n(
+        cuda,
+        out,
+        gate,
+        up,
+        n,
+        "mantleCudaSiluMulF32",
+        ffi::mantleCudaSiluMulF32,
     )
 }
 
@@ -575,19 +595,14 @@ pub fn gelu_mul_n(
     up: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaGeluMulF32";
-    out.require_len(n, OP)?;
-    gate.require_len(n, OP)?;
-    up.require_len(n, OP)?;
-    let n_cuda = dim(OP, "n", n)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    let gate_ptr = gate.f32_const(OP)?;
-    let up_ptr = up.f32_const(OP)?;
-    // SAFETY: all three buffers hold at least `n` f32 elements and the stream
-    // is live.
-    check(
-        unsafe { ffi::mantleCudaGeluMulF32(gate_ptr, up_ptr, out_ptr, n_cuda, cuda.stream) },
-        OP,
+    gated_activation_mul_n(
+        cuda,
+        out,
+        gate,
+        up,
+        n,
+        "mantleCudaGeluMulF32",
+        ffi::mantleCudaGeluMulF32,
     )
 }
 
@@ -871,25 +886,51 @@ pub fn convert_f32_to_bf16(
 /// Accepts any positive `cols`. Rows whose start is not 16-byte aligned (which
 /// happens when `cols` is not a multiple of four) use scalar loads; aligned
 /// rows keep the vector path.
+/// Shared validation and launch for an in-place `f32` row op over
+/// `[first, second]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_f32_row_op(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    first: usize,
+    second: usize,
+    first_name: &'static str,
+    second_name: &'static str,
+    op: &'static str,
+    overflow: &'static str,
+    kernel: unsafe extern "C" fn(*mut f32, i32, i32, ffi::CudaStream) -> i32,
+) -> Result<(), CudaError> {
+    let total = first
+        .checked_mul(second)
+        .ok_or_else(|| CudaError::invalid(op, overflow))?;
+    data.require_len(total, op)?;
+    let first_cuda = dim(op, first_name, first)?;
+    let second_cuda = dim(op, second_name, second)?;
+    let ptr = data.f32_ptr(op)?;
+    // SAFETY: `data` covers `first * second` f32 elements and is mutated in
+    // place on a live stream; `&mut` gives exclusive access.
+    check(
+        unsafe { kernel(ptr, first_cuda, second_cuda, cuda.stream) },
+        op,
+    )
+}
+
 pub fn softmax_rows(
     cuda: &Cuda,
     data: &mut DeviceBuffer,
     rows: usize,
     cols: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaSoftmaxRowsF32";
-    let total = rows
-        .checked_mul(cols)
-        .ok_or_else(|| CudaError::invalid(OP, "rows * cols overflows usize"))?;
-    data.require_len(total, OP)?;
-    let rows_cuda = dim(OP, "rows", rows)?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let data_ptr = data.f32_ptr(OP)?;
-    // SAFETY: `data` covers rows*cols f32 elements and is mutated in place on
-    // a live stream; `&mut` gives exclusive access.
-    check(
-        unsafe { ffi::mantleCudaSoftmaxRowsF32(data_ptr, rows_cuda, cols_cuda, cuda.stream) },
-        OP,
+    launch_f32_row_op(
+        cuda,
+        data,
+        rows,
+        cols,
+        "rows",
+        "cols",
+        "mantleCudaSoftmaxRowsF32",
+        "rows * cols overflows usize",
+        ffi::mantleCudaSoftmaxRowsF32,
     )
 }
 

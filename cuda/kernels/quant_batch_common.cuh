@@ -3043,3 +3043,32 @@ static int launchKBatchMMAHilo(const uint8_t* qData, const uint16_t* superScales
     }
     return launchBatchMMAHilo(KWeights{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8}, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
+
+template <typename WType, typename QPtr, typename ScalePtr>
+static inline int launchBlock32BatchDp4a(QPtr q, ScalePtr scales, const float* x, int8_t* xq, float* xsc,
+                                         float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!q || !scales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchDp4a(WType{q, scales}, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+template <typename WType, typename QPtr, typename ScalePtr>
+static inline int launchBlock32BatchMMA(QPtr q, ScalePtr scales, const float* x, int8_t* xq, float* xsc,
+                                        float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!q || !scales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchMMA(WType{q, scales}, q, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+template <typename WType, typename QPtr, typename ScalePtr>
+static inline int launchBlock32BatchMMAHilo(QPtr q, ScalePtr scales, const float* x, int8_t* xq, float* xsc,
+                                            int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols,
+                                            int blocksPerRow, cudaStream_t stream) {
+    if (!q || !scales || !x || !xq || !xsc || (xq2 == nullptr) != (xsc2 == nullptr) || !y ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchMMAHilo(WType{q, scales}, q, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+}

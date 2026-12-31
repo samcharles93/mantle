@@ -1966,9 +1966,10 @@ fn launch_raw(
     check(code, op)
 }
 
-/// K4 raw batch, `f32` activations.
-pub fn quant_matvec_k4_batch(
+/// K4/K6 raw batch with f32 activations, forwarding to launch_raw.
+fn launch_k_f32_batch(
     cuda: &Cuda,
+    layout: &'static str,
     q_data: &DeviceBuffer,
     super_scales_f16: &DeviceBuffer,
     sub_scales: &DeviceBuffer,
@@ -1981,7 +1982,7 @@ pub fn quant_matvec_k4_batch(
 ) -> Result<(), CudaError> {
     launch_raw(
         cuda,
-        "k4",
+        layout,
         q_data,
         Some(super_scales_f16),
         Some(sub_scales),
@@ -2000,6 +2001,75 @@ pub fn quant_matvec_k4_batch(
     )
 }
 
+/// K4/K6 raw batch with quantized activations, forwarding to launch_raw.
+#[allow(clippy::too_many_arguments)]
+fn launch_k_quant_batch(
+    cuda: &Cuda,
+    layout: &'static str,
+    engine: BatchEngine,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_raw(
+        cuda,
+        layout,
+        q_data,
+        Some(super_scales_f16),
+        Some(sub_scales),
+        None,
+        x,
+        Some(xq),
+        Some(xsc),
+        xq2,
+        xsc2,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+        engine,
+    )
+}
+
+/// K4 raw batch, `f32` activations.
+pub fn quant_matvec_k4_batch(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_k_f32_batch(
+        cuda,
+        "k4",
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        x,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+    )
+}
+
 /// K4 raw batch with dp4a activation quantization.
 pub fn quant_matvec_k4_batch_dp4a(
     cuda: &Cuda,
@@ -2015,16 +2085,16 @@ pub fn quant_matvec_k4_batch_dp4a(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k4",
+        BatchEngine::Dp4a,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         None,
         None,
         y,
@@ -2032,7 +2102,6 @@ pub fn quant_matvec_k4_batch_dp4a(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::Dp4a,
     )
 }
 
@@ -2051,16 +2120,16 @@ pub fn quant_matvec_k4_batch_mma(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k4",
+        BatchEngine::Mma,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         None,
         None,
         y,
@@ -2068,7 +2137,6 @@ pub fn quant_matvec_k4_batch_mma(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::Mma,
     )
 }
 
@@ -2090,16 +2158,16 @@ pub fn quant_matvec_k4_batch_mma_hilo(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k4",
+        BatchEngine::MmaHilo,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         xq2,
         xsc2,
         y,
@@ -2107,7 +2175,6 @@ pub fn quant_matvec_k4_batch_mma_hilo(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::MmaHilo,
     )
 }
 
@@ -2125,24 +2192,18 @@ pub fn quant_matvec_k6_batch(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_f32_batch(
         cuda,
         "k6",
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        None,
-        None,
-        None,
-        None,
         y,
         rows,
         n,
         cols,
         blocks_per_row,
-        BatchEngine::F32,
     )
 }
 
@@ -2162,16 +2223,16 @@ pub fn quant_matvec_k6_batch_dp4a(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k6",
+        BatchEngine::Dp4a,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         None,
         None,
         y,
@@ -2179,7 +2240,6 @@ pub fn quant_matvec_k6_batch_dp4a(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::Dp4a,
     )
 }
 
@@ -2199,16 +2259,16 @@ pub fn quant_matvec_k6_batch_mma(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k6",
+        BatchEngine::Mma,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         None,
         None,
         y,
@@ -2216,7 +2276,6 @@ pub fn quant_matvec_k6_batch_mma(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::Mma,
     )
 }
 
@@ -2238,16 +2297,16 @@ pub fn quant_matvec_k6_batch_mma_hilo(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    launch_raw(
+    launch_k_quant_batch(
         cuda,
         "k6",
+        BatchEngine::MmaHilo,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
-        Some(xq),
-        Some(xsc),
+        xq,
+        xsc,
         xq2,
         xsc2,
         y,
@@ -2255,7 +2314,6 @@ pub fn quant_matvec_k6_batch_mma_hilo(
         n,
         cols,
         blocks_per_row,
-        BatchEngine::MmaHilo,
     )
 }
 

@@ -804,6 +804,23 @@ pub(super) struct DeviceLoopedVisitSeqState {
     pub(super) conv: [Option<DeviceBuffer>; 4],
 }
 
+fn push_visit_park_layout(
+    kv: &DeviceKv,
+    kv_valid: Option<&DeviceBuffer>,
+    conv: &[Option<DeviceBuffer>; 4],
+    pos: usize,
+    push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    push_kv_park_slices(kv, pos, push)?;
+    if let Some(valid) = kv_valid {
+        push(valid, valid.byte_len())?;
+    }
+    for buf in conv.iter().flatten() {
+        push(buf, buf.byte_len())?;
+    }
+    Ok(())
+}
+
 /// Complete per-sequence mutable state for a block-residual / looped decoder.
 pub(super) struct DeviceLoopedSeqState {
     pub(super) visits: Vec<Vec<DeviceLoopedVisitSeqState>>,
@@ -848,13 +865,7 @@ impl DeviceLoopedSeqState {
         push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
     ) -> Result<(), DeviceError> {
         for visit in self.visits.iter().flatten() {
-            push_kv_park_slices(&visit.kv, pos, push)?;
-            if let Some(valid) = &visit.kv_valid {
-                push(valid, valid.byte_len())?;
-            }
-            for buf in visit.conv.iter().flatten() {
-                push(buf, buf.byte_len())?;
-            }
+            push_visit_park_layout(&visit.kv, visit.kv_valid.as_ref(), &visit.conv, pos, push)?;
         }
         Ok(())
     }
@@ -1230,13 +1241,7 @@ impl DeviceLooped {
         push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
     ) -> Result<(), DeviceError> {
         for visit in self.visits.iter().flatten() {
-            push_kv_park_slices(&visit.kv, pos, push)?;
-            if let Some(valid) = &visit.kv_valid {
-                push(valid, valid.byte_len())?;
-            }
-            for buf in visit.conv.iter().flatten() {
-                push(buf, buf.byte_len())?;
-            }
+            push_visit_park_layout(&visit.kv, visit.kv_valid.as_ref(), &visit.conv, pos, push)?;
         }
         Ok(())
     }

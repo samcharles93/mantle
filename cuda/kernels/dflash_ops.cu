@@ -8,6 +8,7 @@
 #include "k6_dot.h"
 #include "pdl.h"
 #include "q8_dot.h"
+#include "score_key.cuh"
 #include "table_dot.h"
 
 namespace {
@@ -27,19 +28,6 @@ constexpr int DF_WEIGHT_AQ4 = 7;
 constexpr int DF_SUCC_F32 = 0;
 constexpr int DF_SUCC_BF16 = 1;
 constexpr int DF_SUCC_INDEXED_BF16 = 2;
-
-__device__ __forceinline__ uint64_t df_pack_score_key(float score, int idx) {
-  if (isnan(score)) {
-    score = -INFINITY;
-  } else if (score == 0.0f) {
-    score = 0.0f;
-  }
-  const uint32_t bits = __float_as_uint(score);
-  const uint32_t mask = (bits & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-  const uint32_t ordered = bits ^ mask;
-  return (static_cast<uint64_t>(ordered) << 32) |
-         static_cast<uint64_t>(0xffffffffu - static_cast<uint32_t>(idx));
-}
 
 // Deterministic 8-pass radix selection + shared-memory bitonic sort for
 // dense [rows, vocab] F32 logits (rows <= 16, k <= 1024).
@@ -84,7 +72,7 @@ batch_topk_logits_f32_kernel(const float *__restrict__ logits,
       const uint64_t prefix = cutoff;
       const int target = rank;
       for (int i = tid; i < vocab; i += 256) {
-        const uint64_t key = df_pack_score_key(__ldg(row_logits + i), i);
+        const uint64_t key = mantle_pack_score_key(__ldg(row_logits + i), i);
         if ((key & mask) == prefix) {
           atomicAdd(&bins[255 - static_cast<int>((key >> shift) & 255ull)], 1);
         }
@@ -107,7 +95,7 @@ batch_topk_logits_f32_kernel(const float *__restrict__ logits,
       const int i = base + tid;
       const float v = (i < vocab) ? __ldg(row_logits + i) : -INFINITY;
       const int take =
-          (i < vocab && df_pack_score_key(v, i) >= final_cutoff) ? 1 : 0;
+          (i < vocab && mantle_pack_score_key(v, i) >= final_cutoff) ? 1 : 0;
       int offset = 0;
       int total = 0;
       Scan(temp).ExclusiveSum(take, offset, total);
@@ -139,8 +127,8 @@ batch_topk_logits_f32_kernel(const float *__restrict__ logits,
         const int i = hi | lo;
         const int j = i | stride;
         const bool dir_desc = ((i & size) == 0);
-        const uint64_t ki = df_pack_score_key(s_vals[i], s_ids[i]);
-        const uint64_t kj = df_pack_score_key(s_vals[j], s_ids[j]);
+        const uint64_t ki = mantle_pack_score_key(s_vals[i], s_ids[i]);
+        const uint64_t kj = mantle_pack_score_key(s_vals[j], s_ids[j]);
         if (dir_desc ? (kj > ki) : (ki > kj)) {
           const float tv = s_vals[i];
           const int32_t ti = s_ids[i];

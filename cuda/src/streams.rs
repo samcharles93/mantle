@@ -1067,18 +1067,16 @@ pub fn stream_inject_weights_rows(
     streams: usize,
     n_rows: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaStreamInjectWeightsF32";
-    let total = n_rows
-        .checked_mul(streams)
-        .ok_or_else(|| CudaError::invalid(OP, "n_rows * streams overflows"))?;
-    logits.require_len(total, OP)?;
-    let streams_c = dim(OP, "streams", streams)?;
-    let rows_c = dim(OP, "n_rows", n_rows)?;
-    let ptr = logits.f32_ptr(OP)?;
-    // SAFETY: `logits` covers `n_rows * streams` f32 elements on a live stream.
-    check(
-        unsafe { ffi::mantleCudaStreamInjectWeightsF32(ptr, streams_c, rows_c, cuda.stream) },
-        OP,
+    crate::elementwise::launch_f32_row_op(
+        cuda,
+        logits,
+        streams,
+        n_rows,
+        "streams",
+        "n_rows",
+        "mantleCudaStreamInjectWeightsF32",
+        "n_rows * streams overflows",
+        ffi::mantleCudaStreamInjectWeightsF32,
     )
 }
 

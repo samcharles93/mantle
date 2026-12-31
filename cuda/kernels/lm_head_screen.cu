@@ -8,6 +8,7 @@
 #include "k6_dot.h"
 #include "pdl.h"
 #include "q8_dot.h"
+#include "score_key.cuh"
 #include "table_dot.h"
 
 // Two-stage 2-bit LM head screening for greedy argmax.
@@ -699,20 +700,6 @@ lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
     *out_buf = (bi < 0x7fffffff) ? bi : 0;
 }
 
-__device__ __forceinline__ uint64_t screen_batch_pack_key(float score,
-                                                          int idx) {
-  if (isnan(score)) {
-    score = -INFINITY;
-  } else if (score == 0.0f) {
-    score = 0.0f;
-  }
-  const uint32_t bits = __float_as_uint(score);
-  const uint32_t mask = (bits & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-  const uint32_t ordered = bits ^ mask;
-  return (static_cast<uint64_t>(ordered) << 32) |
-         static_cast<uint64_t>(0xffffffffu - static_cast<uint32_t>(idx));
-}
-
 // Batched Stage 1: evaluates up to 16 activation rows against each 32-row 2-bit
 // proxy tile using a 512-col K-chunked shared buffer (10.5 KiB static shmem).
 __global__ void __launch_bounds__(128)
@@ -860,7 +847,7 @@ lm_head_screen_batch_topk_select_kernel(const float *__restrict__ scores,
       const uint64_t prefix = cutoff;
       const int target = rank;
       for (int i = tid; i < n_rows; i += 256) {
-        const uint64_t key = screen_batch_pack_key(__ldg(row_scores + i), i);
+        const uint64_t key = mantle_pack_score_key(__ldg(row_scores + i), i);
         if ((key & mask) == prefix) {
           atomicAdd(&bins[255 - static_cast<int>((key >> shift) & 255ull)], 1);
         }
@@ -883,7 +870,7 @@ lm_head_screen_batch_topk_select_kernel(const float *__restrict__ scores,
       const int i = base + tid;
       const float v = (i < n_rows) ? __ldg(row_scores + i) : -INFINITY;
       const int take =
-          (i < n_rows && screen_batch_pack_key(v, i) >= final_cutoff) ? 1 : 0;
+          (i < n_rows && mantle_pack_score_key(v, i) >= final_cutoff) ? 1 : 0;
       int offset = 0;
       int total = 0;
       Scan(temp).ExclusiveSum(take, offset, total);
@@ -915,8 +902,8 @@ lm_head_screen_batch_topk_select_kernel(const float *__restrict__ scores,
         const int i = hi | lo;
         const int j = i | stride;
         const bool dir_desc = ((i & size) == 0);
-        const uint64_t ki = screen_batch_pack_key(s_vals[i], s_ids[i]);
-        const uint64_t kj = screen_batch_pack_key(s_vals[j], s_ids[j]);
+        const uint64_t ki = mantle_pack_score_key(s_vals[i], s_ids[i]);
+        const uint64_t kj = mantle_pack_score_key(s_vals[j], s_ids[j]);
         if (dir_desc ? (kj > ki) : (ki > kj)) {
           const float tv = s_vals[i];
           const int32_t ti = s_ids[i];

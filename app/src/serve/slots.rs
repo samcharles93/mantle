@@ -2418,17 +2418,16 @@ impl SlotPool {
             .map(|(_, target)| target.id)
     }
 
-    /// Submits a single-prefill decision job, routing to the pinned Decide
-    /// Slot when available and matching, otherwise falling back to the Main
-    /// Slot.
-    pub(crate) async fn decide(&self, job: DecideJob) -> Result<DecideOutcome, ApiError> {
-        let (use_decide_slot, target) = self.resolve_decision_target(job.model.as_deref())?;
+    /// Builds a decision command around the reply channel, sends it to the
+    /// pinned Decide Slot when selected else the Main Slot, and awaits the
+    /// worker reply.
+    async fn dispatch_decision<O>(
+        &self,
+        use_decide_slot: bool,
+        build: impl FnOnce(oneshot::Sender<Result<O, ApiError>>) -> WorkerCommand,
+    ) -> Result<O, ApiError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = WorkerCommand::Decide {
-            target,
-            job,
-            reply: reply_tx,
-        };
+        let cmd = build(reply_tx);
         if use_decide_slot {
             send_bounded(&self.decide_tx, cmd, "decide")?;
         } else {
@@ -2440,25 +2439,29 @@ impl SlotPool {
         })?
     }
 
+    /// Submits a single-prefill decision job, routing to the pinned Decide
+    /// Slot when available and matching, otherwise falling back to the Main
+    /// Slot.
+    pub(crate) async fn decide(&self, job: DecideJob) -> Result<DecideOutcome, ApiError> {
+        let (use_decide_slot, target) = self.resolve_decision_target(job.model.as_deref())?;
+        self.dispatch_decision(use_decide_slot, |reply| WorkerCommand::Decide {
+            target,
+            job,
+            reply,
+        })
+        .await
+    }
+
     /// Submits a native System One decision job (`POST /v1/systemone`), routing
     /// to the pinned Decide Slot when available and matching, else Main Slot.
     pub(crate) async fn system_one(&self, job: SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
         let (use_decide_slot, target) = self.resolve_decision_target(job.model.as_deref())?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = WorkerCommand::SystemOne {
+        self.dispatch_decision(use_decide_slot, |reply| WorkerCommand::SystemOne {
             target,
             job,
-            reply: reply_tx,
-        };
-        if use_decide_slot {
-            send_bounded(&self.decide_tx, cmd, "decide")?;
-        } else {
-            send_bounded(&self.main_tx, cmd, "main")?;
-        }
-
-        reply_rx.await.map_err(|_| {
-            ApiError::service_unavailable("slot_unavailable", "worker terminated before replying")
-        })?
+            reply,
+        })
+        .await
     }
 
     /// Resolves (or builds/refreshes) a per-repo [`LookupIndex`] using the

@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "quant_act.h"
+#include "reduce_utils.cuh"
 
 namespace {
 
@@ -15,31 +16,6 @@ __device__ __forceinline__ float ll_sigmoid(float x) {
 
 __device__ __forceinline__ float ll_silu(float x) {
     return x / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float ll_block_sum(float val, float* warp_smem) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int warps = (blockDim.x + 31) >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        val += __shfl_down_sync(0xffffffffu, val, off);
-    }
-    if (lane == 0) {
-        warp_smem[warp] = val;
-    }
-    __syncthreads();
-    float total = 0.0f;
-    if (warp == 0) {
-        float wv = (lane < warps) ? warp_smem[lane] : 0.0f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            wv += __shfl_down_sync(0xffffffffu, wv, off);
-        }
-        total = wv;
-    }
-    return total;
 }
 
 __global__ void concat_3_rows_f32_kernel(
@@ -395,7 +371,7 @@ __global__ void group_rmsnorm_gated_f32_kernel(
         const float u = NormBeforeGate ? o_g[i] : (o_g[i] * ll_silu(z_g[i]));
         sum_sq += u * u;
     }
-    const float total = ll_block_sum(sum_sq, warp_smem);
+    const float total = mantle_block_sum_f32(sum_sq, warp_smem);
     if (tid == 0) {
         inv_rms = rsqrtf(total / (float)group_size + eps);
     }
@@ -479,7 +455,7 @@ __global__ void rmsnorm_film_f32_kernel(
         const float v = x_r[i];
         sum_sq += v * v;
     }
-    const float total = ll_block_sum(sum_sq, warp_smem);
+    const float total = mantle_block_sum_f32(sum_sq, warp_smem);
     if (tid == 0) {
         inv_rms = rsqrtf(total / (float)hidden + eps);
     }
@@ -875,14 +851,11 @@ int mantleCudaGatedResidualF32(
     int cols,
     cudaStream_t stream
 ) {
-    if (!x || !branch || !gate || n_rows <= 0 || cols <= 0) {
+    if (!x || !branch || !gate) {
         return cudaErrorInvalidValue;
     }
-    const size_t total = (size_t)n_rows * (size_t)cols;
-    const int block = 256;
-    const size_t grid = (total + block - 1) / block;
-    gated_residual_f32_kernel<<<grid, block, 0, stream>>>(x, branch, gate, n_rows, cols);
-    return cudaGetLastError();
+    return mantle_launch_2d_f32(
+        gated_residual_f32_kernel, n_rows, cols, stream, x, branch, gate);
 }
 
 int mantleCudaAdd2F32(

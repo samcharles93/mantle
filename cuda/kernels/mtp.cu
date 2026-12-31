@@ -240,6 +240,25 @@ __global__ void mtp_add_hidden_f32_kernel(
     out[i] = h_row[i] + delta_h[i] + bias[i];
 }
 
+template <typename Kernel, typename A, typename B, typename C, typename D>
+int launch_mtp_elemwise_f32(
+    Kernel kernel,
+    A* a,
+    B* b,
+    C* c,
+    D* d,
+    int n,
+    cudaStream_t stream)
+{
+    if (!a || !b || !c || !d || n <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const unsigned grid = (unsigned)((n + block - 1) / block);
+    kernel<<<grid, block, 0, stream>>>(a, b, c, d, n);
+    return cudaGetLastError();
+}
+
 } // namespace
 
 extern "C" {
@@ -380,13 +399,8 @@ __host__ int mantleCudaMtpMarkovStepF32(
     int rank,
     cudaStream_t stream)
 {
-    if (!joint || !bias || !state || !markov || rank <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const int block = 256;
-    const unsigned grid = (unsigned)((rank + block - 1) / block);
-    mtp_markov_step_f32_kernel<<<grid, block, 0, stream>>>(joint, bias, state, markov, rank);
-    return cudaGetLastError();
+    return launch_mtp_elemwise_f32(
+        mtp_markov_step_f32_kernel, joint, bias, state, markov, rank, stream);
 }
 
 __host__ int mantleCudaMtpAddHiddenF32(
@@ -397,13 +411,8 @@ __host__ int mantleCudaMtpAddHiddenF32(
     int hidden,
     cudaStream_t stream)
 {
-    if (!out || !h_row || !delta_h || !bias || hidden <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const int block = 256;
-    const unsigned grid = (unsigned)((hidden + block - 1) / block);
-    mtp_add_hidden_f32_kernel<<<grid, block, 0, stream>>>(out, h_row, delta_h, bias, hidden);
-    return cudaGetLastError();
+    return launch_mtp_elemwise_f32(
+        mtp_add_hidden_f32_kernel, out, h_row, delta_h, bias, hidden, stream);
 }
 
 } // extern "C"

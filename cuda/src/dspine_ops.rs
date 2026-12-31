@@ -438,16 +438,13 @@ pub fn mul_sigmoid_f32(
     gate: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaDspineMulSigmoidF32";
-    out.require_len(n, OP)?;
-    gate.require_len(n, OP)?;
-    let n_c = dim(OP, "n", n)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    let gate_ptr = gate.f32_const(OP)?;
-    // SAFETY: both buffers hold at least `n` F32 elements.
-    check(
-        unsafe { mantleCudaDspineMulSigmoidF32(out_ptr, gate_ptr, n_c, cuda.stream) },
-        OP,
+    crate::launch_binary_f32_in_place(
+        cuda,
+        out,
+        gate,
+        n,
+        "mantleCudaDspineMulSigmoidF32",
+        mantleCudaDspineMulSigmoidF32,
     )
 }
 

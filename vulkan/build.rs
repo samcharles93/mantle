@@ -45,12 +45,20 @@ fn main() {
     let shader_dir = PathBuf::from("shaders");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
 
-    let mut entries: Vec<PathBuf> = fs::read_dir(&shader_dir)
+    let mut all_entries: Vec<PathBuf> = fs::read_dir(&shader_dir)
         .expect("failed to read shaders/")
         .map(|e| e.expect("failed to read shader directory entry").path())
+        .collect();
+    all_entries.sort();
+    for path in &all_entries {
+        if path.extension().is_some_and(|ext| ext == "glsl") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let entries: Vec<PathBuf> = all_entries
+        .into_iter()
         .filter(|p| p.extension().is_some_and(|ext| ext == "comp"))
         .collect();
-    entries.sort();
 
     let mut jobs: Vec<Job> = Vec::new();
     for shader_src in entries {

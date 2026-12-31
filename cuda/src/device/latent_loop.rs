@@ -235,7 +235,7 @@ pub(super) fn validate_latent_loop(
                     .gdp
                     .as_ref()
                     .ok_or_else(|| what("missing GDP weights"))?;
-                validate_gdp(gdp, hidden, index, &what)?;
+                validate_gdp(gdp, hidden, index, false, &what)?;
             }
             "full_attention" => {
                 let heads = if layer.head_count > 0 {
@@ -325,22 +325,32 @@ fn check_linear_bias(
     Ok(())
 }
 
-fn validate_gdp(
+pub(super) fn validate_gdp(
     gdp: &GdpLayer,
     hidden: usize,
     index: usize,
+    require_equal_heads: bool,
     what: &impl Fn(&str) -> DeviceError,
 ) -> Result<(), DeviceError> {
-    if gdp.num_key_heads == 0
+    let invalid_geom = gdp.num_key_heads == 0
         || gdp.num_value_heads == 0
         || gdp.head_key_dim == 0
         || gdp.head_value_dim == 0
         || gdp.num_householder == 0
-        || !gdp.num_value_heads.is_multiple_of(gdp.num_key_heads)
-        || !gdp.l2_eps.is_finite()
-        || gdp.l2_eps < 0.0
-    {
-        return Err(what("invalid GDP head, householder, or l2_eps geometry"));
+        || if require_equal_heads {
+            gdp.num_key_heads != gdp.num_value_heads
+        } else {
+            !gdp.num_value_heads.is_multiple_of(gdp.num_key_heads)
+                || !gdp.l2_eps.is_finite()
+                || gdp.l2_eps < 0.0
+        };
+    if invalid_geom {
+        let msg = if require_equal_heads {
+            "invalid mistral5 GDP head dimensions"
+        } else {
+            "invalid GDP head, householder, or l2_eps geometry"
+        };
+        return Err(what(msg));
     }
     let conv_dim = gdp.conv_dim();
     if gdp.conv.cols == 0

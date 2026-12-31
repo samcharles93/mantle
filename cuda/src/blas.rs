@@ -82,12 +82,71 @@ impl Blas {
         cols: usize,
         stride: usize,
     ) -> Result<(), CudaError> {
+        self.matvec_typed(
+            out,
+            w,
+            x,
+            rows,
+            cols,
+            stride,
+            DType::BF16,
+            CUBLAS_DATA_BF16,
+            "BF16",
+        )
+    }
+
+    /// `out = W * x` with f32 weights and an f32 activation.
+    ///
+    /// The same transpose form as [`Blas::matvec_bf16`]: `C[rows,1] =
+    /// A[cols,rows]^T * B[cols,1]`, accumulated in f32.
+    pub fn matvec_f32(
+        &self,
+        out: &mut DeviceBuffer,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+        stride: usize,
+    ) -> Result<(), CudaError> {
+        self.matvec_typed(
+            out,
+            w,
+            x,
+            rows,
+            cols,
+            stride,
+            DType::F32,
+            CUBLAS_DATA_F32,
+            "F32",
+        )
+    }
+
+    /// Shared transpose `cublasGemmEx` launch for the dense matvec wrappers.
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_typed(
+        &self,
+        out: &mut DeviceBuffer,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+        stride: usize,
+        dtype: DType,
+        cuda_dtype: i32,
+        dtype_label: &str,
+    ) -> Result<(), CudaError> {
         const OP: &str = "cublasGemmEx";
-        if w.dtype() != DType::BF16 {
-            return Err(CudaError::invalid(OP, "weights must be BF16"));
+        if w.dtype() != dtype {
+            return Err(CudaError::invalid(
+                OP,
+                format!("weights must be {dtype_label}"),
+            ));
         }
-        if x.dtype() != DType::BF16 {
-            return Err(CudaError::invalid(OP, "activation must be BF16"));
+        if x.dtype() != dtype {
+            return Err(CudaError::invalid(
+                OP,
+                format!("activation must be {dtype_label}"),
+            ));
         }
         if out.dtype() != DType::F32 {
             return Err(CudaError::invalid(OP, "output must be F32"));
@@ -110,8 +169,8 @@ impl Blas {
         let stride_cuda = dim(OP, "stride", stride)?;
         let one = 1.0f32;
         let zero = 0.0f32;
-        let w_ptr = w.typed_ptr(DType::BF16, OP)?;
-        let x_ptr = x.typed_ptr(DType::BF16, OP)?;
+        let w_ptr = w.typed_ptr(dtype, OP)?;
+        let x_ptr = x.typed_ptr(dtype, OP)?;
         let out_ptr = out.f32_ptr(OP)?;
         // SAFETY: all three buffers cover the documented shapes, the two
         // scalar pointers are live for the duration of the call, and the
@@ -126,84 +185,10 @@ impl Blas {
                 cols_cuda,
                 std::ptr::from_ref(&one).cast(),
                 w_ptr.cast_const(),
-                CUBLAS_DATA_BF16,
+                cuda_dtype,
                 stride_cuda,
                 x_ptr.cast_const(),
-                CUBLAS_DATA_BF16,
-                cols_cuda,
-                std::ptr::from_ref(&zero).cast(),
-                out_ptr.cast(),
-                CUBLAS_DATA_F32,
-                rows_cuda,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT,
-            )
-        };
-        check(status, OP)
-    }
-}
-
-impl Blas {
-    /// `out = W * x` with f32 weights and an f32 activation.
-    ///
-    /// The same transpose form as [`Blas::matvec_bf16`]: `C[rows,1] =
-    /// A[cols,rows]^T * B[cols,1]`, accumulated in f32.
-    pub fn matvec_f32(
-        &self,
-        out: &mut DeviceBuffer,
-        w: &DeviceBuffer,
-        x: &DeviceBuffer,
-        rows: usize,
-        cols: usize,
-        stride: usize,
-    ) -> Result<(), CudaError> {
-        const OP: &str = "cublasGemmEx";
-        if w.dtype() != DType::F32 {
-            return Err(CudaError::invalid(OP, "weights must be F32"));
-        }
-        if x.dtype() != DType::F32 {
-            return Err(CudaError::invalid(OP, "activation must be F32"));
-        }
-        if out.dtype() != DType::F32 {
-            return Err(CudaError::invalid(OP, "output must be F32"));
-        }
-        if stride < cols {
-            return Err(CudaError::invalid(
-                OP,
-                format!("stride {stride} is shorter than {cols} columns"),
-            ));
-        }
-        let weight_elems = rows
-            .checked_mul(stride)
-            .ok_or_else(|| CudaError::invalid(OP, "rows * stride overflows"))?;
-        w.require_len(weight_elems, OP)?;
-        x.require_len(cols, OP)?;
-        out.require_len(rows, OP)?;
-
-        let rows_cuda = dim(OP, "rows", rows)?;
-        let cols_cuda = dim(OP, "cols", cols)?;
-        let stride_cuda = dim(OP, "stride", stride)?;
-        let one = 1.0f32;
-        let zero = 0.0f32;
-        let w_ptr = w.typed_ptr(DType::F32, OP)?;
-        let x_ptr = x.typed_ptr(DType::F32, OP)?;
-        let out_ptr = out.f32_ptr(OP)?;
-        // SAFETY: all three buffers cover the documented shapes, the scalar
-        // pointers are live for the call, and the stream is live.
-        let status = unsafe {
-            ffi::cublasGemmEx(
-                self.handle,
-                CUBLAS_OP_T,
-                CUBLAS_OP_N,
-                rows_cuda,
-                1,
-                cols_cuda,
-                std::ptr::from_ref(&one).cast(),
-                w_ptr.cast_const(),
-                CUBLAS_DATA_F32,
-                stride_cuda,
-                x_ptr.cast_const(),
-                CUBLAS_DATA_F32,
+                cuda_dtype,
                 cols_cuda,
                 std::ptr::from_ref(&zero).cast(),
                 out_ptr.cast(),

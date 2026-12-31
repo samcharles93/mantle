@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "pdl.h"
 #include "quant_act.h"
+#include "reduce_utils.cuh"
 
 __device__ __forceinline__ float silu_fast(float x) {
     return x / (1.0f + __expf(-x));
@@ -8,31 +9,6 @@ __device__ __forceinline__ float silu_fast(float x) {
 
 __device__ __forceinline__ float sigmoid_exact(float x) {
     return 1.0f / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float rmsnorm_gated_block_sum_f32(float val, float *warp_smem) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int warps = (blockDim.x + 31) >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        val += __shfl_down_sync(0xffffffffu, val, off);
-    }
-    if (lane == 0) {
-        warp_smem[warp] = val;
-    }
-    __syncthreads();
-    float total = 0.0f;
-    if (warp == 0) {
-        float wv = (lane < warps) ? warp_smem[lane] : 0.0f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            wv += __shfl_down_sync(0xffffffffu, wv, off);
-        }
-        total = wv;
-    }
-    return total;
 }
 
 template <bool NormBeforeGate, bool SigmoidGate>
@@ -68,7 +44,7 @@ __global__ void rmsnorm_gated_f32_kernel(
             sum_sq += t * t;
         }
     }
-    float total = rmsnorm_gated_block_sum_f32(sum_sq, shmem);
+    float total = mantle_block_sum_f32(sum_sq, shmem);
     if (tid == 0) {
         scale = rsqrtf(total / float(n) + eps);
     }
