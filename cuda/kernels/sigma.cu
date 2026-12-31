@@ -1,8 +1,11 @@
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include "mma_utils.h"
 
 namespace {
 
@@ -14,6 +17,7 @@ constexpr int SIGMA_PRIOR_Z_TILE = 32;
 constexpr int SIGMA_MAX_EMBED_DIM = 64;
 
 struct F16PrefixReader {
+    static constexpr bool kCanCpAsync = true;
     const uint16_t* cache_k;
     const uint16_t* cache_v;
     int kv_stride;
@@ -39,9 +43,29 @@ struct F16PrefixReader {
         k_out = __half2float(__ushort_as_half(cache_k[idx]));
         v_out = __half2float(__ushort_as_half(cache_v[idx]));
     }
+
+    template <bool IS_K>
+    __device__ __forceinline__ uint4 load8_one(size_t slot, int elem) const {
+        const size_t idx = slot * static_cast<size_t>(kv_stride) + static_cast<size_t>(elem);
+        return *reinterpret_cast<const uint4*>((IS_K ? cache_k : cache_v) + idx);
+    }
+
+#if __CUDA_ARCH__ >= 800
+    template <bool IS_K>
+    __device__ __forceinline__ void cp_async8_one(
+        void* smem_dst,
+        size_t slot,
+        int elem,
+        bool is_valid) const
+    {
+        const size_t idx = slot * static_cast<size_t>(kv_stride) + static_cast<size_t>(elem);
+        mma_cp_async16(smem_dst, (IS_K ? cache_k : cache_v) + idx, is_valid);
+    }
+#endif
 };
 
 struct Q8PrefixReader {
+    static constexpr bool kCanCpAsync = false;
     const int8_t* cache_k;
     const int8_t* cache_v;
     const float* k_scales;
@@ -73,6 +97,41 @@ struct Q8PrefixReader {
         k_out = static_cast<float>(cache_k[idx]) * k_scales[s_idx];
         v_out = static_cast<float>(cache_v[idx]) * v_scales[s_idx];
     }
+
+    static __device__ __forceinline__ float sat_f16(float x) {
+        return fminf(fmaxf(x, -65504.0f), 65504.0f);
+    }
+
+    // `elem` must be a multiple of 8 so all 8 values share one 32-element scale.
+    template <bool IS_K>
+    __device__ __forceinline__ uint4 load8_one(size_t slot, int elem) const {
+        const size_t idx = slot * static_cast<size_t>(kv_stride) + static_cast<size_t>(elem);
+        const size_t s_idx =
+            slot * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(elem >> 5);
+        const uint2 raw = *reinterpret_cast<const uint2*>((IS_K ? cache_k : cache_v) + idx);
+        const float sc = (IS_K ? k_scales : v_scales)[s_idx];
+        const bool need_sat = fabsf(sc) > 511.75f;
+        unsigned packed[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t word = i < 2 ? raw.x : raw.y;
+            const int shift = 16 * (i & 1);
+            float lo = static_cast<float>(static_cast<int8_t>((word >> shift) & 0xFFu)) * sc;
+            float hi = static_cast<float>(static_cast<int8_t>((word >> (shift + 8)) & 0xFFu)) * sc;
+            if (need_sat) {
+                lo = sat_f16(lo);
+                hi = sat_f16(hi);
+            }
+            const __half2 h = __floats2half2_rn(lo, hi);
+            packed[i] = *reinterpret_cast<const unsigned*>(&h);
+        }
+        return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+
+#if __CUDA_ARCH__ >= 800
+    template <bool IS_K>
+    __device__ __forceinline__ void cp_async8_one(void*, size_t, int, bool) const {}
+#endif
 };
 
 template <int DPL, int TILE_K>
@@ -385,6 +444,459 @@ __global__ void sigma_block_attn_kernel(
     }
 }
 
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ int sigma_swizzle(int row, int col) {
+    return (col & ~63) + ((col & 63) ^ ((row & 7) << 3));
+}
+
+__device__ __forceinline__ unsigned sigma_pack_f16(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+
+__device__ __forceinline__ void sigma_ldmatrix_x4_trans(unsigned (&r)[4], const void* smem) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+__device__ __forceinline__ void sigma_mma_f16(
+    float (&c)[4],
+    const unsigned (&a)[4],
+    unsigned b0,
+    unsigned b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float sigma_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template <bool IS_K, int HD, int BK, int THREADS, typename PrefixReader>
+__device__ __forceinline__ bool sigma_stage_kv_tile(
+    uint16_t* dst,
+    const float* kv_blk,
+    const PrefixReader& reader,
+    int t0,
+    int eff_prefix_len,
+    int total_keys,
+    int kv_stride,
+    int kv_off,
+    int tid)
+{
+    constexpr int VEC_PER_ROW = HD / 8;
+    constexpr int TOTAL_VECS = BK * VEC_PER_ROW;
+    const bool all_prefix = (t0 + BK <= eff_prefix_len);
+    const bool all_valid = (t0 + BK <= total_keys);
+
+    if constexpr (PrefixReader::kCanCpAsync) {
+        if (all_prefix) {
+            const bool no_wrap = (t0 + BK <= reader.cache_len);
+#pragma unroll 2
+            for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+                const int j = idx / VEC_PER_ROW;
+                const int d = (idx % VEC_PER_ROW) * 8;
+                const int t = t0 + j;
+                const size_t slot = no_wrap ? (size_t)t : ((size_t)t % (size_t)reader.cache_len);
+                reader.template cp_async8_one<IS_K>(
+                    dst + j * HD + sigma_swizzle(j, d), slot, kv_off + d, true);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            return true;
+        }
+    }
+
+    if (t0 >= eff_prefix_len) {
+        const float* base = kv_blk + (size_t)(t0 - eff_prefix_len) * (size_t)kv_stride + kv_off;
+#pragma unroll 1
+        for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+            const int j = idx / VEC_PER_ROW;
+            const int d = (idx % VEC_PER_ROW) * 8;
+            uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+            if (all_valid || (t0 + j < total_keys)) {
+                const float* src = base + (size_t)j * (size_t)kv_stride + d;
+                const float4 v0 = *reinterpret_cast<const float4*>(src);
+                const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+                packed = make_uint4(
+                    sigma_pack_f16(v0.x, v0.y),
+                    sigma_pack_f16(v0.z, v0.w),
+                    sigma_pack_f16(v1.x, v1.y),
+                    sigma_pack_f16(v1.z, v1.w));
+            }
+            *reinterpret_cast<uint4*>(dst + j * HD + sigma_swizzle(j, d)) = packed;
+        }
+        return false;
+    }
+
+    if (all_prefix) {
+        const bool no_wrap = (t0 + BK <= reader.cache_len);
+#pragma unroll 1
+        for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+            const int j = idx / VEC_PER_ROW;
+            const int d = (idx % VEC_PER_ROW) * 8;
+            const int t = t0 + j;
+            const size_t slot = no_wrap ? (size_t)t : ((size_t)t % (size_t)reader.cache_len);
+            *reinterpret_cast<uint4*>(dst + j * HD + sigma_swizzle(j, d)) =
+                reader.template load8_one<IS_K>(slot, kv_off + d);
+        }
+        return false;
+    }
+
+#pragma unroll 1
+    for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+        const int j = idx / VEC_PER_ROW;
+        const int d = (idx % VEC_PER_ROW) * 8;
+        const int t = t0 + j;
+        uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+        if (all_valid || (t < total_keys)) {
+            if (t < eff_prefix_len) {
+                const size_t slot =
+                    t < reader.cache_len ? (size_t)t : ((size_t)t % (size_t)reader.cache_len);
+                packed = reader.template load8_one<IS_K>(slot, kv_off + d);
+            } else {
+                const float* src =
+                    kv_blk + (size_t)(t - eff_prefix_len) * (size_t)kv_stride + kv_off + d;
+                const float4 v0 = *reinterpret_cast<const float4*>(src);
+                const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+                packed = make_uint4(
+                    sigma_pack_f16(v0.x, v0.y),
+                    sigma_pack_f16(v0.z, v0.w),
+                    sigma_pack_f16(v1.x, v1.y),
+                    sigma_pack_f16(v1.z, v1.w));
+            }
+        }
+        *reinterpret_cast<uint4*>(dst + j * HD + sigma_swizzle(j, d)) = packed;
+    }
+    return false;
+}
+#endif
+
+// GQA-packed bidirectional F16 MMA Tensor Core block attention for Ampere+.
+// Every valid query row attends to all keys `0 .. eff_prefix_len + block_len`
+// (ring-wrapped prefix slots followed by ephemeral F32 block KV rows).
+template <int HD, int WARPS, int WARP_ROWS, int BK, typename PrefixReader>
+__global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    PrefixReader reader,
+    float* __restrict__ out,
+    int block_len,
+    int prefix_len,
+    const int* __restrict__ prefix_len_dev,
+    int kv_stride,
+    int n_head,
+    int group,
+    float scale,
+    float softcap)
+{
+#if __CUDA_ARCH__ >= 800
+    constexpr int THREADS = WARPS * 32;
+    constexpr int BQ = WARP_ROWS * 16;
+    constexpr int D_SPLITS = WARPS / WARP_ROWS;
+    constexpr int HD_OUT = HD / D_SPLITS;
+    constexpr int KSTEPS = HD / 16;
+    constexpr int NT_S = BK / 8;
+    constexpr int NT_O = HD_OUT / 8;
+    extern __shared__ __align__(16) uint16_t sigma_mma_smem[];
+    uint16_t* qf_smem = sigma_mma_smem;
+    uint16_t* ks = sigma_mma_smem;
+    uint16_t* vs = ks + BK * HD;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int warp_row = warp / D_SPLITS;
+    const int d_out0 = (warp % D_SPLITS) * HD_OUT;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int kv_head = blockIdx.y;
+    const int kv_off = kv_head * HD;
+    const size_t q_stride = (size_t)n_head * (size_t)HD;
+    const int flat0 = (int)blockIdx.x * BQ;
+
+    for (int idx = tid; idx < BQ * (HD / 4); idx += THREADS) {
+        const int qv = idx / (HD / 4);
+        const int d = (idx % (HD / 4)) * 4;
+        const int flat = flat0 + qv;
+        const int r = flat / group;
+        const int h = kv_head * group + (flat % group);
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (r < block_len) {
+            v = *reinterpret_cast<const float4*>(q + (size_t)r * q_stride + (size_t)h * HD + d);
+        }
+        *reinterpret_cast<uint2*>(qf_smem + qv * HD + sigma_swizzle(qv, d)) =
+            make_uint2(sigma_pack_f16(v.x, v.y), sigma_pack_f16(v.z, v.w));
+    }
+    __syncthreads();
+
+    unsigned qf[KSTEPS][4];
+#pragma unroll
+    for (int ks_i = 0; ks_i < KSTEPS; ++ks_i) {
+        const int mi = lane >> 3;
+        const int row = warp_row * 16 + (lane & 7) + ((mi & 1) << 3);
+        const int col = ks_i * 16 + ((mi >> 1) << 3);
+        qb_ldmatrix_x4(qf[ks_i], qf_smem + row * HD + sigma_swizzle(row, col));
+    }
+    __syncthreads();
+
+    const int eff_prefix_len = prefix_len_dev ? max(0, *prefix_len_dev) : prefix_len;
+    const int total_keys = eff_prefix_len + block_len;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2 = scale * LOG2E;
+    const bool no_softcap = (softcap == 0.0f);
+
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+    float o[NT_O][4];
+#pragma unroll
+    for (int i = 0; i < NT_O; ++i) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            o[i][e] = 0.0f;
+        }
+    }
+
+    if (total_keys > 0) {
+        if (sigma_stage_kv_tile<true, HD, BK, THREADS>(
+                ks, k_blk, reader, 0, eff_prefix_len, total_keys, kv_stride, kv_off, tid)) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+    }
+
+    for (int t0 = 0; t0 < total_keys; t0 += BK) {
+        const bool v_async = sigma_stage_kv_tile<false, HD, BK, THREADS>(
+            vs, v_blk, reader, t0, eff_prefix_len, total_keys, kv_stride, kv_off, tid);
+
+        float s[NT_S][4];
+#pragma unroll
+        for (int i = 0; i < NT_S; ++i) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                s[i][e] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int ks_i = 0; ks_i < KSTEPS; ++ks_i) {
+#pragma unroll
+            for (int nt = 0; nt < NT_S; nt += 2) {
+                const int mi = lane >> 3;
+                const int key = (nt + (mi >> 1)) * 8 + (lane & 7);
+                const int col = ks_i * 16 + ((mi & 1) << 3);
+                unsigned b[4];
+                qb_ldmatrix_x4(b, ks + key * HD + sigma_swizzle(lane, col));
+                sigma_mma_f16(s[nt], qf[ks_i], b[0], b[1]);
+                sigma_mma_f16(s[nt + 1], qf[ks_i], b[2], b[3]);
+            }
+        }
+
+        float alpha[2];
+        unsigned p_frag[BK / 16][4];
+        if (no_softcap && (t0 + BK <= total_keys)) {
+            float tmax_raw[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < NT_S; ++nt) {
+                tmax_raw[0] = fmaxf(tmax_raw[0], fmaxf(s[nt][0], s[nt][1]));
+                tmax_raw[1] = fmaxf(tmax_raw[1], fmaxf(s[nt][2], s[nt][3]));
+            }
+            float neg_m[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                tmax_raw[i] = fmaxf(tmax_raw[i], __shfl_xor_sync(0xffffffffu, tmax_raw[i], 1));
+                tmax_raw[i] = fmaxf(tmax_raw[i], __shfl_xor_sync(0xffffffffu, tmax_raw[i], 2));
+                const float m_new = fmaxf(m[i], tmax_raw[i] * scale_log2);
+                alpha[i] = sigma_ex2(m[i] - m_new);
+                m[i] = m_new;
+                l[i] *= alpha[i];
+                neg_m[i] = -m_new;
+            }
+#pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                const float p00 = sigma_ex2(fmaf(s[2 * kk][0], scale_log2, neg_m[0]));
+                const float p01 = sigma_ex2(fmaf(s[2 * kk][1], scale_log2, neg_m[0]));
+                const float p02 = sigma_ex2(fmaf(s[2 * kk][2], scale_log2, neg_m[1]));
+                const float p03 = sigma_ex2(fmaf(s[2 * kk][3], scale_log2, neg_m[1]));
+                const float p10 = sigma_ex2(fmaf(s[2 * kk + 1][0], scale_log2, neg_m[0]));
+                const float p11 = sigma_ex2(fmaf(s[2 * kk + 1][1], scale_log2, neg_m[0]));
+                const float p12 = sigma_ex2(fmaf(s[2 * kk + 1][2], scale_log2, neg_m[1]));
+                const float p13 = sigma_ex2(fmaf(s[2 * kk + 1][3], scale_log2, neg_m[1]));
+                l[0] += p00 + p01 + p10 + p11;
+                l[1] += p02 + p03 + p12 + p13;
+                p_frag[kk][0] = sigma_pack_f16(p00, p01);
+                p_frag[kk][1] = sigma_pack_f16(p02, p03);
+                p_frag[kk][2] = sigma_pack_f16(p10, p11);
+                p_frag[kk][3] = sigma_pack_f16(p12, p13);
+            }
+        } else {
+            float tmax[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < NT_S; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const int key = t0 + nt * 8 + t4 * 2 + (e & 1);
+                    const bool valid = key < total_keys;
+                    float sc = s[nt][e] * scale;
+                    if (!no_softcap) {
+                        sc = softcap * tanhf(sc / softcap);
+                    }
+                    sc = valid ? (sc * LOG2E) : -INFINITY;
+                    s[nt][e] = sc;
+                    tmax[i] = fmaxf(tmax[i], sc);
+                }
+            }
+            float neg_m[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 1));
+                tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 2));
+                const float m_new = fmaxf(m[i], tmax[i]);
+                const float m_use = m_new == -INFINITY ? 0.0f : m_new;
+                alpha[i] = sigma_ex2(m[i] - m_use);
+                m[i] = m_new;
+                l[i] *= alpha[i];
+                neg_m[i] = -m_use;
+            }
+#pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                const float p00 = sigma_ex2(s[2 * kk][0] + neg_m[0]);
+                const float p01 = sigma_ex2(s[2 * kk][1] + neg_m[0]);
+                const float p02 = sigma_ex2(s[2 * kk][2] + neg_m[1]);
+                const float p03 = sigma_ex2(s[2 * kk][3] + neg_m[1]);
+                const float p10 = sigma_ex2(s[2 * kk + 1][0] + neg_m[0]);
+                const float p11 = sigma_ex2(s[2 * kk + 1][1] + neg_m[0]);
+                const float p12 = sigma_ex2(s[2 * kk + 1][2] + neg_m[1]);
+                const float p13 = sigma_ex2(s[2 * kk + 1][3] + neg_m[1]);
+                l[0] += p00 + p01 + p10 + p11;
+                l[1] += p02 + p03 + p12 + p13;
+                p_frag[kk][0] = sigma_pack_f16(p00, p01);
+                p_frag[kk][1] = sigma_pack_f16(p02, p03);
+                p_frag[kk][2] = sigma_pack_f16(p10, p11);
+                p_frag[kk][3] = sigma_pack_f16(p12, p13);
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT_O; ++nt) {
+            o[nt][0] *= alpha[0];
+            o[nt][1] *= alpha[0];
+            o[nt][2] *= alpha[1];
+            o[nt][3] *= alpha[1];
+        }
+
+        if (v_async) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        const bool has_next = (t0 + BK < total_keys);
+        bool next_k_async = false;
+        if (has_next) {
+            next_k_async = sigma_stage_kv_tile<true, HD, BK, THREADS>(
+                ks, k_blk, reader, t0 + BK, eff_prefix_len, total_keys, kv_stride, kv_off, tid);
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < BK / 16; ++kk) {
+#pragma unroll
+            for (int dt = 0; dt < NT_O; dt += 2) {
+                const int mi = lane >> 3;
+                const int key = kk * 16 + ((mi & 1) << 3) + (lane & 7);
+                const int d = d_out0 + (dt + (mi >> 1)) * 8;
+                unsigned b[4];
+                sigma_ldmatrix_x4_trans(b, vs + key * HD + sigma_swizzle(lane, d));
+                sigma_mma_f16(o[dt], p_frag[kk], b[0], b[1]);
+                sigma_mma_f16(o[dt + 1], p_frag[kk], b[2], b[3]);
+            }
+        }
+
+        if (has_next) {
+            if (next_k_async) {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int flat = flat0 + warp_row * 16 + g + i * 8;
+        const int r = flat / group;
+        if (r >= block_len) continue;
+        const int h = kv_head * group + (flat % group);
+        float* oh = out + (size_t)r * q_stride + (size_t)h * HD + d_out0;
+        const float inv = 1.0f / (l[i] + 1e-12f);
+#pragma unroll
+        for (int nt = 0; nt < NT_O; ++nt) {
+            *reinterpret_cast<float2*>(oh + nt * 8 + t4 * 2) =
+                make_float2(o[nt][i * 2] * inv, o[nt][i * 2 + 1] * inv);
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+static inline int sigma_device_sm_major() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return 0;
+    }
+    static std::atomic<int> cached_dev{-1};
+    static std::atomic<int> cached_major{0};
+    if (cached_dev.load(std::memory_order_acquire) == dev) {
+        return cached_major.load(std::memory_order_acquire);
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        return 0;
+    }
+    cached_major.store(major, std::memory_order_relaxed);
+    cached_dev.store(dev, std::memory_order_release);
+    return major;
+}
+
+template <int HD, int WARPS, int WARP_ROWS, int BK, typename PrefixReader>
+static inline int launch_sigma_block_attn_mma(
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    PrefixReader reader,
+    float* out,
+    int block_len,
+    int prefix_len,
+    const int* prefix_len_dev,
+    int kv_stride,
+    int n_head,
+    int kv_heads,
+    int group,
+    float scale,
+    float softcap,
+    cudaStream_t stream)
+{
+    constexpr int BQ = WARP_ROWS * 16;
+    const size_t smem_bytes = sizeof(uint16_t) * (size_t)(2 * BK) * (size_t)HD;
+    const dim3 grid((unsigned)((block_len * group + BQ - 1) / BQ), (unsigned)kv_heads);
+    sigma_block_attn_mma_kernel<HD, WARPS, WARP_ROWS, BK, PrefixReader>
+        <<<grid, WARPS * 32, smem_bytes, stream>>>(
+            q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+            kv_stride, n_head, group, scale, softcap);
+    return cudaGetLastError();
+}
+
 template <typename PrefixReader>
 __host__ int launch_sigma_block_attn(
     const float* q,
@@ -430,12 +942,27 @@ __host__ int launch_sigma_block_attn(
         return cudaErrorInvalidValue;
     }
 
+    const int group = n_head / kv_heads;
+    if (sigma_device_sm_major() >= 8 && (head_dim == 64 || head_dim == 128) &&
+        block_len >= 8 && (prefix_len > 0 || prefix_len_dev != nullptr) &&
+        guided == 0 && causal_in_block == 0 && ring != 0 && window == 0 &&
+        sink_logits == nullptr && sparse_indices == nullptr &&
+        min_prefix_pos == 0 && min_prefix_pos_dev == nullptr && (kv_stride & 7) == 0) {
+        if (head_dim == 64) {
+            return launch_sigma_block_attn_mma<64, 4, 2, 64>(
+                q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+                kv_stride, n_head, kv_heads, group, scale, softcap, stream);
+        }
+        return launch_sigma_block_attn_mma<128, 4, 2, 64>(
+            q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+            kv_stride, n_head, kv_heads, group, scale, softcap, stream);
+    }
+
     const int blocks_per_half =
         (block_len + SIGMA_ATTN_ROWS_PER_BLK - 1) / SIGMA_ATTN_ROWS_PER_BLK;
     const int grid_x = guided ? (2 * blocks_per_half) : blocks_per_half;
     const dim3 grid((unsigned)grid_x, (unsigned)n_head);
     const dim3 block(32, SIGMA_ATTN_ROWS_PER_BLK);
-    const int group = n_head / kv_heads;
     const int dpl = (head_dim + 31) / 32;
 
     if (dpl <= 2) {

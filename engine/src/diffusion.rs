@@ -255,6 +255,25 @@ pub trait SigmaBackend {
         }
         self.denoise_step(z, rows, gamma, x_sc, guidance, need)
     }
+
+    /// Commit `commit_tokens` causally, return the AR-head greedy argmax
+    /// prediction for the final commit token, and run one denoiser step over
+    /// the following `rows` noisy positions in a single pass when supported.
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_step_with_commit_ar(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<(i32, Denoise), ForwardError> {
+        let next_ar = self.encode_clean_ar(commit_tokens, true)?[0];
+        let denoise = self.denoise_step(z, rows, gamma, x_sc, guidance, need)?;
+        Ok((next_ar, denoise))
+    }
 }
 
 impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
@@ -333,6 +352,19 @@ impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError> {
         (**self).denoise_step_with_commit(commit_tokens, z, rows, gamma, x_sc, guidance, need)
+    }
+
+    fn denoise_step_with_commit_ar(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<(i32, Denoise), ForwardError> {
+        (**self).denoise_step_with_commit_ar(commit_tokens, z, rows, gamma, x_sc, guidance, need)
     }
 }
 
@@ -2226,13 +2258,13 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
     let mut z = vec![0.0f64; max_block * ed];
     let mut cur_block = if max_block >= 16 { 8 } else { max_block };
     let mut ema_accepted = 3.5_f64;
+    let mut pending_bonus: Option<i32> = None;
     while committed.len() < max_new {
         if hooks.is_cancelled() {
             stats.cancelled = true;
             break;
         }
         let round_index = stats.rounds;
-        let base = backend.pos();
 
         // 1. Draft a whole block from pure noise. Drafts never use
         //    self-conditioning or guidance.
@@ -2263,7 +2295,30 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
             } else {
                 DenoiseNeed::Mean
             };
-            let out = backend.denoise_step(z_round, cur_block, grid[i], None, 1.0, need)?;
+            let out = if i == 0 && pending_bonus.is_some() {
+                let bonus = pending_bonus.take().expect("checked Some");
+                match backend.denoise_step_with_commit_ar(
+                    &[bonus],
+                    z_round,
+                    cur_block,
+                    grid[i],
+                    None,
+                    1.0,
+                    need,
+                ) {
+                    Ok((ar_id, out)) => {
+                        next_ar = ar_id;
+                        cached_tokens.push(bonus);
+                        out
+                    }
+                    Err(err) => {
+                        cached_tokens.clear();
+                        return Err(err);
+                    }
+                }
+            } else {
+                backend.denoise_step(z_round, cur_block, grid[i], None, 1.0, need)?
+            };
             stats.nfe += out.nfe as usize;
             if hooks.is_cancelled() {
                 cancelled = true;
@@ -2290,6 +2345,9 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
         }
 
         // 2. Verify: one causal pass over the draft, writing its K/V.
+        //    `base` is read here so it includes a bonus committed by the
+        //    fused draft step above.
+        let base = backend.pos();
         hooks.report(DenoiseProgress {
             block_index: round_index,
             step: 0,
@@ -2344,18 +2402,11 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
         }
 
         // Give the bonus token its own keys (which differ from the draft's at
-        // that position) so the next draft attends to it.
+        // that position) so the next draft attends to it. The commit is
+        // deferred to step 0 of the next block so it shares the first
+        // denoiser pass.
         if take == k + 1 {
-            let started = Instant::now();
-            next_ar = match backend.encode_clean_ar(&[bonus], true) {
-                Ok(ids) => ids[0],
-                Err(err) => {
-                    cached_tokens.clear();
-                    return Err(err);
-                }
-            };
-            stats.verify += started.elapsed();
-            cached_tokens.push(bonus);
+            pending_bonus = Some(bonus);
         } else if k > 0 {
             next_ar = ar_pred[take - 1];
         }

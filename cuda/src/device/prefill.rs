@@ -3197,6 +3197,87 @@ impl DeviceModel {
         Ok(())
     }
 
+    /// Gathers host embeddings for `tokens`, uploads them to rows
+    /// `0..tokens.len()` of `batch.x`, and applies `embedding_norm`,
+    /// `embedding_multiplier`, and `mu_p_scale` identically to
+    /// `BatchInput::Tokens`.
+    pub(super) fn upload_token_embeddings_prefix(
+        &self,
+        tokens: &[u32],
+        batch: &mut Batch,
+    ) -> Result<(), DeviceError> {
+        upload_token_embeddings(
+            &self.cuda,
+            &self.embedding,
+            self.embedding_norm.as_ref(),
+            tokens,
+            None,
+            batch,
+            self.rms_epsilon,
+            self.dims.hidden,
+            self.embedding_multiplier,
+            self.mu_p_scale,
+        )
+    }
+
+    /// Runs a fused causal commit + bidirectional denoise pass in a single
+    /// layer sweep: rows `0..commit_len` run causally, store into KV at
+    /// `pos_start..pos_start + commit_len`, and advance `self.pos += commit_len`;
+    /// rows `commit_len..n` attend bidirectionally to `0..pos_start + commit_len`
+    /// plus their own block without writing KV.
+    ///
+    /// Leaves the pre-output-norm residual stream for all `n` rows in `batch.x`.
+    pub(super) fn run_staged_commit_and_bidirectional_block(
+        &mut self,
+        batch: &mut Batch,
+        commit_len: usize,
+        pos_start: usize,
+        block_len: usize,
+        guided: bool,
+    ) -> Result<(), DeviceError> {
+        let owned_end = self.owned_layer_end();
+        if owned_end != self.layers.len() {
+            return Err(unsupported(
+                "commit+bidirectional block forward requires all layers to own KV caches",
+            ));
+        }
+        if pos_start != self.pos {
+            return Err(shape(
+                "commit_and_bidirectional_block",
+                format!(
+                    "pos_start {pos_start} does not match model pos {}",
+                    self.pos
+                ),
+            ));
+        }
+        if self.pos + commit_len + block_len > self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: self.pos + commit_len + block_len - 1,
+                max: self.dims.max_context,
+            });
+        }
+        let n = commit_len + if guided { block_len * 2 } else { block_len };
+        batch.n = n;
+        self.prefill_owned_layers_target(
+            BatchInput::Staged { rows: n },
+            batch,
+            owned_end,
+            CudaBatchTarget::CommitAndBidirectionalBlock {
+                commit_len,
+                pos_start,
+                block_len,
+                guided,
+            },
+            false,
+            false,
+            None,
+            None,
+            None,
+        )?;
+        self.pos += commit_len;
+        Ok(())
+    }
+
     /// Runs all layers non-causally over continuous rows already staged in
     /// `batch.x` without writing KV caches or advancing `self.pos`.
     ///
@@ -3323,7 +3404,8 @@ impl DeviceModel {
         let hidden = dims.hidden;
         let start_pos = match &target {
             CudaBatchTarget::Prefill { start_pos } => *start_pos,
-            CudaBatchTarget::BidirectionalBlock { pos_start, .. } => *pos_start,
+            CudaBatchTarget::BidirectionalBlock { pos_start, .. }
+            | CudaBatchTarget::CommitAndBidirectionalBlock { pos_start, .. } => *pos_start,
             CudaBatchTarget::Decode { .. } => 0,
         };
         let eps = *rms_epsilon;
@@ -3332,61 +3414,18 @@ impl DeviceModel {
 
         let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
         if let BatchInput::Tokens { tokens, embeds } = input {
-            // Embeddings: gathered on the host, one upload. An embedding norm
-            // runs on the device after the upload and before the scales, the
-            // order the CPU path applies them in.
-            let device_norm = embedding_norm.as_ref();
-            if device_norm.is_some() && embeds.is_some_and(|rows| rows.iter().any(Option::is_some))
-            {
-                return Err(unsupported(
-                    "embedding norm with caller-supplied embedding rows",
-                ));
-            }
-            let mut host = vec![0.0f32; n * hidden];
-            let mut row = Vec::new();
-            for (index, &token) in tokens.iter().enumerate() {
-                if let Some(input_row) = embeds.and_then(|rows| rows[index].as_ref()) {
-                    row.clone_from(input_row);
-                } else {
-                    host_embedding_row(embedding, token, &mut row)?;
-                }
-                if device_norm.is_some() {
-                    host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
-                    continue;
-                }
-                if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
-                    for value in &mut row {
-                        *value *= *embedding_multiplier;
-                    }
-                }
-                if *mu_p_scale != 1.0 {
-                    for value in &mut row {
-                        *value *= *mu_p_scale;
-                    }
-                }
-                host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
-            }
-            // Open the GPU span after host gathering so cold mmap page faults
-            // on the embedding table are not billed to GPU embed time.
-            let upload_bytes = std::mem::size_of_val(host.as_slice());
-            let embed_range = span!(
+            upload_token_embeddings(
                 cuda,
-                Op::Embed,
-                Cost::traffic(upload_bytes),
-                "embed [{n}x{hidden}]"
-            );
-            batch.x.upload_f32_at(cuda, 0, &host)?;
-            if let Some(norm) = device_norm {
-                rmsnorm_rows(cuda, &mut batch.normed, &batch.x, norm, eps, hidden, n)?;
-                copy_d2d(cuda, &batch.x, 0, &batch.normed, 0, n * hidden)?;
-                if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
-                    scale_f32_in_place_n(cuda, &mut batch.x, *embedding_multiplier, n * hidden)?;
-                }
-                if *mu_p_scale != 1.0 {
-                    scale_f32_in_place_n(cuda, &mut batch.x, *mu_p_scale, n * hidden)?;
-                }
-            }
-            drop(embed_range);
+                embedding,
+                embedding_norm.as_ref(),
+                tokens,
+                embeds,
+                batch,
+                eps,
+                hidden,
+                *embedding_multiplier,
+                *mu_p_scale,
+            )?;
         }
         if let CudaBatchTarget::Decode { seqs } = &target {
             if let Some(conv_scratch) = &batch.conv
@@ -4583,6 +4622,12 @@ enum CudaBatchTarget<'a, 'b> {
         guided: bool,
         use_dev_pos: bool,
     },
+    CommitAndBidirectionalBlock {
+        commit_len: usize,
+        pos_start: usize,
+        block_len: usize,
+        guided: bool,
+    },
 }
 
 impl<'b> CudaBatchTarget<'_, 'b> {
@@ -4605,7 +4650,174 @@ impl<'b> CudaBatchTarget<'_, 'b> {
                 guided: *guided,
                 use_dev_pos: *use_dev_pos,
             },
+            Self::CommitAndBidirectionalBlock {
+                commit_len,
+                pos_start,
+                block_len,
+                guided,
+            } => CudaBatchTarget::CommitAndBidirectionalBlock {
+                commit_len: *commit_len,
+                pos_start: *pos_start,
+                block_len: *block_len,
+                guided: *guided,
+            },
         }
+    }
+}
+
+/// Embeddings gathered on the host and uploaded to `batch.x[0..tokens.len()*hidden]`.
+/// An embedding norm runs on the device after upload and before the scales,
+/// matching the CPU path order.
+#[allow(clippy::too_many_arguments)]
+fn upload_token_embeddings(
+    cuda: &Cuda,
+    embedding: &mantle_engine::runtime::Weight,
+    device_norm: Option<&DeviceBuffer>,
+    tokens: &[u32],
+    embeds: Option<&[Option<Vec<f32>>]>,
+    batch: &mut Batch,
+    eps: f32,
+    hidden: usize,
+    embedding_multiplier: f32,
+    mu_p_scale: f32,
+) -> Result<(), DeviceError> {
+    let n = tokens.len();
+    if device_norm.is_some() && embeds.is_some_and(|rows| rows.iter().any(Option::is_some)) {
+        return Err(unsupported(
+            "embedding norm with caller-supplied embedding rows",
+        ));
+    }
+    let mut host = vec![0.0f32; n * hidden];
+    let mut row = Vec::new();
+    for (index, &token) in tokens.iter().enumerate() {
+        if let Some(input_row) = embeds.and_then(|rows| rows[index].as_ref()) {
+            row.clone_from(input_row);
+        } else {
+            host_embedding_row(embedding, token, &mut row)?;
+        }
+        if device_norm.is_some() {
+            host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
+            continue;
+        }
+        if embedding_multiplier != 0.0 && embedding_multiplier != 1.0 {
+            for value in &mut row {
+                *value *= embedding_multiplier;
+            }
+        }
+        if mu_p_scale != 1.0 {
+            for value in &mut row {
+                *value *= mu_p_scale;
+            }
+        }
+        host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
+    }
+    // Open the GPU span after host gathering so cold mmap page faults
+    // on the embedding table are not billed to GPU embed time.
+    let upload_bytes = std::mem::size_of_val(host.as_slice());
+    let embed_range = span!(
+        cuda,
+        Op::Embed,
+        Cost::traffic(upload_bytes),
+        "embed [{n}x{hidden}]"
+    );
+    batch.x.upload_f32_at(cuda, 0, &host)?;
+    if let Some(norm) = device_norm {
+        rmsnorm_rows(cuda, &mut batch.normed, &batch.x, norm, eps, hidden, n)?;
+        copy_d2d(cuda, &batch.x, 0, &batch.normed, 0, n * hidden)?;
+        if embedding_multiplier != 0.0 && embedding_multiplier != 1.0 {
+            scale_f32_in_place_n(cuda, &mut batch.x, embedding_multiplier, n * hidden)?;
+        }
+        if mu_p_scale != 1.0 {
+            scale_f32_in_place_n(cuda, &mut batch.x, mu_p_scale, n * hidden)?;
+        }
+    }
+    drop(embed_range);
+    Ok(())
+}
+
+/// Runs `QkPrep` over a single half (or full block) at `pos` or `dev_step_meta`.
+#[allow(clippy::too_many_arguments)]
+fn run_qk_prep_block(
+    cuda: &Cuda,
+    attention: &DeviceAttention,
+    q_in: &DeviceBuffer,
+    q_out: &mut DeviceBuffer,
+    k_in: &DeviceBuffer,
+    k_out: &mut DeviceBuffer,
+    n_head: usize,
+    pos: usize,
+    eps: f32,
+    dev_step_meta: Option<&DeviceBuffer>,
+    rows: usize,
+) -> Result<(), CudaError> {
+    let rope_half = if attention.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+    let prep = QkPrep {
+        q: QkSide {
+            input: q_in,
+            output: q_out,
+            bias: attention.q_bias.as_ref(),
+            norm_weight: attention.q_norm.as_ref(),
+            heads: n_head,
+        },
+        k: Some(QkSide {
+            input: k_in,
+            output: k_out,
+            bias: attention.k_bias.as_ref(),
+            norm_weight: attention.k_norm.as_ref(),
+            heads: attention.kv_heads,
+        }),
+        head_dim: attention.head_dim,
+        rope_half,
+        inv_freq: &attention.rope_inv_freq,
+        pos,
+        rope_scale: attention.rope_scale,
+        eps,
+    };
+    if let Some(meta) = dev_step_meta {
+        prep.run_rows_with_dev_pos(cuda, meta, rows)
+    } else {
+        prep.run_rows(cuda, rows)
+    }
+}
+
+/// Builds a [`SigmaPrefixKv`] view over `cache.storage` when `prefix_len > 0`.
+fn sigma_prefix_from_cache(
+    cache: &DeviceKv,
+    prefix_len: usize,
+) -> Result<SigmaPrefixKv<'_>, DeviceError> {
+    if prefix_len == 0 {
+        return Ok(SigmaPrefixKv::None);
+    }
+    match &cache.storage {
+        DeviceKvStorage::F16 { k, v } => Ok(SigmaPrefixKv::F16 {
+            k,
+            v,
+            cache_len: cache.cache_len,
+        }),
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => Ok(SigmaPrefixKv::Q8 {
+            k,
+            v,
+            k_scales,
+            v_scales,
+            blocks_per_row: *blocks_per_row,
+            cache_len: cache.cache_len,
+        }),
+        DeviceKvStorage::Fp4 { .. } => Err(unsupported(
+            "sigma bidirectional block attention does not support FP4 KV cache",
+        )),
+        DeviceKvStorage::Specache(_) => Err(unsupported(
+            "sigma bidirectional block attention does not support SpeCache",
+        )),
     }
 }
 
@@ -7588,11 +7800,6 @@ fn run_attention_batch(
                 "L{layer} qk_prep_block [{n}x{}]",
                 n_head + attention.kv_heads
             );
-            let rope_half = if attention.apply_rope {
-                attention.rope_half
-            } else {
-                0
-            };
             let dev_step_meta = if *use_dev_pos {
                 Some(step_meta.ok_or_else(|| {
                     shape(
@@ -7603,51 +7810,53 @@ fn run_attention_batch(
             } else {
                 None
             };
-            let run_half = |q_in: &DeviceBuffer,
-                            q_out: &mut DeviceBuffer,
-                            k_in: &DeviceBuffer,
-                            k_out: &mut DeviceBuffer,
-                            rows: usize|
-             -> Result<(), CudaError> {
-                let prep = QkPrep {
-                    q: QkSide {
-                        input: q_in,
-                        output: q_out,
-                        bias: attention.q_bias.as_ref(),
-                        norm_weight: attention.q_norm.as_ref(),
-                        heads: n_head,
-                    },
-                    k: Some(QkSide {
-                        input: k_in,
-                        output: k_out,
-                        bias: attention.k_bias.as_ref(),
-                        norm_weight: attention.k_norm.as_ref(),
-                        heads: attention.kv_heads,
-                    }),
-                    head_dim: attention.head_dim,
-                    rope_half,
-                    inv_freq: &attention.rope_inv_freq,
-                    pos: *pos_start,
-                    rope_scale: attention.rope_scale,
-                    eps,
-                };
-                if let Some(meta) = dev_step_meta {
-                    prep.run_rows_with_dev_pos(cuda, meta, rows)
-                } else {
-                    prep.run_rows(cuda, rows)
-                }
-            };
             if *guided {
                 let half_q = block_len * q_dim;
                 let half_kv = block_len * kv_stride;
-                run_half(q, q_normed, k, k_normed, *block_len)?;
+                run_qk_prep_block(
+                    cuda,
+                    attention,
+                    q,
+                    q_normed,
+                    k,
+                    k_normed,
+                    n_head,
+                    *pos_start,
+                    eps,
+                    dev_step_meta,
+                    *block_len,
+                )?;
                 let q_in2 = q.view(half_q, half_q)?;
                 let mut q_out2 = q_normed.view(half_q, half_q)?;
                 let k_in2 = k.view(half_kv, half_kv)?;
                 let mut k_out2 = k_normed.view(half_kv, half_kv)?;
-                run_half(&q_in2, &mut q_out2, &k_in2, &mut k_out2, *block_len)?;
+                run_qk_prep_block(
+                    cuda,
+                    attention,
+                    &q_in2,
+                    &mut q_out2,
+                    &k_in2,
+                    &mut k_out2,
+                    n_head,
+                    *pos_start,
+                    eps,
+                    dev_step_meta,
+                    *block_len,
+                )?;
             } else {
-                run_half(q, q_normed, k, k_normed, n)?;
+                run_qk_prep_block(
+                    cuda,
+                    attention,
+                    q,
+                    q_normed,
+                    k,
+                    k_normed,
+                    n_head,
+                    *pos_start,
+                    eps,
+                    dev_step_meta,
+                    n,
+                )?;
             }
             if let Some((beta, original_max)) = attention.llama4_query_scale {
                 if let Some(meta) = dev_step_meta {
@@ -7673,6 +7882,119 @@ fn run_attention_batch(
                         original_max,
                     )?;
                 }
+            }
+        }
+        CudaBatchTarget::CommitAndBidirectionalBlock {
+            commit_len,
+            pos_start,
+            block_len,
+            guided,
+        } => {
+            let _prep_range = span!(
+                cuda,
+                Op::QkNormRope,
+                cost::qk_prep(attention, n, n_head),
+                "L{layer} qk_prep_commit_block [{n}x{}]",
+                n_head + attention.kv_heads
+            );
+            let commit_q_len = commit_len * q_dim;
+            let commit_kv_len = commit_len * kv_stride;
+            let denoise_rows = if *guided { block_len * 2 } else { *block_len };
+            let denoise_pos = *pos_start + *commit_len;
+
+            // Prefix (commit) rows at pos_start.
+            let rope_start_pos = super::effective_rope_pos(*pos_start, rope_delta)?;
+            let q_in_pre = q.view(0, commit_q_len)?;
+            let mut q_out_pre = q_normed.view(0, commit_q_len)?;
+            let k_in_pre = k.view(0, commit_kv_len)?;
+            let mut k_out_pre = k_normed.view(0, commit_kv_len)?;
+            run_qk_prep_block(
+                cuda,
+                attention,
+                &q_in_pre,
+                &mut q_out_pre,
+                &k_in_pre,
+                &mut k_out_pre,
+                n_head,
+                rope_start_pos,
+                eps,
+                None,
+                *commit_len,
+            )?;
+            if let Some((beta, original_max)) = attention.llama4_query_scale
+                && (*pos_start + *commit_len) as i64 > original_max
+            {
+                scale_rows_llama4(
+                    cuda,
+                    &mut q_out_pre,
+                    *commit_len,
+                    *commit_len,
+                    q_dim,
+                    *pos_start,
+                    beta,
+                    original_max,
+                )?;
+            }
+
+            // Denoise rows at pos_start + commit_len (both CFG halves when guided).
+            let rope_denoise_pos = super::effective_rope_pos(denoise_pos, rope_delta)?;
+            if *guided {
+                let half_q = block_len * q_dim;
+                let half_kv = block_len * kv_stride;
+                for h in 0..2 {
+                    let q_in_h = q.view(commit_q_len + h * half_q, half_q)?;
+                    let mut q_out_h = q_normed.view(commit_q_len + h * half_q, half_q)?;
+                    let k_in_h = k.view(commit_kv_len + h * half_kv, half_kv)?;
+                    let mut k_out_h = k_normed.view(commit_kv_len + h * half_kv, half_kv)?;
+                    run_qk_prep_block(
+                        cuda,
+                        attention,
+                        &q_in_h,
+                        &mut q_out_h,
+                        &k_in_h,
+                        &mut k_out_h,
+                        n_head,
+                        rope_denoise_pos,
+                        eps,
+                        None,
+                        *block_len,
+                    )?;
+                }
+            } else {
+                let denoise_q_len = denoise_rows * q_dim;
+                let denoise_kv_len = denoise_rows * kv_stride;
+                let q_in_d = q.view(commit_q_len, denoise_q_len)?;
+                let mut q_out_d = q_normed.view(commit_q_len, denoise_q_len)?;
+                let k_in_d = k.view(commit_kv_len, denoise_kv_len)?;
+                let mut k_out_d = k_normed.view(commit_kv_len, denoise_kv_len)?;
+                run_qk_prep_block(
+                    cuda,
+                    attention,
+                    &q_in_d,
+                    &mut q_out_d,
+                    &k_in_d,
+                    &mut k_out_d,
+                    n_head,
+                    rope_denoise_pos,
+                    eps,
+                    None,
+                    denoise_rows,
+                )?;
+            }
+            if let Some((beta, original_max)) = attention.llama4_query_scale
+                && (denoise_pos + *block_len) as i64 > original_max
+            {
+                let mut q_out_d = q_normed.view(commit_q_len, denoise_rows * q_dim)?;
+                scale_rows_llama4(
+                    cuda,
+                    &mut q_out_d,
+                    denoise_rows,
+                    *block_len,
+                    q_dim,
+                    denoise_pos,
+                    beta,
+                    original_max,
+                )?;
             }
         }
         CudaBatchTarget::Decode { seqs } => {
@@ -7810,12 +8132,18 @@ fn run_attention_batch(
     };
     let uses_ranges_only = !matches!(
         target,
-        CudaBatchTarget::Decode { .. } | CudaBatchTarget::BidirectionalBlock { .. }
+        CudaBatchTarget::Decode { .. }
+            | CudaBatchTarget::BidirectionalBlock { .. }
+            | CudaBatchTarget::CommitAndBidirectionalBlock { .. }
     ) && sparse_qsa.is_none()
         && ranges.is_some()
         && attention.window == 0;
     let rotate_fp4 = is_fp4
-        && !matches!(target, CudaBatchTarget::BidirectionalBlock { .. })
+        && !matches!(
+            target,
+            CudaBatchTarget::BidirectionalBlock { .. }
+                | CudaBatchTarget::CommitAndBidirectionalBlock { .. }
+        )
         && !uses_ranges_only;
     if rotate_fp4 {
         hadamard_heads(cuda, q_normed, n * n_head, attention.head_dim, true)?;
@@ -7905,41 +8233,7 @@ fn run_attention_batch(
             "L{layer} attn sigma_block [{n}x{n_head}h d{}]",
             attention.head_dim
         );
-        let prefix = if prefix_len == 0 {
-            SigmaPrefixKv::None
-        } else {
-            match &cache.storage {
-                DeviceKvStorage::F16 { k, v } => SigmaPrefixKv::F16 {
-                    k,
-                    v,
-                    cache_len: cache.cache_len,
-                },
-                DeviceKvStorage::Q8 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    blocks_per_row,
-                } => SigmaPrefixKv::Q8 {
-                    k,
-                    v,
-                    k_scales,
-                    v_scales,
-                    blocks_per_row: *blocks_per_row,
-                    cache_len: cache.cache_len,
-                },
-                DeviceKvStorage::Fp4 { .. } => {
-                    return Err(unsupported(
-                        "sigma bidirectional block attention does not support FP4 KV cache",
-                    ));
-                }
-                DeviceKvStorage::Specache(_) => {
-                    return Err(unsupported(
-                        "sigma bidirectional block attention does not support SpeCache",
-                    ));
-                }
-            }
-        };
+        let prefix = sigma_prefix_from_cache(cache, prefix_len)?;
         if use_dev_pos && prefix_len > 0 {
             let meta = step_meta.ok_or_else(|| {
                 shape(
@@ -7995,6 +8289,122 @@ fn run_attention_batch(
                 },
             )?;
         }
+    } else if let CudaBatchTarget::CommitAndBidirectionalBlock {
+        commit_len,
+        pos_start,
+        block_len,
+        guided,
+    } = target
+    {
+        let commit_q_len = commit_len * q_dim;
+        let commit_kv_len = commit_len * kv_stride;
+        let denoise_rows = if guided { block_len * 2 } else { block_len };
+        let prefix_len = pos_start + commit_len;
+
+        // 1. Causal commit rows 0..commit_len (store into KV at pos_start).
+        {
+            let _commit_range = span!(
+                cuda,
+                Op::Attention,
+                cost::attention(
+                    attention,
+                    cache,
+                    n_head,
+                    commit_len,
+                    pos_start,
+                    Compute::Fp32
+                ),
+                "L{layer} attn commit_causal [{commit_len}x{n_head}h d{}]",
+                attention.head_dim
+            );
+            let q_commit = q_normed.view(0, commit_q_len)?;
+            let k_commit = k_normed.view(0, commit_kv_len)?;
+            let v_commit = v.view(0, commit_kv_len)?;
+            let mut attn_commit = attn.view(0, commit_q_len)?;
+            let path = choose_attention_path(
+                cuda, attention, cache, pos_start, commit_len, n_head, untiled,
+            )?;
+            if matches!(path, AttentionPath::PerRow) {
+                per_row_attention(
+                    cuda,
+                    attention,
+                    cache,
+                    row_scratch,
+                    pos_start,
+                    commit_len,
+                    n_head,
+                    softcap,
+                    (&q_commit, &k_commit, &v_commit, &mut attn_commit),
+                )?;
+            } else {
+                store_kv_rows_storage(
+                    cuda,
+                    cache,
+                    &k_commit,
+                    &v_commit,
+                    pos_start,
+                    commit_len,
+                    attention.kv_heads,
+                    attention.head_dim,
+                    kv_stride,
+                )?;
+                let tiled = matches!(path, AttentionPath::Tiled)
+                    && pos_start + commit_len <= cache.cache_len;
+                attend_dense_rows_from_cache(
+                    cuda,
+                    tiled,
+                    cache,
+                    &q_commit,
+                    &mut attn_commit,
+                    pos_start,
+                    commit_len,
+                    attention,
+                    n_head,
+                    softcap,
+                )?;
+            }
+        }
+
+        // 2. Bidirectional denoise rows commit_len..n attending to 0..pos_start+commit_len + self.
+        let _attn_range = span!(
+            cuda,
+            Op::Attention,
+            cost::attention(
+                attention,
+                cache,
+                n_head,
+                denoise_rows,
+                prefix_len,
+                Compute::Fp32
+            ),
+            "L{layer} attn commit_sigma_block [{denoise_rows}x{n_head}h d{}]",
+            attention.head_dim
+        );
+        let q_blk = q_normed.view(commit_q_len, denoise_rows * q_dim)?;
+        let k_blk = k_normed.view(commit_kv_len, denoise_rows * kv_stride)?;
+        let v_blk = v.view(commit_kv_len, denoise_rows * kv_stride)?;
+        let mut attn_blk = attn.view(commit_q_len, denoise_rows * q_dim)?;
+        let prefix = sigma_prefix_from_cache(cache, prefix_len)?;
+        sigma_block_attention(
+            cuda,
+            SigmaBlockAttnArgs {
+                q: &q_blk,
+                k_blk: &k_blk,
+                v_blk: &v_blk,
+                prefix,
+                out: &mut attn_blk,
+                block_len,
+                prefix_len,
+                guided,
+                kv_stride,
+                head_dim: attention.head_dim,
+                n_head,
+                kv_heads: attention.kv_heads,
+                scale: attention.scale,
+                softcap,
+                window: attention.window,
+            },
+        )?;
     } else if let Some(qsa) = sparse_qsa {
         if cache.ring || start_pos + n > cache.cache_len {
             return Err(unsupported(format!(

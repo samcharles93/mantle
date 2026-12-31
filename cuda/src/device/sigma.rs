@@ -263,6 +263,323 @@ fn tokens_to_u32(op: &str, tokens: &[i32]) -> Result<Vec<u32>, DeviceError> {
     Ok(out)
 }
 
+fn map_denoise_need(need: DenoiseNeed) -> DeviceDenoiseNeed {
+    match need {
+        DenoiseNeed::Mean => DeviceDenoiseNeed::Mean,
+        DenoiseNeed::Argmax => DeviceDenoiseNeed::Argmax,
+        DenoiseNeed::ReadoutLogits | DenoiseNeed::Logits => DeviceDenoiseNeed::Logits,
+    }
+}
+
+fn to_engine_denoise(out: DeviceDenoise) -> Denoise {
+    Denoise {
+        logits: out.logits,
+        argmax: out.argmax,
+        x_cond: out.x_cond,
+        x_guided: out.x_guided,
+        nfe: out.nfe,
+        h: out.h,
+        hidden: out.hidden,
+    }
+}
+
+fn validate_denoise_shapes(
+    op: &str,
+    z: &[f64],
+    rows: usize,
+    ed: usize,
+    x_sc: Option<&[f64]>,
+) -> Result<(), DeviceError> {
+    if rows == 0 || z.len() != rows * ed {
+        return Err(shape(
+            op,
+            format!(
+                "noise state of {} values is not {rows} rows of {ed}",
+                z.len()
+            ),
+        ));
+    }
+    if let Some(sc) = x_sc
+        && sc.len() != rows * ed
+    {
+        return Err(shape(
+            op,
+            format!(
+                "self-conditioning of {} values is not {rows} rows of {ed}",
+                sc.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_denoise_inputs(
+    cuda: &Cuda,
+    ss: &mut SigmaScratch,
+    z: &[f64],
+    ed: usize,
+    gamma: f64,
+    x_sc: Option<&[f64]>,
+    has_selfcond_weight: bool,
+    disable_time: bool,
+    disable_prior: bool,
+    prescale_prior: bool,
+) -> Result<f64, DeviceError> {
+    let (_alpha_sq, sigma_sq, alpha, z_var) = vp_params(gamma, ed);
+    let inv = 1.0 / z_var.sqrt();
+    let x_in_host: Vec<f32> = z.iter().map(|&v| (v * inv) as f32).collect();
+    ss.x_in.upload_f32_at(cuda, 0, &x_in_host)?;
+    if !disable_time {
+        let embed = gamma_embed(gamma);
+        ss.gamma_emb.upload_f32_at(cuda, 0, &embed)?;
+    }
+    if let Some(x_sc) = x_sc
+        && has_selfcond_weight
+    {
+        let scale = (ed as f64).sqrt();
+        let scaled: Vec<f32> = x_sc.iter().map(|&v| (v * scale) as f32).collect();
+        ss.x_sc.upload_f32_at(cuda, 0, &scaled)?;
+    }
+    let prior_coef = alpha / sigma_sq;
+    if !disable_prior {
+        if prescale_prior {
+            let z_scaled: Vec<f64> = z.iter().map(|&v| v * prior_coef).collect();
+            ss.z_dev.upload_f64_prefix_async(cuda, &z_scaled)?;
+        } else {
+            ss.z_dev.upload_f64_prefix_async(cuda, z)?;
+        }
+    }
+    Ok(prior_coef)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_sigma_conditioning(
+    model: &DeviceModel,
+    batch: &mut Batch,
+    ss: &mut SigmaScratch,
+    denoise_x: &mut DeviceBuffer,
+    input_linear: &Resident,
+    gamma_linear: &Resident,
+    selfcond_linear: Option<&Resident>,
+    rows: usize,
+    total_rows: usize,
+    hidden: usize,
+    run_guided: bool,
+    disable_time: bool,
+    has_selfcond: bool,
+    capture_flag: bool,
+    out: &mut DeviceDenoise,
+) -> Result<(), DeviceError> {
+    let cuda = &model.cuda;
+    let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
+    gemm.project(
+        Op::Embed,
+        &mut batch.gemm,
+        input_linear,
+        &ss.x_in,
+        denoise_x,
+        rows,
+    )?;
+    if run_guided {
+        copy_d2d(cuda, denoise_x, rows * hidden, denoise_x, 0, rows * hidden)?;
+    }
+    if !disable_time {
+        gemm.project(
+            Op::Embed,
+            &mut batch.gemm,
+            gamma_linear,
+            &ss.gamma_emb,
+            &mut ss.gamma_proj,
+            1,
+        )?;
+        add_bias_rows(cuda, denoise_x, &ss.gamma_proj, total_rows, hidden)?;
+    }
+    if has_selfcond && let Some(sc_weight) = selfcond_linear {
+        gemm.project(
+            Op::Embed,
+            &mut batch.gemm,
+            sc_weight,
+            &ss.x_sc,
+            &mut batch.proj,
+            rows,
+        )?;
+        // Self-conditioning applies to the conditional branch only.
+        add_vectors_n(cuda, denoise_x, &batch.proj, rows * hidden)?;
+    }
+    if capture_flag {
+        out.h = vec![0.0f32; rows * hidden];
+        denoise_x.download_f32_prefix(cuda, &mut out.h)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_denoise_readout(
+    model: &DeviceModel,
+    batch: &mut Batch,
+    ss: &mut SigmaScratch,
+    denoise_x: &DeviceBuffer,
+    diffusion_head: &Resident,
+    e: &DeviceBuffer,
+    rows: usize,
+    total_rows: usize,
+    hidden: usize,
+    vocab: usize,
+    vocab_stride: usize,
+    ed: usize,
+    run_guided: bool,
+    disable_prior: bool,
+    need_argmax: bool,
+    coef: f64,
+    capture_flag: bool,
+    out: &mut DeviceDenoise,
+) -> Result<(), DeviceError> {
+    let cuda = &model.cuda;
+    let eps = model.rms_epsilon;
+    let DeviceHeadInput::Norm(output_norm) = &model.head_input else {
+        return Err(unsupported("expected single-stream output_norm"));
+    };
+    {
+        let _norm = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::rmsnorm(total_rows, hidden),
+            "sigma output_norm [{total_rows}x{hidden}]"
+        );
+        rmsnorm_rows(
+            cuda,
+            &mut batch.normed,
+            denoise_x,
+            output_norm,
+            eps,
+            hidden,
+            total_rows,
+        )?;
+    }
+    if capture_flag {
+        out.hidden = vec![0.0f32; rows * hidden];
+        batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
+    }
+    let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
+    gemm.project(
+        Op::LmHead,
+        &mut batch.gemm,
+        diffusion_head,
+        &batch.normed,
+        &mut ss.logits,
+        total_rows,
+    )?;
+
+    if !disable_prior {
+        let _prior = span!(
+            cuda,
+            Op::Residual,
+            Cost::traffic(2 * total_rows * vocab_stride * 4 + rows * ed * 8),
+            "sigma output prior [{rows}x{vocab}]"
+        );
+        sigma_add_prior(
+            cuda,
+            &mut ss.logits,
+            &ss.z_dev,
+            e,
+            rows,
+            run_guided,
+            vocab,
+            vocab_stride,
+            ed,
+            coef,
+        )?;
+    }
+
+    if need_argmax {
+        let _argmax = span!(
+            cuda,
+            Op::LmHead,
+            Cost::traffic(rows * vocab_stride * 4 + rows * 4),
+            "sigma argmax [{rows}x{vocab}]"
+        );
+        argmax_rows_into(cuda, &ss.logits, rows, vocab, vocab_stride, &mut ss.argmax)?;
+    } else {
+        let _readout = span!(
+            cuda,
+            Op::LmHead,
+            Cost::traffic(
+                total_rows * vocab_stride * 4 + total_rows * ed * 8 + vocab_stride * ed * 8,
+            ),
+            "sigma softmax_e [{total_rows}x{vocab}]"
+        );
+        sigma_softmax_e(
+            cuda,
+            &ss.logits,
+            e,
+            &mut ss.x_out,
+            total_rows,
+            vocab,
+            vocab_stride,
+            ed,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_denoise_output(
+    cuda: &Cuda,
+    ss: &SigmaScratch,
+    rows: usize,
+    total_rows: usize,
+    ed: usize,
+    vocab: usize,
+    vocab_stride: usize,
+    guidance: f64,
+    run_guided: bool,
+    need: DeviceDenoiseNeed,
+    out: &mut DeviceDenoise,
+) -> Result<(), DeviceError> {
+    match need {
+        DeviceDenoiseNeed::Argmax => {
+            out.argmax = vec![0i32; rows];
+            ss.argmax.download_i32_prefix(cuda, &mut out.argmax)?;
+            out.nfe = 1;
+        }
+        DeviceDenoiseNeed::Mean | DeviceDenoiseNeed::Logits => {
+            let mut x_all = vec![0.0f64; total_rows * ed];
+            ss.x_out.download_f64_prefix(cuda, &mut x_all)?;
+            if run_guided {
+                let split = rows * ed;
+                let (x_cond, x_uncond) = x_all.split_at(split);
+                out.x_guided = x_uncond
+                    .iter()
+                    .zip(x_cond)
+                    .map(|(u, c)| u + guidance * (c - u))
+                    .collect();
+                out.x_cond = x_cond.to_vec();
+                out.nfe = 2;
+            } else {
+                out.x_guided = x_all.clone();
+                out.x_cond = x_all;
+                out.nfe = 1;
+            }
+            if need == DeviceDenoiseNeed::Logits {
+                if vocab_stride == vocab {
+                    out.logits = vec![0.0f32; rows * vocab];
+                    ss.logits.download_f32_prefix(cuda, &mut out.logits)?;
+                } else {
+                    let mut padded = vec![0.0f32; rows * vocab_stride];
+                    ss.logits.download_f32_prefix(cuda, &mut padded)?;
+                    out.logits = Vec::with_capacity(rows * vocab);
+                    for r in 0..rows {
+                        out.logits
+                            .extend_from_slice(&padded[r * vocab_stride..r * vocab_stride + vocab]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DeviceSigma {
     /// Load a `nemotron_labs_sigma` MCF container onto `cuda`.
     ///
@@ -944,26 +1261,7 @@ impl DeviceSigma {
         let ed = self.embed_dim;
         let hidden = self.hidden;
         let vocab = self.vocab;
-        if rows == 0 || z.len() != rows * ed {
-            return Err(shape(
-                "denoise_step",
-                format!(
-                    "noise state of {} values is not {rows} rows of {ed}",
-                    z.len()
-                ),
-            ));
-        }
-        if let Some(sc) = x_sc
-            && sc.len() != rows * ed
-        {
-            return Err(shape(
-                "denoise_step",
-                format!(
-                    "self-conditioning of {} values is not {rows} rows of {ed}",
-                    sc.len()
-                ),
-            ));
-        }
+        validate_denoise_shapes("denoise_step", z, rows, ed, x_sc)?;
         let pos = self.model.pos;
         if pos + rows > self.model.dims.max_context {
             return Err(DeviceError::ContextExceeded {
@@ -976,11 +1274,6 @@ impl DeviceSigma {
         // Greedy readout never uses the unconditional CFG branch.
         let run_guided = guidance != 1.0 && need != DeviceDenoiseNeed::Argmax;
         let total_rows = if run_guided { rows * 2 } else { rows };
-
-        // VP identities in f64.
-        let (_alpha_sq, sigma_sq, alpha, z_var) = vp_params(gamma, ed);
-        let inv = 1.0 / z_var.sqrt();
-        let x_in_host: Vec<f32> = z.iter().map(|&v| (v * inv) as f32).collect();
 
         let (cap, mut batch) = self.take_batch(total_rows)?;
         let mut ss = self.take_sigma_scratch(rows, total_rows)?;
@@ -1005,29 +1298,18 @@ impl DeviceSigma {
                 && all_layers_graphable
                 && kv_ok;
 
-            // Upload all per-step host inputs outside any CUDA graph capture.
-            ss.x_in.upload_f32_at(&self.model.cuda, 0, &x_in_host)?;
-            if !self.config.replaid_disable_time_conditioning {
-                let embed = gamma_embed(gamma);
-                ss.gamma_emb.upload_f32_at(&self.model.cuda, 0, &embed)?;
-            }
-            if let Some(x_sc) = x_sc
-                && self.selfcond_linear.is_some()
-            {
-                let scale = (ed as f64).sqrt();
-                let scaled: Vec<f32> = x_sc.iter().map(|&v| (v * scale) as f32).collect();
-                ss.x_sc.upload_f32_at(&self.model.cuda, 0, &scaled)?;
-            }
-            let prior_coef = alpha / sigma_sq;
-            if !self.config.replaid_disable_output_prior {
-                if graph_eligible {
-                    let z_scaled: Vec<f64> = z.iter().map(|&v| v * prior_coef).collect();
-                    ss.z_dev
-                        .upload_f64_prefix_async(&self.model.cuda, &z_scaled)?;
-                } else {
-                    ss.z_dev.upload_f64_prefix_async(&self.model.cuda, z)?;
-                }
-            }
+            let prior_coef = upload_denoise_inputs(
+                &self.model.cuda,
+                &mut ss,
+                z,
+                ed,
+                gamma,
+                x_sc,
+                self.selfcond_linear.is_some(),
+                self.config.replaid_disable_time_conditioning,
+                self.config.replaid_disable_output_prior,
+                graph_eligible,
+            )?;
             if graph_eligible {
                 let pos_u32 = u32::try_from(pos)
                     .map_err(|_| shape("step_meta", format!("pos {pos} exceeds u32")))?;
@@ -1052,145 +1334,52 @@ impl DeviceSigma {
                                 out: &mut DeviceDenoise|
              -> Result<(), DeviceError> {
                 batch.gemm.reuse = Default::default();
-                {
-                    let cuda = &model.cuda;
-                    let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
-                    gemm.project(
-                        Op::Embed,
-                        &mut batch.gemm,
-                        input_linear,
-                        &ss.x_in,
-                        &mut batch.x,
-                        rows,
-                    )?;
-                    if run_guided {
-                        copy_d2d(cuda, &batch.x, rows * hidden, &batch.x, 0, rows * hidden)?;
-                    }
-                    if !disable_time {
-                        gemm.project(
-                            Op::Embed,
-                            &mut batch.gemm,
-                            gamma_linear,
-                            &ss.gamma_emb,
-                            &mut ss.gamma_proj,
-                            1,
-                        )?;
-                        add_bias_rows(cuda, &mut batch.x, &ss.gamma_proj, total_rows, hidden)?;
-                    }
-                    if has_selfcond && let Some(sc_weight) = selfcond_linear {
-                        gemm.project(
-                            Op::Embed,
-                            &mut batch.gemm,
-                            sc_weight,
-                            &ss.x_sc,
-                            &mut batch.proj,
-                            rows,
-                        )?;
-                        // Self-conditioning applies to the conditional branch only.
-                        add_vectors_n(cuda, &mut batch.x, &batch.proj, rows * hidden)?;
-                    }
-                    if capture_flag {
-                        out.h = vec![0.0f32; rows * hidden];
-                        batch.x.download_f32_prefix(cuda, &mut out.h)?;
-                    }
-                }
+                let mut denoise_x = batch.x.view(0, total_rows * hidden)?;
+                stage_sigma_conditioning(
+                    model,
+                    batch,
+                    ss,
+                    &mut denoise_x,
+                    input_linear,
+                    gamma_linear,
+                    selfcond_linear,
+                    rows,
+                    total_rows,
+                    hidden,
+                    run_guided,
+                    disable_time,
+                    has_selfcond,
+                    capture_flag,
+                    out,
+                )?;
 
-                // 2. Bidirectional backbone pass (all layers, reusing DeviceModel).
                 if use_dev_pos {
                     model.run_staged_bidirectional_block_dev_pos(batch, true, rows, run_guided)?;
                 } else {
                     model.run_staged_bidirectional_block(batch, pos, pos, rows, run_guided)?;
                 }
 
-                // 3. Final RMSNorm + diffusion head projection + output prior + readout.
-                let cuda = &model.cuda;
-                let eps = model.rms_epsilon;
-                let DeviceHeadInput::Norm(output_norm) = &model.head_input else {
-                    return Err(unsupported("expected single-stream output_norm"));
-                };
-                {
-                    let _norm = span!(
-                        cuda,
-                        Op::RmsNorm,
-                        cost::rmsnorm(total_rows, hidden),
-                        "sigma output_norm [{total_rows}x{hidden}]"
-                    );
-                    rmsnorm_rows(
-                        cuda,
-                        &mut batch.normed,
-                        &batch.x,
-                        output_norm,
-                        eps,
-                        hidden,
-                        total_rows,
-                    )?;
-                }
-                if capture_flag {
-                    out.hidden = vec![0.0f32; rows * hidden];
-                    batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
-                }
-                let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
-                gemm.project(
-                    Op::LmHead,
-                    &mut batch.gemm,
+                let denoise_x = batch.x.view(0, total_rows * hidden)?;
+                finish_denoise_readout(
+                    model,
+                    batch,
+                    ss,
+                    &denoise_x,
                     diffusion_head,
-                    &batch.normed,
-                    &mut ss.logits,
+                    e,
+                    rows,
                     total_rows,
-                )?;
-
-                if !disable_prior {
-                    let _prior = span!(
-                        cuda,
-                        Op::Residual,
-                        Cost::traffic(2 * total_rows * vocab_stride * 4 + rows * ed * 8),
-                        "sigma output prior [{rows}x{vocab}]"
-                    );
-                    sigma_add_prior(
-                        cuda,
-                        &mut ss.logits,
-                        &ss.z_dev,
-                        e,
-                        rows,
-                        run_guided,
-                        vocab,
-                        vocab_stride,
-                        ed,
-                        coef,
-                    )?;
-                }
-
-                if need_argmax {
-                    let _argmax = span!(
-                        cuda,
-                        Op::LmHead,
-                        Cost::traffic(rows * vocab_stride * 4 + rows * 4),
-                        "sigma argmax [{rows}x{vocab}]"
-                    );
-                    argmax_rows_into(cuda, &ss.logits, rows, vocab, vocab_stride, &mut ss.argmax)?;
-                } else {
-                    let _readout = span!(
-                        cuda,
-                        Op::LmHead,
-                        Cost::traffic(
-                            total_rows * vocab_stride * 4
-                                + total_rows * ed * 8
-                                + vocab_stride * ed * 8,
-                        ),
-                        "sigma softmax_e [{total_rows}x{vocab}]"
-                    );
-                    sigma_softmax_e(
-                        cuda,
-                        &ss.logits,
-                        e,
-                        &mut ss.x_out,
-                        total_rows,
-                        vocab,
-                        vocab_stride,
-                        ed,
-                    )?;
-                }
-                Ok(())
+                    hidden,
+                    vocab,
+                    vocab_stride,
+                    ed,
+                    run_guided,
+                    disable_prior,
+                    need_argmax,
+                    coef,
+                    capture_flag,
+                    out,
+                )
             };
 
             if graph_eligible {
@@ -1225,49 +1414,222 @@ impl DeviceSigma {
                 )?;
             }
 
-            let cuda = &self.model.cuda;
-            match need {
-                DeviceDenoiseNeed::Argmax => {
-                    out.argmax = vec![0i32; rows];
-                    ss.argmax.download_i32_prefix(cuda, &mut out.argmax)?;
-                    out.nfe = 1;
-                }
-                DeviceDenoiseNeed::Mean | DeviceDenoiseNeed::Logits => {
-                    let mut x_all = vec![0.0f64; total_rows * ed];
-                    ss.x_out.download_f64_prefix(cuda, &mut x_all)?;
-                    if run_guided {
-                        let split = rows * ed;
-                        let (x_cond, x_uncond) = x_all.split_at(split);
-                        out.x_guided = x_uncond
-                            .iter()
-                            .zip(x_cond)
-                            .map(|(u, c)| u + guidance * (c - u))
-                            .collect();
-                        out.x_cond = x_cond.to_vec();
-                        out.nfe = 2;
-                    } else {
-                        out.x_guided = x_all.clone();
-                        out.x_cond = x_all;
-                        out.nfe = 1;
-                    }
-                    if need == DeviceDenoiseNeed::Logits {
-                        if vocab_stride == vocab {
-                            out.logits = vec![0.0f32; rows * vocab];
-                            ss.logits.download_f32_prefix(cuda, &mut out.logits)?;
-                        } else {
-                            let mut padded = vec![0.0f32; rows * vocab_stride];
-                            ss.logits.download_f32_prefix(cuda, &mut padded)?;
-                            out.logits = Vec::with_capacity(rows * vocab);
-                            for r in 0..rows {
-                                out.logits.extend_from_slice(
-                                    &padded[r * vocab_stride..r * vocab_stride + vocab],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            download_denoise_output(
+                &self.model.cuda,
+                &ss,
+                rows,
+                total_rows,
+                ed,
+                vocab,
+                vocab_stride,
+                guidance,
+                run_guided,
+                need,
+                &mut out,
+            )?;
             Ok(out)
+        })();
+        self.put_batch(cap, batch);
+        self.sigma_scratch = Some(ss);
+        res
+    }
+
+    /// Fused causal commit of `commit_tokens` followed by a bidirectional
+    /// denoising step in a single layer sweep over the model weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_commit(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DeviceDenoiseNeed,
+    ) -> Result<DeviceDenoise, DeviceError> {
+        let (_ar, out) = self.denoise_step_with_commit_inner(
+            commit_tokens,
+            z,
+            rows,
+            gamma,
+            x_sc,
+            guidance,
+            need,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Fused causal commit of `commit_tokens` (returning the `ar_head` greedy
+    /// argmax after the last committed token) followed by a bidirectional
+    /// denoising step in a single layer sweep over the model weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_commit_ar(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DeviceDenoiseNeed,
+    ) -> Result<(i32, DeviceDenoise), DeviceError> {
+        let (ar, out) = self.denoise_step_with_commit_inner(
+            commit_tokens,
+            z,
+            rows,
+            gamma,
+            x_sc,
+            guidance,
+            need,
+            true,
+        )?;
+        Ok((ar.expect("want_ar returns Some(ar_id)"), out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_step_with_commit_inner(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DeviceDenoiseNeed,
+        want_ar: bool,
+    ) -> Result<(Option<i32>, DeviceDenoise), DeviceError> {
+        let run_guided = guidance != 1.0 && need != DeviceDenoiseNeed::Argmax;
+        let total_rows = if run_guided { rows * 2 } else { rows };
+        let commit_len = commit_tokens.len();
+
+        if commit_tokens.is_empty() || commit_len + total_rows > self.max_batch() || self.capture {
+            let ar = if want_ar {
+                if commit_tokens.is_empty() {
+                    return Err(shape("denoise_step_with_commit_ar", "no commit tokens"));
+                }
+                let ids = self.encode_clean_ar(commit_tokens, true)?;
+                Some(ids[0])
+            } else {
+                if !commit_tokens.is_empty() {
+                    self.encode_clean(commit_tokens)?;
+                }
+                None
+            };
+            let out = self.denoise_step(z, rows, gamma, x_sc, guidance, need)?;
+            return Ok((ar, out));
+        }
+
+        if want_ar && !self.has_ar_head() {
+            return Err(unsupported(
+                "denoise_step_with_commit_ar requires a checkpoint with `ar_head.weight` as the output head",
+            ));
+        }
+        let ids = tokens_to_u32("denoise_step_with_commit", commit_tokens)?;
+        let ed = self.embed_dim;
+        let hidden = self.hidden;
+        let vocab = self.vocab;
+        validate_denoise_shapes("denoise_step_with_commit", z, rows, ed, x_sc)?;
+        let pos = self.model.pos;
+        if pos + commit_len + rows > self.model.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: pos + commit_len + rows - 1,
+                max: self.model.dims.max_context,
+            });
+        }
+        let _stage = StageGuard::new(&self.model.cuda, Stage::Decode, commit_len + rows);
+
+        let (cap, mut batch) = self.take_batch(commit_len + total_rows)?;
+        let mut ss = self.take_sigma_scratch(rows, total_rows)?;
+        let res = (|| -> Result<(Option<i32>, DeviceDenoise), DeviceError> {
+            let mut out = DeviceDenoise::default();
+            let has_selfcond = x_sc.is_some() && self.selfcond_linear.is_some();
+            let need_argmax = need == DeviceDenoiseNeed::Argmax;
+            let disable_time = self.config.replaid_disable_time_conditioning;
+            let disable_prior = self.config.replaid_disable_output_prior;
+            let vocab_stride = self.diffusion_head.rows;
+
+            self.model
+                .upload_token_embeddings_prefix(&ids, &mut batch)?;
+            let prior_coef = upload_denoise_inputs(
+                &self.model.cuda,
+                &mut ss,
+                z,
+                ed,
+                gamma,
+                x_sc,
+                self.selfcond_linear.is_some(),
+                disable_time,
+                disable_prior,
+                false,
+            )?;
+
+            batch.gemm.reuse = Default::default();
+            let mut denoise_x = batch.x.view(commit_len * hidden, total_rows * hidden)?;
+            stage_sigma_conditioning(
+                &self.model,
+                &mut batch,
+                &mut ss,
+                &mut denoise_x,
+                &self.input_linear,
+                &self.gamma_linear,
+                self.selfcond_linear.as_ref(),
+                rows,
+                total_rows,
+                hidden,
+                run_guided,
+                disable_time,
+                has_selfcond,
+                false,
+                &mut out,
+            )?;
+
+            self.model.run_staged_commit_and_bidirectional_block(
+                &mut batch, commit_len, pos, rows, run_guided,
+            )?;
+
+            let ar_id = if want_ar {
+                Some(self.ar_argmax_last_row(&batch, commit_len)?)
+            } else {
+                None
+            };
+
+            let denoise_x = batch.x.view(commit_len * hidden, total_rows * hidden)?;
+            finish_denoise_readout(
+                &self.model,
+                &mut batch,
+                &mut ss,
+                &denoise_x,
+                &self.diffusion_head,
+                &self.e,
+                rows,
+                total_rows,
+                hidden,
+                vocab,
+                vocab_stride,
+                ed,
+                run_guided,
+                disable_prior,
+                need_argmax,
+                prior_coef,
+                false,
+                &mut out,
+            )?;
+
+            download_denoise_output(
+                &self.model.cuda,
+                &ss,
+                rows,
+                total_rows,
+                ed,
+                vocab,
+                vocab_stride,
+                guidance,
+                run_guided,
+                need,
+                &mut out,
+            )?;
+            Ok((ar_id, out))
         })();
         self.put_batch(cap, batch);
         self.sigma_scratch = Some(ss);
@@ -1342,21 +1704,59 @@ impl SigmaBackend for DeviceSigma {
         guidance: f64,
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError> {
-        let device_need = match need {
-            DenoiseNeed::Mean => DeviceDenoiseNeed::Mean,
-            DenoiseNeed::Argmax => DeviceDenoiseNeed::Argmax,
-            DenoiseNeed::ReadoutLogits | DenoiseNeed::Logits => DeviceDenoiseNeed::Logits,
-        };
-        let out = DeviceSigma::denoise_step(self, z, rows, gamma, x_sc, guidance, device_need)
-            .map_err(device_to_forward_error)?;
-        Ok(Denoise {
-            logits: out.logits,
-            argmax: out.argmax,
-            x_cond: out.x_cond,
-            x_guided: out.x_guided,
-            nfe: out.nfe,
-            h: out.h,
-            hidden: out.hidden,
-        })
+        let out =
+            DeviceSigma::denoise_step(self, z, rows, gamma, x_sc, guidance, map_denoise_need(need))
+                .map_err(device_to_forward_error)?;
+        Ok(to_engine_denoise(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_step_with_commit(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        let out = DeviceSigma::denoise_step_with_commit(
+            self,
+            commit_tokens,
+            z,
+            rows,
+            gamma,
+            x_sc,
+            guidance,
+            map_denoise_need(need),
+        )
+        .map_err(device_to_forward_error)?;
+        Ok(to_engine_denoise(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_step_with_commit_ar(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<(i32, Denoise), ForwardError> {
+        let (ar, out) = DeviceSigma::denoise_step_with_commit_ar(
+            self,
+            commit_tokens,
+            z,
+            rows,
+            gamma,
+            x_sc,
+            guidance,
+            map_denoise_need(need),
+        )
+        .map_err(device_to_forward_error)?;
+        Ok((ar, to_engine_denoise(out)))
     }
 }
