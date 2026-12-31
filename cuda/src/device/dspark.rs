@@ -2032,13 +2032,22 @@ impl DeviceSidecarDrafter for DeviceDSpark {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "full-parity")]
     use std::path::PathBuf;
 
-    use mantle_engine::dspark::{DSparkDraft, load_draft, parse_dspark_config};
+    use mantle_engine::dspark::parse_dspark_config;
+    #[cfg(feature = "full-parity")]
+    use mantle_engine::dspark::{DSparkDraft, load_draft};
+    #[cfg(feature = "full-parity")]
     use mantle_engine::kv::KvDtype;
+    #[cfg(feature = "full-parity")]
     use mantle_engine::loader::{LoadOptions, load_model};
-    use mantle_engine::model::{Mat, ModelFile};
-    use mantle_engine::runtime::{HiddenTaps, LoadedVec};
+    use mantle_engine::model::Mat;
+    #[cfg(feature = "full-parity")]
+    use mantle_engine::model::ModelFile;
+    #[cfg(feature = "full-parity")]
+    use mantle_engine::runtime::HiddenTaps;
+    use mantle_engine::runtime::LoadedVec;
     use mcf::DType as ModelDType;
 
     use super::*;
@@ -2363,6 +2372,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn minicpm5_dspark_matches_cpu_reference_greedy_draft_tokens() {
         let _gpu_guard = mantle_testkit::gpu_lock();
@@ -2911,6 +2921,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-parity")]
     #[test]
     fn minicpm5_dspark_zero_draft_falls_back_to_single_token_forward() {
         let _gpu_guard = mantle_testkit::gpu_lock();
