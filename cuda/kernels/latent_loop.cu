@@ -43,12 +43,15 @@ __global__ void concat_3_rows_f32_kernel(
     }
 }
 
-// Register-resident Gated DeltaProduct (GDP) recurrence specialized for
-// head_key_dim=64, head_value_dim=32. Two warps (64 threads) per value head
-// hold the full 64x32 state in registers across all timesteps and Householder
-// steps. `qkv_order == 0` expects `[v_0..v_{M-1}, k_0..k_{M-1}, q]` (Vkq);
+// Register-resident Gated DeltaProduct (GDP) recurrence tiled across value
+// columns (`blockIdx.y`). Each block holds one `[HKD, 32]` tile of `state_h`
+// in registers across all timesteps and Householder steps, with each warp
+// owning `HKD / WARPS` key rows and each lane owning one value column.
+// `qkv_order == 0` expects `[v_0..v_{M-1}, k_0..k_{M-1}, q]` (Vkq);
 // `qkv_order != 0` expects `[q, k_0..k_{M-1}, v_0..v_{M-1}]` (Qkv).
-__global__ void gdp_recurrent_fast_64x32_f32_kernel(
+template <int HKD, int WARPS, int MIN_BLOCKS = (WARPS >= 8) ? 4 : 8>
+__launch_bounds__(WARPS * 32, MIN_BLOCKS)
+__global__ void gdp_recurrent_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
     const float* __restrict__ a_log,
@@ -60,12 +63,16 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
     float l2_eps,
     float decay_lower_bound,
     int n,
+    int head_value_dim,
     int n_value_heads,
     int n_key_heads,
     int n_householder,
     int qkv_order,
     int head_major
 ) {
+    static_assert(HKD % WARPS == 0, "HKD must be divisible by WARPS");
+    static_assert(HKD / WARPS <= 32, "K_PER_WARP must fit in one warp");
+
     const int hv = (int)blockIdx.x;
     if (hv >= n_value_heads || n <= 0) return;
     const int group_size = n_value_heads / n_key_heads;
@@ -74,89 +81,103 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int k_start = warp * 32;
+    const int v_idx = (int)blockIdx.y * 32 + lane;
+    const bool valid_v = v_idx < head_value_dim;
 
-    const int key_dim = n_key_heads * 64;
-    const int value_dim = n_value_heads * 32;
+    constexpr int K_PER_WARP = HKD / WARPS;
+    const int k_start = warp * K_PER_WARP;
+
+    const int key_dim = n_key_heads * HKD;
+    const int value_dim = n_value_heads * head_value_dim;
     const int conv_dim = n_householder * value_dim + (n_householder + 1) * key_dim;
     const size_t v_base = qkv_order ? (size_t)(n_householder + 1) * (size_t)key_dim : 0;
     const size_t k_base = qkv_order ? (size_t)key_dim : (size_t)n_householder * (size_t)value_dim;
     const size_t q_base = qkv_order ? 0 : k_base + (size_t)n_householder * (size_t)key_dim;
 
-    float* state_h = state + (size_t)hv * (64 * 32);
+    const size_t stride = (size_t)head_value_dim;
+    const size_t kv_size = (size_t)HKD * stride;
+    float* state_h = state + (size_t)hv * kv_size;
+    const size_t base_off = (size_t)k_start * stride + (size_t)v_idx;
+
     const float a = a_log[hv];
     const float dt_b = dt_bias[hv];
 
-    __shared__ float k_sh[64];
-    __shared__ float q_sh[64];
-    __shared__ float red_norm[2];
-    __shared__ float red_vec[2][32];
-    __shared__ float s_scalars[2];
+    __shared__ float red_norm[WARPS];
+    __shared__ float red_vec[WARPS][32];
 
-    float s[32];
+    float s[K_PER_WARP];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        s[i] = state_h[(size_t)(k_start + i) * 32 + (size_t)lane];
+    for (int i = 0; i < K_PER_WARP; ++i) {
+        s[i] = valid_v ? state_h[base_off + (size_t)i * stride] : 0.0f;
     }
 
     for (int t = 0; t < n; ++t) {
         const float* row = conv_out + (size_t)t * (size_t)conv_dim;
-        if (tid == 0) {
+        float dec = 0.0f;
+        if (lane == 0) {
             const float da = a_in[(size_t)t * (size_t)n_value_heads + (size_t)hv] + dt_b;
             const float log_dec = fmaxf(-expf(a) * ll_softplus(da), decay_lower_bound);
-            s_scalars[0] = expf(log_dec);
+            dec = expf(log_dec);
         }
-        __syncthreads();
-        const float dec = s_scalars[0];
+        dec = __shfl_sync(0xffffffffu, dec, 0);
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < K_PER_WARP; ++i) {
             s[i] *= dec;
         }
 
         for (int h = 0; h < n_householder; ++h) {
             const int ki = head_major ? (hk * n_householder + h) : (h * n_key_heads + hk);
             const int vi = head_major ? (hv * n_householder + h) : (h * n_value_heads + hv);
-            const float* k_h = row + k_base + (size_t)ki * 64;
-            const float kv = k_h[tid];
+            const float* k_h = row + k_base + (size_t)ki * HKD;
+            const float kv = (lane < K_PER_WARP) ? k_h[k_start + lane] : 0.0f;
             float k_sq = kv * kv;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 k_sq += __shfl_xor_sync(0xffffffffu, k_sq, off);
             }
+            float bet = 0.0f;
             if (lane == 0) {
                 red_norm[warp] = k_sq;
-            }
-            if (tid == 0) {
                 const size_t b_idx =
                     (size_t)t * (size_t)n_householder * (size_t)n_value_heads + (size_t)vi;
-                s_scalars[1] = ll_sigmoid(b_in[b_idx]);
+                bet = ll_sigmoid(b_in[b_idx]);
             }
+            bet = __shfl_sync(0xffffffffu, bet, 0);
             __syncthreads();
-            const float inv_k = rsqrtf(red_norm[0] + red_norm[1] + l2_eps);
-            k_sh[tid] = kv * inv_k;
-            const float bet = s_scalars[1];
-            __syncthreads();
+
+            float total_k_sq = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                total_k_sq += red_norm[w];
+            }
+            const float k_norm_lane = kv * rsqrtf(total_k_sq + l2_eps);
 
             float kv_mem = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                kv_mem += s[i] * k_sh[k_start + i];
+            for (int i = 0; i < K_PER_WARP; ++i) {
+                const float k_val = __shfl_sync(0xffffffffu, k_norm_lane, i);
+                kv_mem += s[i] * k_val;
             }
             red_vec[warp][lane] = kv_mem;
             __syncthreads();
 
-            const float total_kv = red_vec[0][lane] + red_vec[1][lane];
-            const float* v_h = row + v_base + (size_t)vi * 32;
-            const float delta = bet * (v_h[lane] - total_kv);
+            float total_kv = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                s[i] += k_sh[k_start + i] * delta;
+            for (int w = 0; w < WARPS; ++w) {
+                total_kv += red_vec[w][lane];
             }
-            __syncthreads();
+            const float* v_h = row + v_base + (size_t)vi * stride;
+            const float v_val = valid_v ? v_h[v_idx] : 0.0f;
+            const float delta = bet * (v_val - total_kv);
+#pragma unroll
+            for (int i = 0; i < K_PER_WARP; ++i) {
+                const float k_val = __shfl_sync(0xffffffffu, k_norm_lane, i);
+                s[i] += k_val * delta;
+            }
         }
 
-        const float* q_t = row + q_base + (size_t)hk * 64;
-        const float qv = q_t[tid];
+        const float* q_t = row + q_base + (size_t)hk * HKD;
+        const float qv = (lane < K_PER_WARP) ? q_t[k_start + lane] : 0.0f;
         float q_sq = qv * qv;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -166,28 +187,39 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
             red_norm[warp] = q_sq;
         }
         __syncthreads();
-        const float inv_q = rsqrtf(red_norm[0] + red_norm[1] + l2_eps);
-        q_sh[tid] = qv * inv_q;
-        __syncthreads();
+
+        float total_q_sq = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            total_q_sq += red_norm[w];
+        }
+        const float q_norm_lane = qv * rsqrtf(total_q_sq + l2_eps);
 
         float sum = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            sum += s[i] * q_sh[k_start + i];
+        for (int i = 0; i < K_PER_WARP; ++i) {
+            const float q_val = __shfl_sync(0xffffffffu, q_norm_lane, i);
+            sum += s[i] * q_val;
         }
         red_vec[warp][lane] = sum;
         __syncthreads();
 
-        if (warp == 0) {
-            float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * 32;
-            out_t[lane] = (red_vec[0][lane] + red_vec[1][lane]) * scale;
+        if (warp == 0 && valid_v) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                total += red_vec[w][lane];
+            }
+            float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * stride;
+            out_t[v_idx] = total * scale;
         }
-        __syncthreads();
     }
 
+    if (valid_v) {
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        state_h[(size_t)(k_start + i) * 32 + (size_t)lane] = s[i];
+        for (int i = 0; i < K_PER_WARP; ++i) {
+            state_h[base_off + (size_t)i * stride] = s[i];
+        }
     }
 }
 
@@ -674,10 +706,24 @@ int mantleCudaGdpRecurrentF32(
         || n_key_heads <= 0 || n_householder <= 0 || (n_value_heads % n_key_heads) != 0) {
         return cudaErrorInvalidValue;
     }
-    if (head_key_dim == 64 && head_value_dim == 32) {
-        gdp_recurrent_fast_64x32_f32_kernel<<<n_value_heads, 64, 0, stream>>>(
-            state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, decay_lower_bound, n,
-            n_value_heads, n_key_heads, n_householder, qkv_order, head_major);
+    if (head_key_dim == 32 || head_key_dim == 64 || head_key_dim == 128) {
+        dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
+        if (head_key_dim == 32) {
+            gdp_recurrent_col_kernel<32, 2><<<grid, 64, 0, stream>>>(
+                state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps,
+                decay_lower_bound, n, head_value_dim, n_value_heads, n_key_heads,
+                n_householder, qkv_order, head_major);
+        } else if (head_key_dim == 64) {
+            gdp_recurrent_col_kernel<64, 4><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps,
+                decay_lower_bound, n, head_value_dim, n_value_heads, n_key_heads,
+                n_householder, qkv_order, head_major);
+        } else {
+            gdp_recurrent_col_kernel<128, 8><<<grid, 256, 0, stream>>>(
+                state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps,
+                decay_lower_bound, n, head_value_dim, n_value_heads, n_key_heads,
+                n_householder, qkv_order, head_major);
+        }
         return cudaGetLastError();
     }
     int block = 128;

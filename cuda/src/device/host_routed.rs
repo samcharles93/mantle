@@ -594,6 +594,119 @@ fn pool_table_mats(moe: &MoELayer, hidden: usize) -> Result<PoolTableMats<'_>, D
     }
 }
 
+/// Attempts to stage and execute non-zero stacked routed experts on the GPU
+/// via `cold_stage`, returning `Ok(true)` if the GPU kernel wrote (or
+/// accumulated) their outputs into `proj`.
+#[allow(clippy::too_many_arguments)]
+fn try_run_cold_stage_stacked(
+    cuda: &Cuda,
+    block: &MoELayer,
+    hidden: usize,
+    top_k: usize,
+    indices: &[usize],
+    weights: &[f32],
+    norm: &DeviceBuffer,
+    proj: &mut DeviceBuffer,
+    accumulate: bool,
+    pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    cold_stage: Option<&mut ColdExpertStageSlot>,
+    pool_scratch: Option<&mut TableRoutedScratch>,
+    lazy_scratch: Option<&mut Option<TableRoutedScratch>>,
+) -> Result<bool, DeviceError> {
+    let Some(slot) = cold_stage else {
+        return Ok(false);
+    };
+    if !slot.enabled || slot.failed {
+        return Ok(false);
+    }
+    let Ok(PoolTableMats::Stacked {
+        gate_up: gu_mat,
+        down: dn_mat,
+        experts: stacked_experts,
+        width,
+        layout,
+    }) = pool_table_mats(block, hidden)
+    else {
+        return Ok(false);
+    };
+    let mut cold_ids = [0usize; MAX_ROUTED_TOP_K];
+    let mut cold_ws = [0.0f32; MAX_ROUTED_TOP_K];
+    let mut cold_len = 0usize;
+    for s in 0..top_k {
+        if weights[s] != 0.0 && cold_len < MAX_ROUTED_TOP_K {
+            cold_ids[cold_len] = indices[s];
+            cold_ws[cold_len] = weights[s];
+            cold_len += 1;
+        }
+    }
+    if cold_len == 0 || top_k > stacked_experts {
+        return Ok(false);
+    }
+    let need_new = slot.stage.as_ref().is_none_or(|st| {
+        !st.matches_stacked(
+            gu_mat,
+            dn_mat,
+            stacked_experts,
+            width,
+            hidden,
+            layout,
+            top_k,
+        )
+    });
+    if need_new {
+        match crate::moe::TableColdExpertStage::new_stacked(
+            cuda,
+            gu_mat,
+            dn_mat,
+            stacked_experts,
+            width,
+            hidden,
+            layout,
+            top_k,
+        ) {
+            Ok(st) => slot.stage = Some(st),
+            Err(_) => {
+                slot.failed = true;
+                slot.stage = None;
+            }
+        }
+    }
+    let Some(st) = slot.stage.as_mut() else {
+        return Ok(false);
+    };
+    let scratch = if let Some(scratch) = pool_scratch {
+        scratch
+    } else if let Some(slot_scratch) = lazy_scratch {
+        if slot_scratch.is_none() {
+            *slot_scratch = Some(TableRoutedScratch::new(
+                cuda,
+                stacked_experts,
+                top_k,
+                width,
+                hidden,
+            )?);
+        }
+        slot_scratch.as_mut().expect("cold_scratch initialized")
+    } else {
+        return Ok(false);
+    };
+    st.run_cold_stacked(
+        cuda,
+        gu_mat,
+        dn_mat,
+        &cold_ids[..cold_len],
+        &cold_ws[..cold_len],
+        top_k,
+        norm,
+        routed_activation(block.activation),
+        scratch,
+        proj,
+        accumulate,
+        pre_quant,
+    )?;
+    Ok(true)
+}
+
 /// Whether a host-routed layer can stream its experts through a device pool.
 /// Layers with a shared expert are eligible once the shared expert is resident
 /// on the device so the GPU stream can accumulate routed outputs onto it.
@@ -690,6 +803,9 @@ pub(super) struct HostRoutedFfn {
     pub(super) gpu_router: Option<DeviceHostRouter>,
     pub(super) gpu_shared: Option<DeviceSharedFfn>,
     pub(super) pool: Option<HostExpertPool>,
+    /// Lazily allocated scratch for running stacked cold experts on the GPU
+    /// when `pool` is absent (unpooled host-routed layers).
+    pub(super) cold_scratch: Option<TableRoutedScratch>,
     pub(super) pinned_experts: Option<PinnedStackedExperts>,
     /// Rates a streamed batch splits its experts between the CPU and the
     /// shared arena when experts are unpinned.
@@ -788,6 +904,7 @@ impl HostRoutedFfn {
             gpu_router,
             gpu_shared,
             pool,
+            cold_scratch: None,
             pinned_experts,
             split_rates: SplitRates::for_current_host(),
             pinned_split_rates: SplitRates::for_current_host_pinned(),
@@ -894,6 +1011,10 @@ impl HostRoutedFfn {
                 .as_ref()
                 .map_or(0, DeviceSharedFfn::aux_byte_len)
             + self.pool.as_ref().map_or(0, HostExpertPool::byte_len)
+            + self
+                .cold_scratch
+                .as_ref()
+                .map_or(0, TableRoutedScratch::byte_len)
             + self.routed_out.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
@@ -1001,57 +1122,79 @@ impl HostRoutedFfn {
                 }
             }
         }
-        let mut scratch = MoeScratch {
-            logits: &mut self.logits,
-            indices: &mut self.indices,
-            weights: &mut self.weights,
-            out: self.pinned_out.as_mut_slice(),
-            gate_up: &mut self.gate_up,
-            act: &mut self.act,
-            expert_out: &mut self.expert_out,
-            up: &mut self.up,
-            gate: &mut self.gate,
-        };
-        let x = &pinned_in[..self.hidden];
-        let res = if let Some(q8) = &self.q8_capture {
-            q8.run(cuda, &self.block, x, scratch.out)
-        } else if routed_on_gpu {
-            moe_block_prerouted(
+        let ran_cold_on_gpu = if self.q8_capture.is_none() && routed_on_gpu {
+            let top_k = self.block.top_k;
+            try_run_cold_stage_stacked(
+                cuda,
                 &self.block,
                 self.hidden,
-                x,
-                &mut self.quant_q16,
-                &mut self.quant_scales,
-                &mut scratch,
-            )
+                top_k,
+                &self.indices,
+                &self.weights,
+                norm,
+                proj,
+                has_gpu_shared,
+                pre_quant,
+                cold_stage,
+                None,
+                Some(&mut self.cold_scratch),
+            )?
         } else {
-            moe_block(
-                &self.block,
-                self.hidden,
-                x,
-                &mut self.quant_q16,
-                &mut self.quant_scales,
-                &mut scratch,
-            )
+            false
         };
-        res.map_err(|error| DeviceError::Shape {
-            tensor: "host routed FFN".to_string(),
-            message: error.to_string(),
-        })?;
-        let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
-        if has_gpu_shared {
-            let routed_out = self
-                .routed_out
-                .as_ref()
-                .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
-            routed_out.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
-            self.h2d_event.record(cuda)?;
-            self.h2d_pending = true;
-            add_vectors_n(cuda, proj, routed_out, self.hidden)?;
-        } else {
-            proj.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
-            self.h2d_event.record(cuda)?;
-            self.h2d_pending = true;
+        if !ran_cold_on_gpu {
+            let mut scratch = MoeScratch {
+                logits: &mut self.logits,
+                indices: &mut self.indices,
+                weights: &mut self.weights,
+                out: self.pinned_out.as_mut_slice(),
+                gate_up: &mut self.gate_up,
+                act: &mut self.act,
+                expert_out: &mut self.expert_out,
+                up: &mut self.up,
+                gate: &mut self.gate,
+            };
+            let x = &pinned_in[..self.hidden];
+            let res = if let Some(q8) = &self.q8_capture {
+                q8.run(cuda, &self.block, x, scratch.out)
+            } else if routed_on_gpu {
+                moe_block_prerouted(
+                    &self.block,
+                    self.hidden,
+                    x,
+                    &mut self.quant_q16,
+                    &mut self.quant_scales,
+                    &mut scratch,
+                )
+            } else {
+                moe_block(
+                    &self.block,
+                    self.hidden,
+                    x,
+                    &mut self.quant_q16,
+                    &mut self.quant_scales,
+                    &mut scratch,
+                )
+            };
+            res.map_err(|error| DeviceError::Shape {
+                tensor: "host routed FFN".to_string(),
+                message: error.to_string(),
+            })?;
+            let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
+            if has_gpu_shared {
+                let routed_out = self
+                    .routed_out
+                    .as_ref()
+                    .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
+                routed_out.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
+                self.h2d_event.record(cuda)?;
+                self.h2d_pending = true;
+                add_vectors_n(cuda, proj, routed_out, self.hidden)?;
+            } else {
+                proj.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
+                self.h2d_event.record(cuda)?;
+                self.h2d_pending = true;
+            }
         }
         Ok(())
     }
@@ -1184,78 +1327,25 @@ impl HostRoutedFfn {
         }
         pool.last_had_cpu = any_cpu;
         let has_gpu_partial = run_gpu || has_gpu_shared;
-        let mut ran_cold_on_gpu = false;
-        if any_cpu
-            && let Some(slot) = cold_stage
-            && slot.enabled
-            && !slot.failed
-            && let Ok(PoolTableMats::Stacked {
-                gate_up: gu_mat,
-                down: dn_mat,
-                experts: stacked_experts,
-                width,
-                layout,
-            }) = pool_table_mats(block, hidden)
-        {
-            let mut cold_ids = [0usize; MAX_ROUTED_TOP_K];
-            let mut cold_ws = [0.0f32; MAX_ROUTED_TOP_K];
-            let mut cold_len = 0usize;
-            for s in 0..top_k {
-                if weights[s] != 0.0 && cold_len < MAX_ROUTED_TOP_K {
-                    cold_ids[cold_len] = indices[s];
-                    cold_ws[cold_len] = weights[s];
-                    cold_len += 1;
-                }
-            }
-            if cold_len > 0 && top_k <= stacked_experts {
-                let need_new = slot.stage.as_ref().is_none_or(|st| {
-                    !st.matches_stacked(
-                        gu_mat,
-                        dn_mat,
-                        stacked_experts,
-                        width,
-                        hidden,
-                        layout,
-                        top_k,
-                    )
-                });
-                if need_new {
-                    match crate::moe::TableColdExpertStage::new_stacked(
-                        cuda,
-                        gu_mat,
-                        dn_mat,
-                        stacked_experts,
-                        width,
-                        hidden,
-                        layout,
-                        top_k,
-                    ) {
-                        Ok(st) => slot.stage = Some(st),
-                        Err(_) => {
-                            slot.failed = true;
-                            slot.stage = None;
-                        }
-                    }
-                }
-                if let Some(st) = slot.stage.as_mut() {
-                    st.run_cold_stacked(
-                        cuda,
-                        gu_mat,
-                        dn_mat,
-                        &cold_ids[..cold_len],
-                        &cold_ws[..cold_len],
-                        top_k,
-                        norm,
-                        routed_activation(block.activation),
-                        &mut pool.scratch,
-                        proj,
-                        has_gpu_partial,
-                        pre_quant,
-                    )?;
-                    ran_cold_on_gpu = true;
-                }
-            }
-        }
+        let ran_cold_on_gpu = if any_cpu {
+            try_run_cold_stage_stacked(
+                cuda,
+                block,
+                hidden,
+                top_k,
+                indices,
+                weights,
+                norm,
+                proj,
+                has_gpu_partial,
+                pre_quant,
+                cold_stage,
+                Some(&mut pool.scratch),
+                None,
+            )?
+        } else {
+            false
+        };
         let run_cpu = !ran_cold_on_gpu && (!has_gpu_partial || any_cpu);
         if run_cpu {
             let mut scratch = MoeScratch {

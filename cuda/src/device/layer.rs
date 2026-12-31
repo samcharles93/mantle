@@ -8,6 +8,49 @@ use std::time::Instant;
 const MAX_HOST_DENSE_DECODE_STRIDE: usize = 8;
 /// Default number of prefetched layers sampled before locking in the stride.
 const HOST_DENSE_CALIB_SAMPLES: usize = 2;
+/// Free VRAM cushion reserved during single-token hybrid decode prefetch.
+/// Decode needs no prefill scratch, so 32 MiB keeps tight-VRAM models active
+/// while guarding against allocator fragmentation.
+const DECODE_PREFETCH_HEADROOM: usize = 32 * 1024 * 1024;
+
+fn desired_decode_slots(free_bytes: usize, max_device_bytes: usize) -> usize {
+    if free_bytes
+        >= max_device_bytes
+            .saturating_mul(2)
+            .saturating_add(DECODE_PREFETCH_HEADROOM)
+    {
+        2
+    } else if free_bytes >= max_device_bytes.saturating_add(DECODE_PREFETCH_HEADROOM) {
+        1
+    } else {
+        0
+    }
+}
+
+fn allocate_decode_slots(
+    cuda: &Cuda,
+    free_bytes: usize,
+    max_device_bytes: usize,
+    spec_refs: &[&StagedWeightSpec<'_>],
+) -> Vec<StagedWeightSlot> {
+    let desired = desired_decode_slots(free_bytes, max_device_bytes);
+    if desired == 0 {
+        return Vec::new();
+    }
+    let mut slots = Vec::with_capacity(desired);
+    let mut slot0 = StagedWeightSlot::default();
+    if slot0.preallocate_for_specs(cuda, spec_refs).is_err() {
+        return Vec::new();
+    }
+    slots.push(slot0);
+    if desired == 2 {
+        let mut slot1 = StagedWeightSlot::default();
+        if slot1.preallocate_for_specs(cuda, spec_refs).is_ok() {
+            slots.push(slot1);
+        }
+    }
+    slots
+}
 
 /// Contiguous range `[start, end)` of transformer layers assigned to one
 /// pipeline stage out of `total_layers`.
@@ -270,6 +313,7 @@ impl Drop for TimingEventPair {
 struct InFlightUp {
     layer_idx: usize,
     ev: usize,
+    slot_idx: usize,
     resident: Resident,
     timed: bool,
     cpu_stage_ms: f64,
@@ -292,14 +336,15 @@ fn find_next_eligible_host_dense(
         .nth(skip)
 }
 
-/// Reusable single-slot PCIe prefetch state for hybrid GPU-`up` / CPU-`gate+down`
-/// evaluation of `HostDenseFfn` layers during single-token decode.
+/// Reusable single- or double-buffered PCIe prefetch state for hybrid GPU-`up`
+/// / CPU-`gate+down` evaluation of `HostDenseFfn` layers during single-token
+/// decode.
 pub(super) struct HostDenseDecodePrefetch {
     in_flight: Option<InFlightUp>,
-    slot: StagedWeightSlot,
+    slots: Vec<StagedWeightSlot>,
     pinned_ups: Vec<Option<PinnedStagedWeight>>,
     pinning_exhausted: bool,
-    pinned_stage: Option<PinnedByteBuffer>,
+    pinned_stages: [Option<PinnedByteBuffer>; 2],
     pinned_up: PinnedBuffer,
     max_device_bytes: usize,
     stride: usize,
@@ -345,9 +390,10 @@ impl HostDenseDecodePrefetch {
         if max_device_bytes == 0 || max_width == 0 {
             return None;
         }
-        let needed = max_device_bytes.saturating_add(PREFILL_WORKSPACE_HEADROOM);
         let (free, _) = cuda.mem_info().ok()?;
-        if free < needed {
+        let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
+        let slots = allocate_decode_slots(cuda, free, max_device_bytes, &spec_refs);
+        if slots.is_empty() {
             return None;
         }
         let copy_stream = CopyStream::new().ok()?;
@@ -362,9 +408,6 @@ impl HostDenseDecodePrefetch {
         } else {
             None
         };
-        let mut slot = StagedWeightSlot::default();
-        let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
-        slot.preallocate_for_specs(cuda, &spec_refs).ok()?;
         let calib_target = if specs.len() <= 1 {
             1
         } else {
@@ -372,10 +415,10 @@ impl HostDenseDecodePrefetch {
         };
         Some(Self {
             in_flight: None,
-            slot,
+            slots,
             pinned_ups: (0..layers.len()).map(|_| None).collect(),
             pinning_exhausted: !allow_pinning,
-            pinned_stage: None,
+            pinned_stages: [None, None],
             pinned_up,
             max_device_bytes,
             stride: forced_stride.unwrap_or(1),
@@ -396,6 +439,31 @@ impl HostDenseDecodePrefetch {
             next_ev: 0,
             copy_stream,
         })
+    }
+
+    fn has_allocated_slots(&self) -> bool {
+        !self.slots.is_empty() && self.slots.iter().all(StagedWeightSlot::is_allocated)
+    }
+
+    fn sync_compute_for_slot(&mut self, slot_idx: usize) -> Result<(), CudaError> {
+        let num_slots = self.slots.len().max(1);
+        for c in 0..2 {
+            if self.compute_pending[c] && c % num_slots == slot_idx {
+                self.compute_done[c].synchronize()?;
+                self.compute_pending[c] = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_compute_for_slot_on_copy_stream(&mut self, slot_idx: usize) -> Result<(), CudaError> {
+        let num_slots = self.slots.len().max(1);
+        for c in 0..2 {
+            if self.compute_pending[c] && c % num_slots == slot_idx {
+                self.compute_done[c].wait_on(self.copy_stream.raw)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn drain(&mut self) {
@@ -439,33 +507,34 @@ impl HostDenseDecodePrefetch {
 
     /// Fast-path prefetch queued immediately after layer `L`'s GPU `up` launch
     /// while `L` is still executing on `cuda.stream`. Succeeds only when
-    /// `pinned_ups[layer_idx]` is already populated and fits `self.slot` with
-    /// zero reallocation or CPU copy.
-    fn try_prefetch_pinned_after_compute(
-        &mut self,
-        layer_idx: usize,
-        prev_ev: usize,
-    ) -> Result<bool, CudaError> {
-        let Some(pw) = self.pinned_ups.get(layer_idx).and_then(Option::as_ref) else {
-            return Ok(false);
-        };
-        if !self.slot.fits_pinned(pw) {
+    /// `pinned_ups[layer_idx]` is already populated and fits the target slot
+    /// with zero reallocation or CPU copy.
+    fn try_prefetch_pinned_after_compute(&mut self, layer_idx: usize) -> Result<bool, CudaError> {
+        if self.slots.is_empty() {
             return Ok(false);
         }
         let ev = self.next_ev;
+        let slot_idx = ev % self.slots.len();
+        let fits = self
+            .pinned_ups
+            .get(layer_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|pw| self.slots[slot_idx].fits_pinned(pw));
+        if !fits {
+            return Ok(false);
+        }
         self.next_ev ^= 1;
         if self.h2d_pending[ev] {
             self.h2d_done[ev].synchronize()?;
             self.h2d_pending[ev] = false;
         }
-        if self.compute_pending[prev_ev] {
-            self.compute_done[prev_ev].wait_on(self.copy_stream.raw)?;
-        }
+        self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
+        let pw = self.pinned_ups[layer_idx].as_ref().expect("checked");
         let timed = !self.calibrated && self.timing.is_some();
         if timed {
             self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
         }
-        let resident = self.slot.upload_from_pinned(&self.copy_stream, pw)?;
+        let resident = self.slots[slot_idx].upload_from_pinned(&self.copy_stream, pw)?;
         if timed {
             self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
         }
@@ -474,6 +543,7 @@ impl HostDenseDecodePrefetch {
         self.in_flight = Some(InFlightUp {
             layer_idx,
             ev,
+            slot_idx,
             resident,
             timed,
             cpu_stage_ms: 0.0,
@@ -481,15 +551,19 @@ impl HostDenseDecodePrefetch {
         Ok(true)
     }
 
-    /// Full prefetch path used at token start (`L0`) or deferred to Step 5
-    /// after `d2h_up_done.synchronize()` when `layer_idx` has not yet been
-    /// pinned or requires resizing `self.slot`.
+    /// Full prefetch path used at token start (`L0`), immediately in Step 3
+    /// when double-buffered (`slots.len() >= 2`), or deferred to Step 5 after
+    /// `d2h_up_done.synchronize()` in single-slot mode when `layer_idx` has not
+    /// yet been pinned or requires resizing `slots[slot_idx]`.
     fn prefetch_layer_full(
         &mut self,
         cuda: &Cuda,
         layer_idx: usize,
         host: &HostDenseFfn,
     ) -> Result<bool, CudaError> {
+        if self.slots.is_empty() {
+            return Ok(false);
+        }
         if self.calibrated && self.timing.is_some() && self.in_flight.is_none() {
             self.timing = None;
         }
@@ -506,26 +580,28 @@ impl HostDenseDecodePrefetch {
             }
         }
         let ev = self.next_ev;
+        let slot_idx = ev % self.slots.len();
         self.next_ev ^= 1;
         if self.h2d_pending[ev] {
             self.h2d_done[ev].synchronize()?;
             self.h2d_pending[ev] = false;
         }
-        if let Some(pw) = self.pinned_ups[layer_idx].as_ref() {
-            if !self.slot.fits_pinned(pw) {
-                for c in 0..2 {
-                    if self.compute_pending[c] {
-                        self.compute_done[c].synchronize()?;
-                        self.compute_pending[c] = false;
-                    }
-                }
-                self.slot.ensure_capacity_pinned(cuda, pw)?;
+        if self.pinned_ups[layer_idx].is_some() {
+            let fits = self.slots[slot_idx]
+                .fits_pinned(self.pinned_ups[layer_idx].as_ref().expect("checked"));
+            if !fits {
+                self.sync_compute_for_slot(slot_idx)?;
+                let pw = self.pinned_ups[layer_idx].as_ref().expect("checked");
+                self.slots[slot_idx].ensure_capacity_pinned(cuda, pw)?;
+            } else {
+                self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
             }
+            let pw = self.pinned_ups[layer_idx].as_ref().expect("checked");
             let timed = !self.calibrated && self.timing.is_some();
             if timed {
                 self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
             }
-            let resident = self.slot.upload_from_pinned(&self.copy_stream, pw)?;
+            let resident = self.slots[slot_idx].upload_from_pinned(&self.copy_stream, pw)?;
             if timed {
                 self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
             }
@@ -534,6 +610,7 @@ impl HostDenseDecodePrefetch {
             self.in_flight = Some(InFlightUp {
                 layer_idx,
                 ev,
+                slot_idx,
                 resident,
                 timed,
                 cpu_stage_ms: 0.0,
@@ -544,31 +621,20 @@ impl HostDenseDecodePrefetch {
         let Some((_, _, _, total_pinned)) = spec.pinned_layout() else {
             return Ok(false);
         };
-        for h in 0..2 {
-            if self.h2d_pending[h] {
-                self.h2d_done[h].synchronize()?;
-                self.h2d_pending[h] = false;
-            }
-        }
-        if self
-            .pinned_stage
+        if self.pinned_stages[ev]
             .as_ref()
             .is_none_or(|buf| buf.len < total_pinned)
         {
-            self.pinned_stage = None;
-            self.pinned_stage = Some(PinnedByteBuffer::alloc(total_pinned)?);
+            self.pinned_stages[ev] = None;
+            self.pinned_stages[ev] = Some(PinnedByteBuffer::alloc(total_pinned)?);
         }
-        if !self.slot.fits(&spec) {
-            for c in 0..2 {
-                if self.compute_pending[c] {
-                    self.compute_done[c].synchronize()?;
-                    self.compute_pending[c] = false;
-                }
-            }
-            self.slot.ensure_capacity(cuda, &spec)?;
+        if !self.slots[slot_idx].fits(&spec) {
+            self.sync_compute_for_slot(slot_idx)?;
+            self.slots[slot_idx].ensure_capacity(cuda, &spec)?;
+        } else {
+            self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
         }
-        let pinned = self
-            .pinned_stage
+        let pinned = self.pinned_stages[ev]
             .as_mut()
             .ok_or_else(|| CudaError::invalid("prefetch_layer_full", "missing pinned stage"))?;
         let t_stage = (!self.calibrated).then(Instant::now);
@@ -578,9 +644,8 @@ impl HostDenseDecodePrefetch {
         if timed {
             self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
         }
-        let resident = self
-            .slot
-            .upload_from_pinned_stage(&self.copy_stream, pinned, &spec)?;
+        let resident =
+            self.slots[slot_idx].upload_from_pinned_stage(&self.copy_stream, pinned, &spec)?;
         if timed {
             self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
         }
@@ -589,6 +654,7 @@ impl HostDenseDecodePrefetch {
         self.in_flight = Some(InFlightUp {
             layer_idx,
             ev,
+            slot_idx,
             resident,
             timed,
             cpu_stage_ms,
@@ -644,16 +710,11 @@ impl HostDenseDecodePrefetchState {
         if prefetch.pinned_ups.len() < layers.len() {
             prefetch.pinned_ups.resize_with(layers.len(), || None);
         }
-        if !prefetch.slot.is_allocated() {
-            let needed = prefetch
-                .max_device_bytes
-                .saturating_add(PREFILL_WORKSPACE_HEADROOM);
+        if !prefetch.has_allocated_slots() {
+            prefetch.slots.clear();
             let Ok((free, _)) = cuda.mem_info() else {
                 return Ok(());
             };
-            if free < needed {
-                return Ok(());
-            }
             let specs: Vec<StagedWeightSpec<'_>> = layers
                 .iter()
                 .filter_map(|layer| match &layer.ffn {
@@ -662,14 +723,11 @@ impl HostDenseDecodePrefetchState {
                 })
                 .collect();
             let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
-            if prefetch
-                .slot
-                .preallocate_for_specs(cuda, &spec_refs)
-                .is_err()
-            {
-                prefetch.slot = StagedWeightSlot::default();
+            let slots = allocate_decode_slots(cuda, free, prefetch.max_device_bytes, &spec_refs);
+            if slots.is_empty() {
                 return Ok(());
             }
+            prefetch.slots = slots;
         }
         if let Some((l0, host)) = layers
             .iter()
@@ -700,15 +758,15 @@ impl HostDenseDecodePrefetchState {
         }
     }
 
-    /// Releases the reusable VRAM staging slot for prefill headroom while
+    /// Releases the reusable VRAM staging slot(s) for prefill headroom while
     /// preserving `pinned_ups`, `copy_stream`, events, and calibrated `stride`.
     pub(super) fn release_device_slot(&mut self) -> bool {
         let Self::Active(prefetch) = self else {
             return false;
         };
-        let had_slot = prefetch.slot.is_allocated();
+        let had_slot = !prefetch.slots.is_empty();
         prefetch.drain();
-        prefetch.slot = StagedWeightSlot::default();
+        prefetch.slots.clear();
         had_slot
     }
 
@@ -1250,6 +1308,7 @@ impl HostDenseFfn {
             .ok_or_else(|| shape("host_dense_decode", "missing in-flight prefetch"))?;
         debug_assert_eq!(in_flight.layer_idx, layer_idx);
         let ev = in_flight.ev;
+        debug_assert_eq!(in_flight.slot_idx, ev % prefetch.slots.len().max(1));
         let hidden = self.hidden;
         let width = self.up.rows();
         let mut bufs = self.bufs.borrow_mut();
@@ -1296,13 +1355,18 @@ impl HostDenseFfn {
         prefetch.d2h_up_done.record(cuda)?;
         prefetch.d2h_up_pending = true;
 
-        // Step 3: Immediately queue `L_next` on `copy_stream` after
-        // `compute_done[ev]` when its pinned copy is ready and fits `slot`;
-        // otherwise defer to Step 5 once `cuda.stream` finishes reading `slot`.
+        // Step 3: Immediately queue `L_next` on `copy_stream`. When double-buffered
+        // (`slots.len() >= 2`), `L_next` stages into the opposite device slot without
+        // waiting on `compute_done[ev]` (using `pinned_stages[next_ev]` if unpinned).
+        // In single-slot mode, queue only a pre-pinned copy behind `compute_done[ev]`;
+        // otherwise defer to Step 5 once `cuda.stream` finishes reading `slots[0]`.
         let next_candidate = find_next_eligible_host_dense(layer_idx, tail, prefetch.stride);
         let deferred_next = match next_candidate {
             Some((l_next, next_host)) => {
-                if prefetch.try_prefetch_pinned_after_compute(l_next, ev)? {
+                if prefetch.slots.len() >= 2 {
+                    let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host)?;
+                    None
+                } else if prefetch.try_prefetch_pinned_after_compute(l_next)? {
                     None
                 } else {
                     Some((l_next, next_host))
@@ -1912,8 +1976,8 @@ mod tests {
         let (saved_stride, saved_pinned_count) = match &state {
             HostDenseDecodePrefetchState::Active(p) => {
                 assert!(
-                    p.slot.is_allocated(),
-                    "slot should be allocated after decode"
+                    p.has_allocated_slots(),
+                    "slot(s) should be allocated after decode"
                 );
                 assert!(p.calibrated, "auto-calibration should complete on token 0");
                 let pinned_count = p.pinned_ups.iter().filter(|entry| entry.is_some()).count();
@@ -1933,7 +1997,7 @@ mod tests {
         );
         match &state {
             HostDenseDecodePrefetchState::Active(p) => {
-                assert!(!p.slot.is_allocated(), "slot must be released");
+                assert!(!p.has_allocated_slots(), "slot(s) must be released");
                 assert!(p.calibrated, "calibration must survive slot release");
                 assert_eq!(p.stride, saved_stride, "stride must survive slot release");
                 assert_eq!(
@@ -1960,7 +2024,7 @@ mod tests {
         );
         match &state {
             HostDenseDecodePrefetchState::Active(p) => {
-                assert!(p.slot.is_allocated(), "slot must reallocate on resume");
+                assert!(p.has_allocated_slots(), "slot(s) must reallocate on resume");
                 assert_eq!(p.stride, saved_stride, "stride must be preserved on resume");
             }
             _ => panic!("expected Active state after resume"),

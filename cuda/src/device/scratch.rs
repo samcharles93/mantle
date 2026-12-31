@@ -2,6 +2,17 @@
 
 use super::*;
 
+fn cold_stage_env_enabled() -> bool {
+    std::env::var("MANTLE_CUDA_COLD_STAGE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "t" | "true" | "on" | "yes" | "y"
+            )
+        })
+}
+
 /// Per-token QSA indexer scoring and Top-K selection scratch.
 pub(super) struct QsaScratch {
     pub(super) qk: DeviceBuffer,
@@ -294,7 +305,7 @@ impl Scratch {
             bf16_act: cuda.alloc_bf16(dims.max_activation())?,
             argmax_idx: cuda.alloc_i32(1)?,
             host_logits: vec![0.0; dims.vocab],
-            cold_stage: ColdExpertStageSlot::new(false),
+            cold_stage: ColdExpertStageSlot::new(cold_stage_env_enabled()),
             host_dense_decode: HostDenseDecodePrefetchState::Uninitialized,
         })
     }

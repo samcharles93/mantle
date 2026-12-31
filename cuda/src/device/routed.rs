@@ -797,7 +797,9 @@ fn resident_separate_scratch_bytes(
 ) -> usize {
     let max_w = hidden.max(width);
     let max_blocks = max_w.div_ceil(32).max(1);
-    (experts + 2 * top_k + 3 * width + hidden) * 4 + max_w * 2 + max_blocks * 32 + max_blocks * 4
+    (experts + 2 * top_k + 3 * width + hidden) * 4
+        + max_w * 2
+        + 2 * (max_blocks * 32 + max_blocks * 4)
 }
 
 fn record_resident_buf(seen: &mut BTreeSet<usize>, total: &mut usize, buf: &DeviceBuffer) {
@@ -932,6 +934,39 @@ pub(super) fn planned_resident_separate_moe_footprint(
     Ok(footprint)
 }
 
+/// `(cols, blocks_per_row)` when an expert's up/gate pair can run as one
+/// fused DP4A group over a non-rht64 quantisation of the activation.
+fn expert_dp4a_pair_spec(mode: Int8Decode, expert: &ResidentExpert) -> Option<(usize, usize)> {
+    if mode != Int8Decode::Fast || expert.gate.cols != expert.up.cols {
+        return None;
+    }
+    let tag = expert.up.layout.tag();
+    let bpr = expert.up.layout.blocks_per_row()?;
+    for w in [&expert.up, &expert.gate] {
+        let supported = w.cached_int8().is_some()
+            || w.raw_k4().is_some()
+            || w.raw_k6().is_some()
+            || w.raw_table().is_some()
+            || w.raw_aq4().is_some();
+        if w.layout.tag() != tag
+            || w.layout.blocks_per_row() != Some(bpr)
+            || w.raw_table().is_some_and(|(_, _, _, f)| f.wants_rht64())
+            || !supported
+        {
+            return None;
+        }
+    }
+    if let Some((_, _, _, _, group, form)) = expert.up.raw_aq4()
+        && !expert
+            .gate
+            .raw_aq4()
+            .is_some_and(|(_, _, _, _, g, f)| g == group && f == form)
+    {
+        return None;
+    }
+    Some((expert.up.cols, bpr))
+}
+
 pub(super) struct ResidentSeparateRoutedFfn {
     pub(super) router: DeviceBuffer,
     pub(super) bias: Option<DeviceBuffer>,
@@ -954,6 +989,10 @@ pub(super) struct ResidentSeparateRoutedFfn {
     pub(super) bf16_act: DeviceBuffer,
     pub(super) x_quant: DeviceBuffer,
     pub(super) x_scale: DeviceBuffer,
+    // Activation quantisation shared by every routed expert in a layer, kept
+    // apart from `x_quant`/`x_scale` which the fused down projection overwrites.
+    in_quant: DeviceBuffer,
+    in_scale: DeviceBuffer,
     host_route: PinnedBuffer,
     route_event: StreamEvent,
 }
@@ -1015,6 +1054,8 @@ impl ResidentSeparateRoutedFfn {
             bf16_act: cuda.alloc_bf16(max_w)?,
             x_quant: cuda.alloc_i8(max_blocks * 32)?,
             x_scale: cuda.alloc_f32(max_blocks)?,
+            in_quant: cuda.alloc_i8(max_blocks * 32)?,
+            in_scale: cuda.alloc_f32(max_blocks)?,
             host_route: PinnedBuffer::new(cuda, 2 * top_k)?,
             route_event: StreamEvent::new(cuda)?,
         })
@@ -1037,7 +1078,9 @@ impl ResidentSeparateRoutedFfn {
             + self.exp_out.byte_len()
             + self.bf16_act.byte_len()
             + self.x_quant.byte_len()
-            + self.x_scale.byte_len();
+            + self.x_scale.byte_len()
+            + self.in_quant.byte_len()
+            + self.in_scale.byte_len();
         self.router.byte_len()
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
             + exp_bytes
@@ -1092,6 +1135,13 @@ impl ResidentSeparateRoutedFfn {
             self.top_k,
         )?;
         self.route_event.record(cuda)?;
+        // The event covers only the route D2H copies, so the shared expert (or
+        // zeroing of `out`) runs on the GPU while the host waits for them.
+        if let Some(shared) = &mut self.shared {
+            shared.run(cuda, blas, mode, input, out, pre_quant)?;
+        } else {
+            crate::zero_f32_async(cuda, out)?;
+        }
         self.route_event.synchronize()?;
 
         let mut selected = [(0usize, 0.0f32); MAX_ROUTED_TOP_K];
@@ -1110,29 +1160,52 @@ impl ResidentSeparateRoutedFfn {
             }
         }
 
-        if let Some(shared) = &mut self.shared {
-            shared.run(cuda, blas, mode, input, out, pre_quant)?;
+        // Every selected expert sees the same activation, so quantise it once
+        // instead of once per expert when the caller supplied no pre-quantised
+        // pair. Experts whose up/gate group needs a different spec (rht64 or a
+        // mixed layout) keep re-quantising through `try_dp4a_group`.
+        let in_quant_spec = if pre_quant.is_none() {
+            selected[..self.top_k]
+                .iter()
+                .find_map(|&(eid, _)| expert_dp4a_pair_spec(mode, &self.experts[eid]))
         } else {
-            crate::zero_f32_async(cuda, out)?;
+            None
+        };
+        if let Some((cols, bpr)) = in_quant_spec {
+            quantise_x(
+                cuda,
+                None,
+                &mut self.in_quant,
+                &mut self.in_scale,
+                input,
+                cols,
+                bpr,
+            )?;
         }
 
         for &(eid, w) in &selected[..self.top_k] {
             let expert = &self.experts[eid];
+            let shared_in_quant = (pre_quant.is_none()
+                && in_quant_spec.is_some()
+                && in_quant_spec == expert_dp4a_pair_spec(mode, expert))
+            .then_some((&self.in_quant, &self.in_scale));
             let up_gate_fused = {
                 let mut pairs = [
                     (&expert.up, &mut self.up_out),
                     (&expert.gate, &mut self.gate_out),
                 ];
-                let spatial_pre_quant = pre_quant.filter(|_| {
-                    !expert
-                        .up
-                        .raw_table()
-                        .is_some_and(|(_, _, _, f)| f.wants_rht64())
-                        && !expert
-                            .gate
+                let spatial_pre_quant = pre_quant
+                    .filter(|_| {
+                        !expert
+                            .up
                             .raw_table()
                             .is_some_and(|(_, _, _, f)| f.wants_rht64())
-                });
+                            && !expert
+                                .gate
+                                .raw_table()
+                                .is_some_and(|(_, _, _, f)| f.wants_rht64())
+                    })
+                    .or(shared_in_quant);
                 if let Some((xq, xs)) = spatial_pre_quant {
                     try_dp4a_group_with(cuda, mode, &mut pairs, xq, xs)?
                 } else {

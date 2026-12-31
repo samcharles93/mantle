@@ -605,8 +605,8 @@ __global__ void deltanet_decode_batch_f32_kernel(
         head_value_dim);
 }
 
-template <int HKD, int WARPS>
-__launch_bounds__(WARPS * 32, 8)
+template <int HKD, int WARPS, int MIN_BLOCKS = (WARPS >= 8) ? 4 : 8>
+__launch_bounds__(WARPS * 32, MIN_BLOCKS)
 __global__ void deltanet_recurrent_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ q,
@@ -1279,14 +1279,23 @@ int mantleCudaDeltaNetRecurrentF32(
     int group_size,
     cudaStream_t stream
 ) {
-    if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
+    if (head_key_dim == 16 || head_key_dim == 32 || head_key_dim == 64
+        || head_key_dim == 96 || head_key_dim == 128) {
         dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
         if (head_key_dim == 16) {
             deltanet_recurrent_col_kernel<16, 1><<<grid, 32, 0, stream>>>(
                 state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
                 head_value_dim, n_value_heads, group_size);
+        } else if (head_key_dim == 32) {
+            deltanet_recurrent_col_kernel<32, 2><<<grid, 64, 0, stream>>>(
+                state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
+                head_value_dim, n_value_heads, group_size);
         } else if (head_key_dim == 64) {
             deltanet_recurrent_col_kernel<64, 4><<<grid, 128, 0, stream>>>(
+                state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
+                head_value_dim, n_value_heads, group_size);
+        } else if (head_key_dim == 96) {
+            deltanet_recurrent_col_kernel<96, 6><<<grid, 192, 0, stream>>>(
                 state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
                 head_value_dim, n_value_heads, group_size);
         } else {
