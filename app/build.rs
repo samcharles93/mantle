@@ -25,6 +25,10 @@ fn main() {
     if let Some(commit) = resolve_commit(&manifest_dir) {
         println!("cargo:rustc-env=MANTLE_BUILD_COMMIT={commit}");
     }
+
+    if let Ok(target) = env::var("TARGET") {
+        println!("cargo:rustc-env=MANTLE_BUILD_TARGET={target}");
+    }
 }
 
 fn non_empty_env(name: &str) -> Option<String> {

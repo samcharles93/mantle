@@ -46,6 +46,12 @@ arrayvec = "0.7"
 # Interactive inline model picker and cross-platform terminal UI (ADR-032).
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 crossterm = "0.29"
+# Self-update HTTP/TLS client, archive extraction, and SHA-256 verification (ADR-033).
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+sha2 = "0.10"
 
 # Terminal mode and poll for Esc stopping a reply and prompt editing.
 [target.'cfg(unix)'.dependencies]

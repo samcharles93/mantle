@@ -896,6 +896,27 @@ Consequences: `scripts/check_layering.py` is unchanged; `mcf`, `kernels`, `ops`,
 `model`, `engine`, `decoding`, `tokenizer`, `audio`, `cuda`, and `vulkan` stay
 free of TUI dependencies.
 
+## ADR-033: Self-update dependencies in `mantle-app` (`ureq`, `flate2`, `tar`, `zip`, `sha2`)
+
+Status: accepted (2027-01-01), owner-approved.
+
+Context: `mantle self-update` needs to query GitHub Releases over HTTPS, stream
+release archives (up to ~680 MiB for bundled CUDA builds) with live progress,
+verify `SHA256SUMS`, and extract `.tar.gz` (Linux) or `.zip` (Windows) archives
+without depending on external shell binaries (`curl`, `tar`, PowerShell).
+
+Decision: extending ADR-005 and scoped solely to `app/Cargo.toml`, approve
+`ureq` (`3`, `default-features = false`, `features = ["rustls", "gzip"]`),
+`flate2` (`1`, already in the lockfile), `tar` (`0.4`, `default-features = false`),
+`zip` (`9`, `default-features = false`, `features = ["deflate-flate2"]`), and
+`sha2` (`0.10`, already used by `mcf`). All archive extraction enforces
+path-traversal checks, checksum verification fails closed, and binary/library
+replacement stages beside the installed executable before atomic rename.
+
+Consequences: release binaries are self-contained for self-updates on Linux and
+Windows; all library and device crates remain free of HTTP, TLS, and archive
+dependencies.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

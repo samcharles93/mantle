@@ -105,6 +105,13 @@ pub struct Config {
     /// existing config files serialise unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Automatically check for and offer updates on interactive startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
+    /// Minimum age a GitHub release must reach before `self-update` selects it
+    /// (for example `24h`, `2d`, or `0`). Defaults to `24h` when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_release_age: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -123,6 +130,8 @@ const KEYS: &[&str] = &[
     "seed",
     "backend",
     "remote",
+    "auto_update",
+    "min_release_age",
 ];
 
 fn canonical_key(raw: &str) -> String {
@@ -194,6 +203,8 @@ impl Config {
             "seed" => Ok(fmt_opt(self.seed.map(|v| v.to_string()))),
             "backend" => Ok(self.backend.clone()),
             "remote" => Ok(fmt_opt(self.remote.clone())),
+            "auto_update" => Ok(fmt_opt(self.auto_update.map(|v| v.to_string()))),
+            "min_release_age" => Ok(fmt_opt(self.min_release_age.clone())),
             _ => Err(unknown_key_err(raw_key)),
         }
     }
@@ -306,6 +317,29 @@ impl Config {
                     Some(value.to_string())
                 };
             }
+            "auto_update" => {
+                self.auto_update = if is_clear_literal(value) || value.trim().is_empty() {
+                    None
+                } else {
+                    match value.trim().to_ascii_lowercase().as_str() {
+                        "true" | "yes" | "1" | "on" => Some(true),
+                        "false" | "no" | "0" | "off" => Some(false),
+                        _ => {
+                            return Err(format!("{key}: expected true or false (got {value:?})"));
+                        }
+                    }
+                };
+            }
+            "min_release_age" => {
+                self.min_release_age = if is_clear_literal(value) || value.trim().is_empty() {
+                    None
+                } else {
+                    let trimmed = value.trim();
+                    crate::self_update::parse_release_age_secs(trimmed)
+                        .map_err(|err| format!("{key}: {err}"))?;
+                    Some(trimmed.to_string())
+                };
+            }
             _ => return Err(unknown_key_err(raw_key)),
         }
         let formatted = self.get_key(&key)?;
@@ -328,6 +362,8 @@ impl Config {
             "seed" => self.seed = None,
             "backend" => self.backend.clear(),
             "remote" => self.remote = None,
+            "auto_update" => self.auto_update = None,
+            "min_release_age" => self.min_release_age = None,
             _ => return Err(unknown_key_err(raw_key)),
         }
         Ok(key)
@@ -349,6 +385,26 @@ pub fn config_path() -> Option<PathBuf> {
     let home = crate::paths::home_dir();
     user_config_dir(xdg.as_deref(), home.as_deref())
         .map(|dir| dir.join("mantle").join("config.yaml"))
+}
+
+/// The cache directory (`$XDG_CACHE_HOME/mantle` or `~/.cache/mantle`), or
+/// `None` when no cache directory resolves.
+pub fn cache_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = xdg {
+        return dir.is_absolute().then(|| dir.join("mantle"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        && local.is_absolute()
+    {
+        return Some(local.join("mantle").join("cache"));
+    }
+    crate::paths::home_dir().map(|home| home.join(".cache").join("mantle"))
 }
 
 /// Loads the config file, returning an explicit error when a caller-provided

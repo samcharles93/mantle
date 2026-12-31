@@ -47,6 +47,7 @@ mod probe_kl;
 mod prompt;
 mod quantize;
 mod remote;
+mod self_update;
 mod serve;
 mod show;
 mod sigma;
@@ -241,6 +242,9 @@ enum Commands {
     Sign(verify::SignArgs),
     /// Set where models live and the default settings
     Config(config::ConfigArgs),
+    /// Update mantle to a newer GitHub release
+    #[command(name = "self-update", alias = "update")]
+    SelfUpdate(self_update::SelfUpdateArgs),
     /// Print version information
     Version,
     /// Print a shell completion script
@@ -1277,6 +1281,20 @@ fn main() {
         .try_get_matches_from(normalize_args(args))
         .unwrap_or_else(|err| err.exit());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    self_update::cleanup_old_binary();
+    if !matches!(
+        cli.command,
+        Some(
+            Commands::SelfUpdate(_)
+                | Commands::Completions(_)
+                | Commands::Version
+                | Commands::Serve(_)
+                | Commands::Worker(_)
+                | Commands::Config(_)
+        )
+    ) {
+        self_update::maybe_auto_update();
+    }
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
         None => start(),
         Some(Commands::Run(args)) => {
@@ -1304,6 +1322,7 @@ fn main() {
         Some(Commands::Show(args)) => show::run_show(args),
         Some(Commands::ListModels(args)) => show::run_list_models(args),
         Some(Commands::Config(args)) => config::run(args),
+        Some(Commands::SelfUpdate(args)) => self_update::run(args),
         Some(Commands::Trace(args)) => {
             let trace_matches = matches.subcommand_matches("trace").expect("trace matches");
             trace::run(*args, trace_matches)
@@ -1675,6 +1694,8 @@ fn configure_run_targets(
             max_context: cfg.max_context,
             steps: cfg.steps,
             seed: cfg.seed,
+            auto_update: cfg.auto_update,
+            min_release_age: cfg.min_release_age.clone(),
             models: Default::default(),
         };
         let matched = profile_key

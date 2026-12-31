@@ -14,6 +14,16 @@ pub const COMMIT: Option<&str> = match option_env!("MANTLE_BUILD_COMMIT") {
     _ => None,
 };
 
+/// Rust target triple stamped by `app/build.rs` (for example `x86_64-unknown-linux-gnu`).
+pub const TARGET: &str = env!("MANTLE_BUILD_TARGET");
+
+/// Release build variant (`cuda` or `cpu`).
+pub const VARIANT: &str = if cfg!(feature = "cuda") {
+    "cuda"
+} else {
+    "cpu"
+};
+
 pub fn home_dir() -> Option<std::path::PathBuf> {
     home_from(std::env::var_os)
 }

@@ -186,7 +186,7 @@ fn unrecognized_subcommands_use_clap_errors() {
     std::fs::write(models.join("set.mcf"), b"").expect("write set");
     let models = models.to_str().expect("utf8");
 
-    for args in [&["update"][..], &["qwen"][..], &["config", "bogus"][..]] {
+    for args in [&["bogus"][..], &["qwen"][..], &["config", "bogus"][..]] {
         let (_, err, code) = run(&xdg, args, &[("MANTLE_MODELS_DIR", models)]);
         assert_eq!(code, Some(2), "{args:?}: {err}");
         assert!(
@@ -262,6 +262,30 @@ fn set_get_and_unset_round_trip_and_validate() {
     let (_, err, code) = run(&xdg, &["config", "set", "top_k"], &[]);
     assert_eq!(code, Some(1));
     assert!(err.contains("missing value"), "{err}");
+
+    let (out, err, code) = run(&xdg, &["config", "set", "auto_update", "true"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "auto_update: true\n");
+
+    let (out, err, code) = run(&xdg, &["config", "set", "min_release_age", "0h"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "min_release_age: 0h\n");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "auto_update", "maybe"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("expected true or false"), "{err}");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "min_release_age", "24"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("missing unit"), "{err}");
+
+    let (out, err, code) = run(&xdg, &["config", "unset", "auto_update"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "auto_update: unset\n");
+
+    let (out, err, code) = run(&xdg, &["config", "unset", "min_release_age"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "min_release_age: unset\n");
 
     // Existing malformed YAML is refused rather than silently overwritten.
     std::fs::write(config_file(&xdg), "min_p: [\n").expect("corrupt yaml");
