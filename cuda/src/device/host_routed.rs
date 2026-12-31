@@ -595,9 +595,26 @@ fn pool_table_mats(moe: &MoELayer, hidden: usize) -> Result<PoolTableMats<'_>, D
     }
 }
 
+fn finish_cold_cpu_probe(
+    cold_stage: Option<&mut ColdExpertStageSlot>,
+    action: ColdStageAction,
+    can_try_cold_table: bool,
+    probe_t0: Option<std::time::Instant>,
+) {
+    if can_try_cold_table
+        && matches!(action, ColdStageAction::Cpu | ColdStageAction::CpuProbe)
+        && let Some(slot) = cold_stage
+    {
+        let elapsed_ns = probe_t0.map_or(0, |t0| {
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        slot.record_cpu(elapsed_ns);
+    }
+}
+
 /// Attempts to stage and execute non-zero stacked routed experts on the GPU
-/// via `cold_stage`, returning `Ok(true)` if the GPU kernel wrote (or
-/// accumulated) their outputs into `proj`.
+/// via `cold_stage`, returning `(executed, action)` where `executed` is `true`
+/// if the GPU kernel wrote (or accumulated) their outputs into `proj`.
 #[allow(clippy::too_many_arguments)]
 fn try_run_cold_stage_stacked(
     cuda: &Cuda,
@@ -613,12 +630,13 @@ fn try_run_cold_stage_stacked(
     cold_stage: Option<&mut ColdExpertStageSlot>,
     pool_scratch: Option<&mut TableRoutedScratch>,
     lazy_scratch: Option<&mut Option<TableRoutedScratch>>,
-) -> Result<bool, DeviceError> {
+) -> Result<(bool, ColdStageAction), DeviceError> {
     let Some(slot) = cold_stage else {
-        return Ok(false);
+        return Ok((false, ColdStageAction::Cpu));
     };
-    if !slot.enabled || slot.failed {
-        return Ok(false);
+    let action = slot.next_action();
+    if matches!(action, ColdStageAction::Cpu | ColdStageAction::CpuProbe) {
+        return Ok((false, action));
     }
     let Ok(PoolTableMats::Stacked {
         gate_up: gu_mat,
@@ -628,7 +646,7 @@ fn try_run_cold_stage_stacked(
         layout,
     }) = pool_table_mats(block, hidden)
     else {
-        return Ok(false);
+        return Ok((false, action));
     };
     let mut cold_ids = [0usize; MAX_ROUTED_TOP_K];
     let mut cold_ws = [0.0f32; MAX_ROUTED_TOP_K];
@@ -641,7 +659,7 @@ fn try_run_cold_stage_stacked(
         }
     }
     if cold_len == 0 || top_k > stacked_experts {
-        return Ok(false);
+        return Ok((false, action));
     }
     let need_new = slot.stage.as_ref().is_none_or(|st| {
         !st.matches_stacked(
@@ -667,13 +685,13 @@ fn try_run_cold_stage_stacked(
         ) {
             Ok(st) => slot.stage = Some(st),
             Err(_) => {
-                slot.failed = true;
-                slot.stage = None;
+                slot.record_gpu_failed();
+                return Ok((false, ColdStageAction::Cpu));
             }
         }
     }
     let Some(st) = slot.stage.as_mut() else {
-        return Ok(false);
+        return Ok((false, action));
     };
     let scratch = if let Some(scratch) = pool_scratch {
         scratch
@@ -689,23 +707,48 @@ fn try_run_cold_stage_stacked(
         }
         slot_scratch.as_mut().expect("cold_scratch initialized")
     } else {
-        return Ok(false);
+        return Ok((false, action));
     };
-    st.run_cold_stacked(
-        cuda,
-        gu_mat,
-        dn_mat,
-        &cold_ids[..cold_len],
-        &cold_ws[..cold_len],
-        top_k,
-        norm,
-        routed_activation(block.activation),
-        scratch,
-        proj,
-        accumulate,
-        pre_quant,
-    )?;
-    Ok(true)
+    let elapsed_ns = if action == ColdStageAction::GpuProbe {
+        // Sync before and after the call so the probe measures true PCIe
+        // staging plus GPU kernel execution, not async enqueue latency.
+        cuda.synchronize()?;
+        let t0 = std::time::Instant::now();
+        st.run_cold_stacked(
+            cuda,
+            gu_mat,
+            dn_mat,
+            &cold_ids[..cold_len],
+            &cold_ws[..cold_len],
+            top_k,
+            norm,
+            routed_activation(block.activation),
+            scratch,
+            proj,
+            accumulate,
+            pre_quant,
+        )?;
+        cuda.synchronize()?;
+        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    } else {
+        st.run_cold_stacked(
+            cuda,
+            gu_mat,
+            dn_mat,
+            &cold_ids[..cold_len],
+            &cold_ws[..cold_len],
+            top_k,
+            norm,
+            routed_activation(block.activation),
+            scratch,
+            proj,
+            accumulate,
+            pre_quant,
+        )?;
+        0
+    };
+    slot.record_gpu(elapsed_ns);
+    Ok((true, action))
 }
 
 fn native_cold_stage_env_enabled() -> bool {
@@ -1217,7 +1260,7 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
-        cold_stage: Option<&mut ColdExpertStageSlot>,
+        mut cold_stage: Option<&mut ColdExpertStageSlot>,
     ) -> Result<(), DeviceError> {
         if self.pool.is_some() {
             return self.run_pooled(cuda, shared_ctx, norm, proj, pre_quant, cold_stage);
@@ -1284,9 +1327,16 @@ impl HostRoutedFfn {
                 }
             }
         }
+        let mut cold_action = ColdStageAction::Cpu;
+        let can_try_cold_table = self.q8_capture.is_none()
+            && routed_on_gpu
+            && matches!(
+                pool_table_mats(&self.block, self.hidden),
+                Ok(PoolTableMats::Stacked { .. })
+            );
         let ran_cold_on_gpu = if self.q8_capture.is_none() && routed_on_gpu {
             let top_k = self.block.top_k;
-            let ran_table = try_run_cold_stage_stacked(
+            let (ran_table, action) = try_run_cold_stage_stacked(
                 cuda,
                 &self.block,
                 self.hidden,
@@ -1297,10 +1347,11 @@ impl HostRoutedFfn {
                 proj,
                 has_gpu_shared,
                 pre_quant,
-                cold_stage,
+                cold_stage.as_deref_mut(),
                 None,
                 Some(&mut self.cold_scratch),
             )?;
+            cold_action = action;
             if ran_table {
                 true
             } else {
@@ -1335,6 +1386,8 @@ impl HostRoutedFfn {
                 gate: &mut self.gate,
             };
             let x = &pinned_in[..self.hidden];
+            let probe_t0 = (can_try_cold_table && cold_action == ColdStageAction::CpuProbe)
+                .then(std::time::Instant::now);
             let res = if let Some(q8) = &self.q8_capture {
                 q8.run(cuda, &self.block, x, scratch.out)
             } else if routed_on_gpu {
@@ -1360,6 +1413,7 @@ impl HostRoutedFfn {
                 tensor: "host routed FFN".to_string(),
                 message: error.to_string(),
             })?;
+            finish_cold_cpu_probe(cold_stage, cold_action, can_try_cold_table, probe_t0);
             let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
             if has_gpu_shared {
                 let routed_out = self
@@ -1390,7 +1444,7 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
-        cold_stage: Option<&mut ColdExpertStageSlot>,
+        mut cold_stage: Option<&mut ColdExpertStageSlot>,
     ) -> Result<(), DeviceError> {
         use mantle_engine::profile::host_moe;
         let hidden = self.hidden;
@@ -1507,8 +1561,14 @@ impl HostRoutedFfn {
         }
         pool.last_had_cpu = any_cpu;
         let has_gpu_partial = run_gpu || has_gpu_shared;
+        let mut cold_action = ColdStageAction::Cpu;
+        let can_try_cold_table = any_cpu
+            && matches!(
+                pool_table_mats(block, hidden),
+                Ok(PoolTableMats::Stacked { .. })
+            );
         let ran_cold_on_gpu = if any_cpu {
-            try_run_cold_stage_stacked(
+            let (ran, action) = try_run_cold_stage_stacked(
                 cuda,
                 block,
                 hidden,
@@ -1519,15 +1579,19 @@ impl HostRoutedFfn {
                 proj,
                 has_gpu_partial,
                 pre_quant,
-                cold_stage,
+                cold_stage.as_deref_mut(),
                 Some(&mut pool.scratch),
                 None,
-            )?
+            )?;
+            cold_action = action;
+            ran
         } else {
             false
         };
         let run_cpu = !ran_cold_on_gpu && (!has_gpu_partial || any_cpu);
         if run_cpu {
+            let probe_t0 = (can_try_cold_table && cold_action == ColdStageAction::CpuProbe)
+                .then(std::time::Instant::now);
             let mut scratch = MoeScratch {
                 logits,
                 indices,
@@ -1551,6 +1615,7 @@ impl HostRoutedFfn {
                 tensor: "host routed FFN".to_string(),
                 message: error.to_string(),
             })?;
+            finish_cold_cpu_probe(cold_stage, cold_action, can_try_cold_table, probe_t0);
         }
         if !ran_cold_on_gpu {
             let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);

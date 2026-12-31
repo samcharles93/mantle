@@ -53,9 +53,18 @@ use crate::{
 /// Maximum rows per chunked batched prefill pass for a latent-looped model.
 const LATENT_LOOP_PREFILL_CHUNK: usize = 256;
 
-/// Cutoff below which fused `small_bf16_matmul2_f32` beats two cuBLAS BF16
-/// GEMMs and an `f32 -> bf16` activation conversion for GDP `a_proj` + `b_proj`.
-const SMALL_AB_MATMUL_MAX_ROWS: usize = 16;
+/// Token counts for which fused `small_bf16_matmul2_f32` beats two cuBLAS BF16
+/// GEMMs plus an `f32 -> bf16` activation conversion for GDP `a_proj` +
+/// `b_proj`. Measured on sm_86 (RTX 3050): the fused kernel loses at n = 1 and
+/// from n = 16 up for wide gates (384 rows: 38 us vs 21 us), so the fused path
+/// stops at 8 tokens there.
+const SMALL_AB_MATMUL_MIN_ROWS: usize = 2;
+const SMALL_AB_MATMUL_MAX_ROWS: usize = 8;
+
+/// Narrow gates (`a_proj.rows + b_proj.rows`) keep the crossover up to 16
+/// tokens, where cuBLAS is still dominated by per-launch overhead.
+const SMALL_AB_MATMUL_NARROW_ROWS: usize = 64;
+const SMALL_AB_MATMUL_NARROW_MAX_ROWS: usize = 16;
 
 /// Sinusoidal frequency base for scalar `(progress, budget)` loop conditioning.
 const LOOP_CONDITIONER_BASE: f32 = 100.0;
@@ -3602,7 +3611,12 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_q,
                 n,
             )?;
-            if n <= SMALL_AB_MATMUL_MAX_ROWS
+            let ab_rows = gdp.a_proj.rows + gdp.b_proj.rows;
+            let fused_ab_wins = n >= SMALL_AB_MATMUL_MIN_ROWS
+                && (n <= SMALL_AB_MATMUL_MAX_ROWS
+                    || (n <= SMALL_AB_MATMUL_NARROW_MAX_ROWS
+                        && ab_rows <= SMALL_AB_MATMUL_NARROW_ROWS));
+            if fused_ab_wins
                 && gdp.a_proj.layout == ResidentLayout::DenseBf16
                 && gdp.b_proj.layout == ResidentLayout::DenseBf16
                 && gdp.a_proj.cols == gdp.b_proj.cols

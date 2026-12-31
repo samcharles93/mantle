@@ -566,8 +566,10 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     let effective_max_context = effective_max_context(args.max_context, args.preset.as_deref());
 
-    if mantle_engine::loader::open_container(&model)
-        .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
+    let sigma_ar_mode = args.sigma.mode.trim().eq_ignore_ascii_case("ar");
+    if !sigma_ar_mode
+        && mantle_engine::loader::open_container(&model)
+            .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
     {
         return run_sigma_benchmark(
             &model,
@@ -1168,7 +1170,7 @@ fn run_sigma_benchmark(
     let request = crate::sigma::Request::from_sigma_args(&args.sigma, false)?;
     let tokenizer_paths = TokenizerPaths::default();
     let load_start = Instant::now();
-    let prepared = load_prepared(
+    let Some(prepared) = load_prepared(
         model,
         &request,
         &args.backend,
@@ -1182,7 +1184,11 @@ fn run_sigma_benchmark(
         &tokenizer_paths,
         None,
     )?
-    .expect("nemotron_labs_sigma in auto mode uses Sigma loader");
+    else {
+        return Err(
+            Usage("benchmark: --mode ar uses the standard AR benchmark path".into()).into(),
+        );
+    };
     let load_time = load_start.elapsed();
 
     let (tokens, seed_len) = render_benchmark_tokens(

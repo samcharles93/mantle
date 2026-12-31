@@ -727,10 +727,13 @@ impl Cuda {
         // SAFETY: `self.stream` is live; mode 1 is `cudaStreamCaptureModeThreadLocal`
         // so unrelated threads in the same process (e.g. parallel tests) are not
         // rejected with `cudaErrorStreamCaptureUnsupported` while this thread captures.
-        check(
-            unsafe { ffi::cudaStreamBeginCapture(self.stream, 1) },
-            "cudaStreamBeginCapture",
-        )
+        let code = unsafe { ffi::cudaStreamBeginCapture(self.stream, 1) };
+        if code != ffi::CUDA_SUCCESS {
+            // Clear the per-thread error slot so a rejected capture cannot
+            // poison the eager fallback launch that runs right after.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "cudaStreamBeginCapture")
     }
 
     pub(crate) fn end_graph_capture(&self) -> Result<ffi::CudaGraph, CudaError> {
@@ -763,8 +766,14 @@ impl Cuda {
         // SAFETY: `exec` is a valid out-parameter and `graph` is a captured graph.
         let code = unsafe { ffi::cudaGraphInstantiateWithFlags(&mut exec, graph, 0) };
         let result = check(code, "cudaGraphInstantiateWithFlags");
-        if result.is_err() && !exec.is_null() {
-            let _ = Self::destroy_graph_exec(exec);
+        if result.is_err() {
+            // A failed instantiation (e.g. OOM on a tight-VRAM model) leaves
+            // the per-thread error slot set; clear it so the direct-launch
+            // fallback does not observe a stale error on its next kernel.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            if !exec.is_null() {
+                let _ = Self::destroy_graph_exec(exec);
+            }
         }
         result?;
         if exec.is_null() {
@@ -778,23 +787,29 @@ impl Cuda {
 
     pub(crate) fn launch_graph(&self, exec: ffi::CudaGraphExec) -> Result<(), CudaError> {
         // SAFETY: `exec` is an instantiated graph and `self.stream` is live.
-        check(
-            unsafe { ffi::cudaGraphLaunch(exec, self.stream) },
-            "cudaGraphLaunch",
-        )
+        let code = unsafe { ffi::cudaGraphLaunch(exec, self.stream) };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "cudaGraphLaunch")
     }
 
     pub(crate) fn destroy_graph(graph: ffi::CudaGraph) -> Result<(), CudaError> {
         // SAFETY: `graph` was returned by cudaStreamEndCapture and is destroyed once.
-        check(unsafe { ffi::cudaGraphDestroy(graph) }, "cudaGraphDestroy")
+        let code = unsafe { ffi::cudaGraphDestroy(graph) };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "cudaGraphDestroy")
     }
 
     pub(crate) fn destroy_graph_exec(exec: ffi::CudaGraphExec) -> Result<(), CudaError> {
         // SAFETY: `exec` was returned by cudaGraphInstantiateWithFlags and is destroyed once.
-        check(
-            unsafe { ffi::cudaGraphExecDestroy(exec) },
-            "cudaGraphExecDestroy",
-        )
+        let code = unsafe { ffi::cudaGraphExecDestroy(exec) };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "cudaGraphExecDestroy")
     }
 
     /// Blocks once and copies `buffer` into `out`.

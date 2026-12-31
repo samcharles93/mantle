@@ -1558,6 +1558,9 @@ struct FewFormat {
     static constexpr bool kOk = false;
     static constexpr bool kIsK4 = false;
     static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = false;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = FEW_UNIT;
     static constexpr int kSWords = FEW_SWORDS;
 };
 
@@ -1566,6 +1569,9 @@ struct FewFormat<Nq4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = false;
     static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = false;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = FEW_UNIT;
     static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const Nq4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Nq4RawWeights& w) { return w.scalesBf16; }
@@ -1580,6 +1586,9 @@ struct FewFormat<Q4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = false;
     static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = false;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = FEW_UNIT;
     static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const Q4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Q4RawWeights& w) { return w.scalesF16; }
@@ -1598,6 +1607,9 @@ struct FewFormat<K4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = true;
     static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = false;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = FEW_UNIT;
     static constexpr int kSWords = FEW_SWORDS;
     __host__ __device__ static const uint8_t* q(const K4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const K4RawWeights& w) { return w.superScales; }
@@ -1615,6 +1627,9 @@ struct FewFormat<Aq4RawWeights> {
     static constexpr bool kOk = true;
     static constexpr bool kIsK4 = false;
     static constexpr bool kHasBias = true;
+    static constexpr bool kIsInt8 = false;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = FEW_UNIT;
     static constexpr int kSWords = FEW_SWORDS * 2;
     __host__ __device__ static const uint8_t* q(const Aq4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Aq4RawWeights& w) { return w.scalesF16; }
@@ -1622,6 +1637,43 @@ struct FewFormat<Aq4RawWeights> {
     __host__ __device__ static int groupShift(const Aq4RawWeights& w) { return w.groupShift; }
     __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
     __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_u4x8_to_s8x8(word, first4, last4); }
+};
+
+// 8-bit blocks are 32 raw signed bytes (two 16-byte chunks) with one scale per
+// block. Using kUnit = 2 keeps the per-row stage payload at 64 bytes so the
+// ring layout and bank swizzle match the 4-bit formats with zero unpack work.
+template <>
+struct FewFormat<Q8TableRawWeights> {
+    static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = true;
+    static constexpr bool kIsF32Scale = false;
+    static constexpr int kUnit = 2;
+    static constexpr int kSWords = 2;
+    __host__ __device__ static const uint8_t* q(const Q8TableRawWeights& w) { return w.q; }
+    __host__ __device__ static const uint16_t* scales(const Q8TableRawWeights& w) { return w.scalesF16; }
+    __host__ __device__ static int scalesPerRow(const Q8TableRawWeights&, int blocksPerRow) { return blocksPerRow; }
+    __host__ __device__ static int groupShift(const Q8TableRawWeights&) { return 0; }
+    __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
+    __device__ static void decode(uint32_t, uint32_t&, uint32_t&) {}
+};
+
+template <>
+struct FewFormat<CachedInt8Weights> {
+    static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = false;
+    static constexpr bool kHasBias = false;
+    static constexpr bool kIsInt8 = true;
+    static constexpr bool kIsF32Scale = true;
+    static constexpr int kUnit = 2;
+    static constexpr int kSWords = 2;
+    __host__ __device__ static const uint8_t* q(const CachedInt8Weights& w) { return reinterpret_cast<const uint8_t*>(w.q); }
+    __host__ __device__ static const uint16_t* scales(const CachedInt8Weights& w) { return reinterpret_cast<const uint16_t*>(w.scales); }
+    __host__ __device__ static int scalesPerRow(const CachedInt8Weights&, int blocksPerRow) { return blocksPerRow; }
+    __host__ __device__ static int groupShift(const CachedInt8Weights&) { return 0; }
+    __device__ static float scale(uint16_t) { return 0.0f; }
+    __device__ static void decode(uint32_t, uint32_t&, uint32_t&) {}
 };
 
 template <typename WType>
@@ -1701,6 +1753,14 @@ __device__ __forceinline__ void few_issue_scale_word(
         const int e = (((gr * spr + (gb0 >> gs)) >> 1) + subSw) * 2;
         const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
         few_cp_async4(dst, ptr + (bytes ? e : 0), bytes);
+    } else if constexpr (F::kIsF32Scale) {
+        (void)gs;
+        (void)blocksPerRow;
+        (void)subCount;
+        const float* sc = reinterpret_cast<const float*>((FusedAct != 0 && isUp) ? F::scales(W_up) : F::scales(W));
+        const int e = gr * spr + gb0 + sw;
+        const int bytes = e < scaleCount ? 4 : 0;
+        few_cp_async4(dst, sc + (bytes ? e : 0), bytes);
     } else {
         (void)blocksPerRow;
         (void)subCount;
@@ -1728,6 +1788,12 @@ __device__ __forceinline__ float few_read_scale(
         const uint8_t* sub = reinterpret_cast<const uint8_t*>(sc + slot) + 4;
         const uint8_t u6 = sub[subOff + j] & 0x3Fu;
         return sup * (static_cast<float>(u6) * (1.0f / 32.0f));
+    } else if constexpr (F::kIsF32Scale) {
+        (void)odd;
+        (void)subOff;
+        (void)gq0;
+        (void)j;
+        return reinterpret_cast<const float*>(sc)[(slot >> 1) + sj];
     } else {
         (void)subOff;
         (void)j;
@@ -1834,11 +1900,14 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #if __CUDA_ARCH__ >= 800
     static_assert(FusedAct == 0 || NMT == 2, "fused gate+up pairs m=0 (gate) with m=1 (up)");
     using F = FewFormat<WType>;
+    constexpr int UNIT = F::kUnit;
+    constexpr int BLOCK_BYTES = F::kIsInt8 ? 32 : 16;
+    constexpr int W_CHUNKS = FEW_WROW / 16;
     constexpr int MR = FEW_ROWS * NMT;
     constexpr int OUT_MR = FusedAct ? FEW_ROWS : MR;
     constexpr int W_BYTES = MR * FEW_WROW;
     constexpr int STAGE_BYTES = few_stage_bytes<WType, NMT>();
-    constexpr int W_ITEMS = MR * FEW_UNIT / 32;
+    constexpr int W_ITEMS = MR * W_CHUNKS / 32;
     constexpr int S_ITEMS = (MR * F::kSWords + 31) / 32;
     extern __shared__ __align__(16) uint8_t few_smem[];
 
@@ -1854,7 +1923,7 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 
     // Warp w takes units w, w + 4, ...: the four warps of a CTA read adjacent
     // 64-byte pieces of each row in step.
-    const int nUnits = (blocksPerRow + FEW_UNIT - 1) / FEW_UNIT;
+    const int nUnits = (blocksPerRow + UNIT - 1) / UNIT;
     const int count = warp < nUnits ? (nUnits - warp + FEW_WARPS - 1) / FEW_WARPS : 0;
 
     // Everything a copy needs but the unit is fixed per thread. Rows past the
@@ -1863,12 +1932,14 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
     for (int i = 0; i < W_ITEMS; i++) {
         const int c = lane + i * 32;
-        const int tr = c / FEW_UNIT;
+        const int tr = c / W_CHUNKS;
+        const int ch = c % W_CHUNKS;
+        const int jb = F::kIsInt8 ? (ch >> 1) : ch;
         const bool isUp = FusedAct != 0 && (tr >= FEW_ROWS);
         const int outRow = FusedAct ? (tr & (FEW_ROWS - 1)) : tr;
         const int row = min(mBase + outRow, rows - 1);
         const uint8_t* qBase = isUp ? F::q(W_up) : F::q(W);
-        wSrc[i] = qBase + ((size_t)row * blocksPerRow + c % FEW_UNIT) * 16;
+        wSrc[i] = qBase + ((size_t)row * blocksPerRow + jb) * BLOCK_BYTES + (F::kIsInt8 ? (ch & 1) * 16 : 0);
     }
     int sRow[S_ITEMS];
 #pragma unroll
@@ -1881,13 +1952,15 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 
     auto issue = [&](int stage, int u) {
         const unsigned base = ringS + stage * STAGE_BYTES;
-        const int gb0 = u * FEW_UNIT;
+        const int gb0 = u * UNIT;
 #pragma unroll
         for (int i = 0; i < W_ITEMS; i++) {
             const int c = lane + i * 32;
-            const bool v = gb0 + c % FEW_UNIT < blocksPerRow;
-            mma_cp_async16_s(base + few_chunk(c / FEW_UNIT, c % FEW_UNIT),
-                             v ? wSrc[i] + gb0 * 16 : wSrc[i], v);
+            const int ch = c % W_CHUNKS;
+            const int jb = F::kIsInt8 ? (ch >> 1) : ch;
+            const bool v = gb0 + jb < blocksPerRow;
+            mma_cp_async16_s(base + few_chunk(c / W_CHUNKS, ch),
+                             v ? wSrc[i] + gb0 * BLOCK_BYTES : wSrc[i], v);
         }
 #pragma unroll
         for (int i = 0; i < S_ITEMS; i++) {
@@ -1907,39 +1980,54 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     // come from the lanes holding those columns. Columns past the end are
     // clamped like the rows.
     const uint2* xPtr[NCG];
+    const uint32_t* xPtr8[NCG];
     const float* sPtr[NCG];
 #pragma unroll
     for (int c = 0; c < NCG; c++) {
         const int col = min(c * 8 + g, n - 1);
         xPtr[c] = reinterpret_cast<const uint2*>(xq + (size_t)col * cols + 8 * t);
+        xPtr8[c] = reinterpret_cast<const uint32_t*>(xq + (size_t)col * cols + 4 * t);
         sPtr[c] = xsc + (size_t)col * blocksPerRow;
     }
-    // A unit's four scales of a column are one 16-byte load when rows of
-    // scales stay 16-byte aligned.
-    const bool wideScales = (blocksPerRow % FEW_UNIT) == 0 && (reinterpret_cast<uintptr_t>(xsc) & 15) == 0;
-    uint2 xva[FEW_UNIT][NCG], xvb[FEW_UNIT][NCG];
-    float xsa[FEW_UNIT][NCG], xsb[FEW_UNIT][NCG];
-    auto loadX = [&](uint2 (&xv)[FEW_UNIT][NCG], float (&xs)[FEW_UNIT][NCG], int u) {
-        const int gb0 = u * FEW_UNIT;
+    // A unit's scales of a column are one vector load when rows of scales stay
+    // aligned to the vector width.
+    const bool wideScales = (blocksPerRow % UNIT) == 0 && (reinterpret_cast<uintptr_t>(xsc) & (UNIT * 4 - 1)) == 0;
+    uint2 xva[UNIT][NCG], xvb[UNIT][NCG];
+    float xsa[UNIT][NCG], xsb[UNIT][NCG];
+    auto loadX = [&](uint2 (&xv)[UNIT][NCG], float (&xs)[UNIT][NCG], int u) {
+        const int gb0 = u * UNIT;
 #pragma unroll
-        for (int j = 0; j < FEW_UNIT; j++) {
+        for (int j = 0; j < UNIT; j++) {
             // A block past the end reads block 0 again; compute skips it.
             const int gb = gb0 + j < blocksPerRow ? gb0 + j : 0;
 #pragma unroll
-            for (int c = 0; c < NCG; c++) xv[j][c] = __ldg(xPtr[c] + gb * 4);
+            for (int c = 0; c < NCG; c++) {
+                if constexpr (F::kIsInt8) {
+                    xv[j][c].x = __ldg(xPtr8[c] + gb * 8);
+                    xv[j][c].y = __ldg(xPtr8[c] + gb * 8 + 4);
+                } else {
+                    xv[j][c] = __ldg(xPtr[c] + gb * 4);
+                }
+            }
         }
         if (wideScales) {
 #pragma unroll
             for (int c = 0; c < NCG; c++) {
-                const float4 v = __ldg(reinterpret_cast<const float4*>(sPtr[c] + gb0));
-                xs[0][c] = v.x;
-                xs[1][c] = v.y;
-                xs[2][c] = v.z;
-                xs[3][c] = v.w;
+                if constexpr (UNIT == 4) {
+                    const float4 v = __ldg(reinterpret_cast<const float4*>(sPtr[c] + gb0));
+                    xs[0][c] = v.x;
+                    xs[1][c] = v.y;
+                    xs[2][c] = v.z;
+                    xs[3][c] = v.w;
+                } else {
+                    const float2 v = __ldg(reinterpret_cast<const float2*>(sPtr[c] + gb0));
+                    xs[0][c] = v.x;
+                    xs[1][c] = v.y;
+                }
             }
         } else {
 #pragma unroll
-            for (int j = 0; j < FEW_UNIT; j++) {
+            for (int j = 0; j < UNIT; j++) {
                 const int gb = gb0 + j < blocksPerRow ? gb0 + j : 0;
 #pragma unroll
                 for (int c = 0; c < NCG; c++) xs[j][c] = __ldg(sPtr[c] + gb);
@@ -1973,25 +2061,30 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
             for (int e = 0; e < 4; e++) acc[m][c][e] = 0.0f;
 
-    auto compute = [&](int stage, int u, const uint2 (&xv)[FEW_UNIT][NCG], const float (&xs)[FEW_UNIT][NCG]) {
+    auto compute = [&](int stage, int u, const uint2 (&xv)[UNIT][NCG], const float (&xs)[UNIT][NCG]) {
         const uint8_t* st = ring + stage * STAGE_BYTES + t * 4;
         const uint16_t* sc = reinterpret_cast<const uint16_t*>(ring + stage * STAGE_BYTES + W_BYTES);
         // The stage's first scale word starts at an even element, so a row's
         // first scale sits at the parity of its element index.
-        const int gq0 = (u * FEW_UNIT) >> gs;
+        const int gq0 = (u * UNIT) >> gs;
         float wsv[NMT][2];
         float wbv[F::kHasBias ? NMT : 1][F::kHasBias ? 2 : 1];
 #pragma unroll
-        for (int j = 0; j < FEW_UNIT; j++) {
-            if (u * FEW_UNIT + j >= blocksPerRow) break;
-            const int sj = ((u * FEW_UNIT + j) >> gs) - gq0;
+        for (int j = 0; j < UNIT; j++) {
+            if (u * UNIT + j >= blocksPerRow) break;
+            const int sj = ((u * UNIT + j) >> gs) - gq0;
             uint32_t a[NMT][4];
 #pragma unroll
             for (int m = 0; m < NMT; m++) {
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
-                    const uint32_t word = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, j));
-                    F::decode(word, a[m][h], a[m][h + 2]);
+                    if constexpr (F::kIsInt8) {
+                        a[m][h] = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, 2 * j));
+                        a[m][h + 2] = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, 2 * j + 1));
+                    } else {
+                        const uint32_t word = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, j));
+                        F::decode(word, a[m][h], a[m][h + 2]);
+                    }
                     if (j == 0 || gs < 2 || F::kIsK4) {
                         wsv[m][h] = few_read_scale<WType>(sc, sSlot[m][h], sOdd[m][h], sSubOff[m][h], gq0, sj, j);
                         if constexpr (F::kHasBias) {
@@ -2031,8 +2124,8 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     }
     if (count > 0) loadX(xva, xsa, warp);
 
-    auto step = [&](int i, const uint2 (&xvCur)[FEW_UNIT][NCG], const float (&xsCur)[FEW_UNIT][NCG],
-                    uint2 (&xvNext)[FEW_UNIT][NCG], float (&xsNext)[FEW_UNIT][NCG]) {
+    auto step = [&](int i, const uint2 (&xvCur)[UNIT][NCG], const float (&xsCur)[UNIT][NCG],
+                    uint2 (&xvNext)[UNIT][NCG], float (&xsNext)[UNIT][NCG]) {
         const int ahead = i + FEW_STAGES - 1;
         if (ahead < count) issue(ahead % FEW_STAGES, warp + ahead * FEW_WARPS);
         asm volatile("cp.async.commit_group;\n" ::);
@@ -2166,18 +2259,29 @@ static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xs
 
 template <typename WType, int BN>
 struct TlLayout {
+    static constexpr int UNIT = FewFormat<WType>::kUnit;
+    static constexpr int XROW = UNIT * 32;
     static constexpr int W = TL_BM * TL_WROW;
     static constexpr int S = TL_BM * FewFormat<WType>::kSWords * 4;
-    static constexpr int X = BN * TL_XROW;
-    static constexpr int XS = TL_UNIT * BN * 4;
+    static constexpr int X = BN * XROW;
+    static constexpr int XS = UNIT * BN * 4;
     static constexpr int STAGE = W + S + X + XS;
     static constexpr int BYTES = TL_STAGES * STAGE;
 };
 
-// Ring position of 16-byte chunk `c` (0..7) of activation column `col`. The
-// eight lanes of a half-warp 8-byte read then hit distinct bank pairs.
+// Ring position of 16-byte chunk `c` of activation column `col`. The eight
+// lanes of a half-warp 8-byte read then hit distinct bank pairs.
+template <int XChunks>
+__device__ __forceinline__ int tl_xchunk_n(int col, int c) {
+    if constexpr (XChunks == 8) {
+        return col * (XChunks * 16) + ((c ^ ((col & 3) << 1)) & 7) * 16;
+    } else {
+        return col * (XChunks * 16) + ((c ^ (col & 3)) & (XChunks - 1)) * 16;
+    }
+}
+
 __device__ __forceinline__ int tl_xchunk(int col, int c) {
-    return col * TL_XROW + ((c ^ ((col & 3) << 1)) & 7) * 16;
+    return tl_xchunk_n<TL_XROW / 16>(col, c);
 }
 
 template <typename WType, int BN, int FusedAct = 0>
@@ -2199,6 +2303,10 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #if __CUDA_ARCH__ >= 800
     using F = FewFormat<WType>;
     using L = TlLayout<WType, BN>;
+    constexpr int UNIT = F::kUnit;
+    constexpr int BLOCK_BYTES = F::kIsInt8 ? 32 : 16;
+    constexpr int W_CHUNKS = TL_WROW / 16;
+    constexpr int X_CHUNKS = L::XROW / 16;
     constexpr int THREADS = TL_WARPS * 32;
     constexpr int NI = BN / 16;            // 8-column MMA tiles per warp
     constexpr int OUT_BM = FusedAct ? (TL_BM / 2) : TL_BM;
@@ -2218,24 +2326,26 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     const unsigned ringS = static_cast<unsigned>(__cvta_generic_to_shared(tl_smem));
     const int spr = F::scalesPerRow(W, blocksPerRow);
     const int gs = F::groupShift(W);
-    const int nTiles = (blocksPerRow + TL_UNIT - 1) / TL_UNIT;
+    const int nTiles = (blocksPerRow + UNIT - 1) / UNIT;
 
     // Per-thread copy sources at k = 0; a stage only adds its k offset.
-    constexpr int W_ITEMS = TL_BM * TL_UNIT / THREADS;
+    constexpr int W_ITEMS = TL_BM * W_CHUNKS / THREADS;
     constexpr int S_ITEMS = (TL_BM * F::kSWords + THREADS - 1) / THREADS;
-    constexpr int X_ITEMS = BN * (TL_XROW / 16) / THREADS;
-    constexpr int XS_ITEMS = (TL_UNIT * BN + THREADS - 1) / THREADS;
-    static_assert(W_ITEMS * THREADS == TL_BM * TL_UNIT && X_ITEMS * THREADS == BN * (TL_XROW / 16),
-                  "every weight and activation chunk maps to one thread");
+    constexpr int X_ITEMS = (BN * X_CHUNKS + THREADS - 1) / THREADS;
+    constexpr int XS_ITEMS = (UNIT * BN + THREADS - 1) / THREADS;
+    static_assert(W_ITEMS * THREADS == TL_BM * W_CHUNKS,
+                  "every weight chunk maps to one thread");
     const uint8_t* wSrc[W_ITEMS];
 #pragma unroll
     for (int i = 0; i < W_ITEMS; i++) {
         const int c = tid + i * THREADS;
-        const int tr = c / TL_UNIT;
+        const int tr = c / W_CHUNKS;
+        const int ch = c % W_CHUNKS;
+        const int jb = F::kIsInt8 ? (ch >> 1) : ch;
         const bool isUp = FusedAct != 0 && (((tr >> 4) & 1) != 0);
         const int outRow = FusedAct ? (((tr >> 5) << 4) | (tr & 15)) : tr;
         const uint8_t* qBase = isUp ? F::q(W_up) : F::q(W);
-        wSrc[i] = qBase + ((size_t)min(mBase + outRow, rows - 1) * blocksPerRow + c % TL_UNIT) * 16;
+        wSrc[i] = qBase + ((size_t)min(mBase + outRow, rows - 1) * blocksPerRow + jb) * BLOCK_BYTES + (F::kIsInt8 ? (ch & 1) * 16 : 0);
     }
     int sRow[S_ITEMS];
 #pragma unroll
@@ -2248,27 +2358,28 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     const int8_t* xSrc[X_ITEMS];
 #pragma unroll
     for (int i = 0; i < X_ITEMS; i++) {
-        const int c = tid + i * THREADS;
-        xSrc[i] = xq + (size_t)min(nBase + c / 8, n - 1) * cols + (c % 8) * 16;
+        const int c = min(tid + i * THREADS, BN * X_CHUNKS - 1);
+        xSrc[i] = xq + (size_t)min(nBase + c / X_CHUNKS, n - 1) * cols + (c % X_CHUNKS) * 16;
     }
     const float* xsSrc[XS_ITEMS];
 #pragma unroll
     for (int i = 0; i < XS_ITEMS; i++) {
-        const int c = min(tid + i * THREADS, TL_UNIT * BN - 1); // (j, col) with col fastest
+        const int c = min(tid + i * THREADS, UNIT * BN - 1); // (j, col) with col fastest
         xsSrc[i] = xsc + (size_t)min(nBase + c % BN, n - 1) * blocksPerRow + c / BN;
     }
 
     auto issue = [&](int stage, int kt) {
         const unsigned base = ringS + stage * L::STAGE;
-        const int gb0 = kt * TL_UNIT;
+        const int gb0 = kt * UNIT;
 #pragma unroll
         for (int i = 0; i < W_ITEMS; i++) {
             const int c = tid + i * THREADS;
-            const int r = c / TL_UNIT;
-            const int j = c % TL_UNIT;
-            const bool v = gb0 + j < blocksPerRow;
-            mma_cp_async16_s(base + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16,
-                             v ? wSrc[i] + gb0 * 16 : wSrc[i], v);
+            const int r = c / W_CHUNKS;
+            const int ch = c % W_CHUNKS;
+            const int jb = F::kIsInt8 ? (ch >> 1) : ch;
+            const bool v = gb0 + jb < blocksPerRow;
+            mma_cp_async16_s(base + r * TL_WROW + ((ch ^ (r >> 1)) & (W_CHUNKS - 1)) * 16,
+                             v ? wSrc[i] + gb0 * BLOCK_BYTES : wSrc[i], v);
         }
 #pragma unroll
         for (int i = 0; i < S_ITEMS; i++) {
@@ -2284,13 +2395,16 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #pragma unroll
         for (int i = 0; i < X_ITEMS; i++) {
             const int c = tid + i * THREADS;
-            const bool v = gb0 + (c % 8) / 2 < blocksPerRow;
-            mma_cp_async16_s(base + L::W + L::S + tl_xchunk(c / 8, c % 8), v ? xSrc[i] + gb0 * 32 : xSrc[i], v);
+            if (c < BN * X_CHUNKS) {
+                const bool v = gb0 + (c % X_CHUNKS) / 2 < blocksPerRow;
+                mma_cp_async16_s(base + L::W + L::S + tl_xchunk_n<X_CHUNKS>(c / X_CHUNKS, c % X_CHUNKS),
+                                 v ? xSrc[i] + gb0 * 32 : xSrc[i], v);
+            }
         }
 #pragma unroll
         for (int i = 0; i < XS_ITEMS; i++) {
             const int c = tid + i * THREADS;
-            if (c < TL_UNIT * BN) {
+            if (c < UNIT * BN) {
                 const bool v = gb0 + c / BN < blocksPerRow;
                 mma_cp_async4_s(base + L::W + L::S + L::X + c * 4, v ? xsSrc[i] + gb0 : xsSrc[i], v);
             }
@@ -2326,22 +2440,29 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
         const uint16_t* sc = reinterpret_cast<const uint16_t*>(st + L::W);
         const uint8_t* xs = st + L::W + L::S;
         const float* xss = reinterpret_cast<const float*>(st + L::W + L::S + L::X);
-        const int gq0 = (kt * TL_UNIT) >> gs;
+        const int gq0 = (kt * UNIT) >> gs;
         float wsv[2][2];
         float wbv[F::kHasBias ? 2 : 1][F::kHasBias ? 2 : 1];
 #pragma unroll
-        for (int j = 0; j < TL_UNIT; j++) {
-            if (kt * TL_UNIT + j >= blocksPerRow) break;
-            const int sj = ((kt * TL_UNIT + j) >> gs) - gq0;
+        for (int j = 0; j < UNIT; j++) {
+            if (kt * UNIT + j >= blocksPerRow) break;
+            const int sj = ((kt * UNIT + j) >> gs) - gq0;
             uint32_t a[2][4];
 #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     const int r = warpM + mi * 16 + g + h * 8;
-                    const uint32_t word = *reinterpret_cast<const uint32_t*>(
-                        st + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16 + t * 4);
-                    F::decode(word, a[mi][h], a[mi][h + 2]);
+                    if constexpr (F::kIsInt8) {
+                        a[mi][h] = *reinterpret_cast<const uint32_t*>(
+                            st + r * TL_WROW + (((2 * j) ^ (r >> 1)) & (W_CHUNKS - 1)) * 16 + t * 4);
+                        a[mi][h + 2] = *reinterpret_cast<const uint32_t*>(
+                            st + r * TL_WROW + (((2 * j + 1) ^ (r >> 1)) & (W_CHUNKS - 1)) * 16 + t * 4);
+                    } else {
+                        const uint32_t word = *reinterpret_cast<const uint32_t*>(
+                            st + r * TL_WROW + ((j ^ (r >> 1)) & (W_CHUNKS - 1)) * 16 + t * 4);
+                        F::decode(word, a[mi][h], a[mi][h + 2]);
+                    }
                     if (j == 0 || gs < 2 || F::kIsK4) {
                         wsv[mi][h] = few_read_scale<WType>(sc, sSlot[mi][h], sOdd[mi][h], sSubOff[mi][h], gq0, sj, j);
                         if constexpr (F::kHasBias) {
@@ -2353,7 +2474,13 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #pragma unroll
             for (int ni = 0; ni < NI; ni++) {
                 const int colB = warpN + ni * 8 + g;
-                const uint2 b = *reinterpret_cast<const uint2*>(xs + tl_xchunk(colB, 2 * j + (t >> 1)) + 8 * (t & 1));
+                uint2 b;
+                if constexpr (F::kIsInt8) {
+                    b.x = *reinterpret_cast<const uint32_t*>(xs + tl_xchunk_n<X_CHUNKS>(colB, 2 * j) + 4 * t);
+                    b.y = *reinterpret_cast<const uint32_t*>(xs + tl_xchunk_n<X_CHUNKS>(colB, 2 * j + 1) + 4 * t);
+                } else {
+                    b = *reinterpret_cast<const uint2*>(xs + tl_xchunk_n<X_CHUNKS>(colB, 2 * j + (t >> 1)) + 8 * (t & 1));
+                }
                 const float2 xv = *reinterpret_cast<const float2*>(xss + j * BN + warpN + ni * 8 + 2 * t);
                 float xsum0 = 0.0f, xsum1 = 0.0f;
                 if constexpr (F::kHasBias) {

@@ -2,15 +2,59 @@
 
 use super::*;
 
-fn cold_stage_env_enabled() -> bool {
-    std::env::var("MANTLE_CUDA_COLD_STAGE")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "t" | "true" | "on" | "yes" | "y"
-            )
-        })
+/// Mode controlling whether cold MoE misses execute on GPU staging or CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdStageMode {
+    ForceOn,
+    ForceOff,
+    Auto,
+}
+
+/// Calibration state machine for [`ColdStageMode::Auto`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdStageCalib {
+    WarmupCpu(u32),
+    ProbeCpu {
+        rem: u32,
+        total_ns: u64,
+    },
+    WarmupGpu {
+        rem: u32,
+        cpu_total_ns: u64,
+    },
+    ProbeGpu {
+        rem: u32,
+        cpu_total_ns: u64,
+        gpu_total_ns: u64,
+    },
+    Locked(bool),
+}
+
+/// Execution path chosen by [`ColdExpertStageSlot::next_action`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdStageAction {
+    /// Run cold experts on CPU without timing.
+    Cpu,
+    /// Run cold experts on CPU and record elapsed nanoseconds via `record_cpu`.
+    CpuProbe,
+    /// Run cold experts on GPU cold-stage without timing.
+    Gpu,
+    /// Run cold experts on GPU cold-stage with device sync and record elapsed
+    /// nanoseconds via `record_gpu`.
+    GpuProbe,
+}
+
+fn parse_cold_stage_mode(val: Option<&str>) -> ColdStageMode {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "t" | "true" | "on" | "yes" | "y") => ColdStageMode::ForceOn,
+        Some("0" | "f" | "false" | "off" | "no" | "n") => ColdStageMode::ForceOff,
+        _ => ColdStageMode::Auto,
+    }
+}
+
+fn cold_stage_mode_from_env() -> ColdStageMode {
+    let val = std::env::var("MANTLE_CUDA_COLD_STAGE").ok();
+    parse_cold_stage_mode(val.as_deref())
 }
 
 /// Per-token QSA indexer scoring and Top-K selection scratch.
@@ -152,15 +196,163 @@ pub(super) struct ColdExpertStageSlot {
     pub(super) enabled: bool,
     pub(super) failed: bool,
     pub(super) stage: Option<crate::moe::TableColdExpertStage>,
+    pub(super) mode: ColdStageMode,
+    pub(super) calib: ColdStageCalib,
 }
 
 impl ColdExpertStageSlot {
+    pub(super) const WARMUP_CALLS: u32 = 2;
+    pub(super) const PROBE_CALLS: u32 = 8;
+
+    #[cfg(test)]
     pub(super) fn new(enabled: bool) -> Self {
+        let mode = if enabled {
+            ColdStageMode::ForceOn
+        } else {
+            ColdStageMode::ForceOff
+        };
         Self {
             enabled,
             failed: false,
             stage: None,
+            mode,
+            calib: ColdStageCalib::Locked(enabled),
         }
+    }
+
+    pub(super) fn from_env() -> Self {
+        let mode = cold_stage_mode_from_env();
+        let (enabled, calib) = match mode {
+            ColdStageMode::ForceOn => (true, ColdStageCalib::Locked(true)),
+            ColdStageMode::ForceOff => (false, ColdStageCalib::Locked(false)),
+            ColdStageMode::Auto => (false, ColdStageCalib::WarmupCpu(Self::WARMUP_CALLS)),
+        };
+        Self {
+            enabled,
+            failed: false,
+            stage: None,
+            mode,
+            calib,
+        }
+    }
+
+    /// Resolves the effective mode, preserving explicit `MANTLE_COLD_EXPERTS`
+    /// opt-in set via `enabled` after construction while ignoring its default
+    /// `false` when `mode` is `Auto` or `ForceOn`.
+    pub(super) fn effective_mode(&self) -> ColdStageMode {
+        match self.mode {
+            ColdStageMode::ForceOn => ColdStageMode::ForceOn,
+            ColdStageMode::ForceOff => ColdStageMode::ForceOff,
+            ColdStageMode::Auto if self.enabled => ColdStageMode::ForceOn,
+            ColdStageMode::Auto => ColdStageMode::Auto,
+        }
+    }
+
+    pub(super) fn next_action(&mut self) -> ColdStageAction {
+        if self.failed {
+            self.stage = None;
+            self.calib = ColdStageCalib::Locked(false);
+            return ColdStageAction::Cpu;
+        }
+        match self.effective_mode() {
+            ColdStageMode::ForceOn => ColdStageAction::Gpu,
+            ColdStageMode::ForceOff => ColdStageAction::Cpu,
+            ColdStageMode::Auto => match self.calib {
+                ColdStageCalib::WarmupCpu(_) => ColdStageAction::Cpu,
+                ColdStageCalib::ProbeCpu { .. } => ColdStageAction::CpuProbe,
+                ColdStageCalib::WarmupGpu { .. } => ColdStageAction::Gpu,
+                ColdStageCalib::ProbeGpu { .. } => ColdStageAction::GpuProbe,
+                ColdStageCalib::Locked(true) => ColdStageAction::Gpu,
+                ColdStageCalib::Locked(false) => ColdStageAction::Cpu,
+            },
+        }
+    }
+
+    /// Advances the calibration state after one CPU cold-expert execution.
+    pub(super) fn record_cpu(&mut self, elapsed_ns: u64) {
+        if self.effective_mode() != ColdStageMode::Auto {
+            return;
+        }
+        self.calib = match self.calib {
+            ColdStageCalib::WarmupCpu(rem) => {
+                if rem <= 1 {
+                    ColdStageCalib::ProbeCpu {
+                        rem: Self::PROBE_CALLS,
+                        total_ns: 0,
+                    }
+                } else {
+                    ColdStageCalib::WarmupCpu(rem - 1)
+                }
+            }
+            ColdStageCalib::ProbeCpu { rem, total_ns } => {
+                let next_total = total_ns.saturating_add(elapsed_ns);
+                if rem <= 1 {
+                    ColdStageCalib::WarmupGpu {
+                        rem: Self::WARMUP_CALLS,
+                        cpu_total_ns: next_total,
+                    }
+                } else {
+                    ColdStageCalib::ProbeCpu {
+                        rem: rem - 1,
+                        total_ns: next_total,
+                    }
+                }
+            }
+            other => other,
+        };
+    }
+
+    /// Advances the calibration state after one GPU cold-stage execution.
+    pub(super) fn record_gpu(&mut self, elapsed_ns: u64) {
+        if self.effective_mode() != ColdStageMode::Auto {
+            return;
+        }
+        let next = match self.calib {
+            ColdStageCalib::WarmupGpu { rem, cpu_total_ns } => {
+                if rem <= 1 {
+                    ColdStageCalib::ProbeGpu {
+                        rem: Self::PROBE_CALLS,
+                        cpu_total_ns,
+                        gpu_total_ns: 0,
+                    }
+                } else {
+                    ColdStageCalib::WarmupGpu {
+                        rem: rem - 1,
+                        cpu_total_ns,
+                    }
+                }
+            }
+            ColdStageCalib::ProbeGpu {
+                rem,
+                cpu_total_ns,
+                gpu_total_ns,
+            } => {
+                let next_total = gpu_total_ns.saturating_add(elapsed_ns);
+                if rem <= 1 {
+                    // Require GPU to beat CPU by at least 5% so borderline
+                    // ties stay on CPU without holding staging VRAM.
+                    let use_gpu = u128::from(next_total) * 100 < u128::from(cpu_total_ns) * 95;
+                    if !use_gpu {
+                        self.stage = None;
+                    }
+                    ColdStageCalib::Locked(use_gpu)
+                } else {
+                    ColdStageCalib::ProbeGpu {
+                        rem: rem - 1,
+                        cpu_total_ns,
+                        gpu_total_ns: next_total,
+                    }
+                }
+            }
+            other => other,
+        };
+        self.calib = next;
+    }
+
+    pub(super) fn record_gpu_failed(&mut self) {
+        self.failed = true;
+        self.stage = None;
+        self.calib = ColdStageCalib::Locked(false);
     }
 }
 
@@ -305,7 +497,7 @@ impl Scratch {
             bf16_act: cuda.alloc_bf16(dims.max_activation())?,
             argmax_idx: cuda.alloc_i32(1)?,
             host_logits: vec![0.0; dims.vocab],
-            cold_stage: ColdExpertStageSlot::new(cold_stage_env_enabled()),
+            cold_stage: ColdExpertStageSlot::from_env(),
             host_dense_decode: HostDenseDecodePrefetchState::Uninitialized,
         })
     }

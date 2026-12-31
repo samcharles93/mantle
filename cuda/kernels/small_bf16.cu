@@ -381,42 +381,19 @@ int launch_small_matmul2(
         return static_cast<int>(cudaSuccess);
     }
     const int total_rows = args.rows0 + args.rows1;
-    // For prefill batches (n >= 16), cover all small-gate rows in one CTA along M
-    // so the wide f32 activation matrix `x` is read from DRAM once while the
-    // compact weights stay resident in L2.
-    if (n >= 16 && total_rows <= 128) {
-        if (total_rows > 32) {
-            constexpr int TILE_N = 4;
-            constexpr int WARPS = 8;
-            constexpr int ROWS_PER_WARP = 8;
-            constexpr int ROWS_PER_BLK = WARPS * ROWS_PER_WARP;
-            dim3 grid(
-                static_cast<unsigned>((total_rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK),
-                static_cast<unsigned>((n + TILE_N - 1) / TILE_N));
-            small_matmul2_f32_kernel<Policy, TILE_N, WARPS, ROWS_PER_WARP>
-                <<<grid, WARPS * 32, 0, stream>>>(args, x, n, total_rows);
-        } else {
-            constexpr int TILE_N = 4;
-            constexpr int WARPS = 8;
-            constexpr int ROWS_PER_WARP = 4;
-            constexpr int ROWS_PER_BLK = WARPS * ROWS_PER_WARP;
-            dim3 grid(
-                static_cast<unsigned>((total_rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK),
-                static_cast<unsigned>((n + TILE_N - 1) / TILE_N));
-            small_matmul2_f32_kernel<Policy, TILE_N, WARPS, ROWS_PER_WARP>
-                <<<grid, WARPS * 32, 0, stream>>>(args, x, n, total_rows);
-        }
-    } else {
-        constexpr int TILE_N = 8;
-        constexpr int WARPS = 4;
-        constexpr int ROWS_PER_WARP = 2;
-        constexpr int ROWS_PER_BLK = WARPS * ROWS_PER_WARP;
-        dim3 grid(
-            static_cast<unsigned>((total_rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK),
-            static_cast<unsigned>((n + TILE_N - 1) / TILE_N));
-        small_matmul2_f32_kernel<Policy, TILE_N, WARPS, ROWS_PER_WARP>
-            <<<grid, WARPS * 32, 0, stream>>>(args, x, n, total_rows);
-    }
+    // One row per warp keeps the accumulator tile at TILE_N registers, which
+    // measured faster than every ROWS_PER_WARP > 1 variant on sm_86 (a wide
+    // WARPS=8 / ROWS_PER_WARP=8 prefill tile was the slowest of all, including
+    // for the small-GDP prefill shapes it was chosen for).
+    constexpr int TILE_N = 8;
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_WARP = 1;
+    constexpr int ROWS_PER_BLK = WARPS * ROWS_PER_WARP;
+    dim3 grid(
+        static_cast<unsigned>((total_rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK),
+        static_cast<unsigned>((n + TILE_N - 1) / TILE_N));
+    small_matmul2_f32_kernel<Policy, TILE_N, WARPS, ROWS_PER_WARP>
+        <<<grid, WARPS * 32, 0, stream>>>(args, x, n, total_rows);
     return static_cast<int>(cudaGetLastError());
 }
 
