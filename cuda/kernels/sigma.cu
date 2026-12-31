@@ -7,7 +7,7 @@
 namespace {
 
 constexpr int SIGMA_ATTN_MAX_DPL = 16; // supports head_dim up to 512
-constexpr int SIGMA_ATTN_ROWS_PER_BLK = 4;
+constexpr int SIGMA_ATTN_ROWS_PER_BLK = 8;
 constexpr int SIGMA_ATTN_TILE_K_DEFAULT = 16;
 constexpr int SIGMA_ATTN_TILE_K_WIDE = 8; // keeps head_dim > 256 within 48 KiB default smem
 constexpr int SIGMA_PRIOR_Z_TILE = 32;
@@ -75,7 +75,7 @@ struct Q8PrefixReader {
     }
 };
 
-template <int DPL>
+template <int DPL, int TILE_K>
 __device__ __forceinline__ void attend_shared_tile(
     const float* __restrict__ s_k,
     const float* __restrict__ s_v,
@@ -90,18 +90,20 @@ __device__ __forceinline__ void attend_shared_tile(
     float softcap,
     uint32_t valid_mask)
 {
+    float scores[TILE_K];
+    float tile_max = -FLT_MAX;
     for (int ti = 0; ti < tile_len; ++ti) {
         if (((valid_mask >> ti) & 1u) == 0u) {
+            scores[ti] = -FLT_MAX;
             continue;
         }
         const float* tk = s_k + (size_t)ti * (size_t)head_dim;
-        const float* tv = s_v + (size_t)ti * (size_t)head_dim;
         float dot = 0.0f;
 #pragma unroll
         for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
-                dot += q_reg[k] * tk[d];
+                dot = fmaf(q_reg[k], tk[d], dot);
             }
         }
 #pragma unroll
@@ -112,23 +114,42 @@ __device__ __forceinline__ void attend_shared_tile(
         if (softcap > 0.0f) {
             score = softcap * tanhf(score / softcap);
         }
-        const float m_new = fmaxf(m, score);
-        const float alpha = expf(m - m_new);
-        const float p = expf(score - m_new);
-        l = l * alpha + p;
+        scores[ti] = score;
+        tile_max = fmaxf(tile_max, score);
+    }
+
+    if (tile_max == -FLT_MAX) {
+        return;
+    }
+
+    const float m_new = fmaxf(m, tile_max);
+    const float alpha = (m > -FLT_MAX) ? expf(m - m_new) : 0.0f;
+    l *= alpha;
+#pragma unroll
+    for (int k = 0; k < DPL; ++k) {
+        acc[k] *= alpha;
+    }
+
+    for (int ti = 0; ti < tile_len; ++ti) {
+        if (((valid_mask >> ti) & 1u) == 0u) {
+            continue;
+        }
+        const float p = expf(scores[ti] - m_new);
+        l += p;
+        const float* tv = s_v + (size_t)ti * (size_t)head_dim;
 #pragma unroll
         for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
-                acc[k] = acc[k] * alpha + p * tv[d];
+                acc[k] = fmaf(p, tv[d], acc[k]);
             }
         }
-        m = m_new;
     }
+    m = m_new;
 }
 
 // Block attention over an optional F16 or Q8 committed prefix (dense, windowed,
-// or sparse-indexed) plus ephemeral F32 block KV rows. Four warps per block
+// or sparse-indexed) plus ephemeral F32 block KV rows. Eight warps per block
 // share each tiled K/V load through shared memory.
 //
 // When `guided != 0`, input holds `2 * block_len` rows:
@@ -170,8 +191,6 @@ __global__ void sigma_block_attn_kernel(
 
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    const int tid = warp * 32 + lane;
-    const int nthreads = SIGMA_ATTN_ROWS_PER_BLK * 32;
 
     const int head = blockIdx.y;
     const int branch = guided ? (blockIdx.x / blocks_per_half) : 0;
@@ -225,7 +244,6 @@ __global__ void sigma_block_attn_kernel(
 
         for (int t0 = 0; t0 < prefix_count; t0 += TILE_K) {
             const int tile_len = min(TILE_K, prefix_count - t0);
-            const int elems = tile_len * head_dim;
             uint32_t valid_mask = 0u;
             for (int ti = 0; ti < tile_len; ++ti) {
                 const int pos = use_sparse ? sparse_indices[t0 + ti] : (ctx_start + t0 + ti);
@@ -233,17 +251,26 @@ __global__ void sigma_block_attn_kernel(
                     valid_mask |= (1u << ti);
                 }
             }
-            for (int idx = tid; idx < elems; idx += nthreads) {
-                const int ti = idx / head_dim;
-                const int d = idx - ti * head_dim;
-                float kv = 0.0f;
-                float vv = 0.0f;
-                if (((valid_mask >> ti) & 1u) != 0u) {
-                    const int pos = use_sparse ? sparse_indices[t0 + ti] : (ctx_start + t0 + ti);
-                    prefix_reader.load(pos, d, ring != 0, kv, vv);
+            for (int ti = warp; ti < tile_len; ti += SIGMA_ATTN_ROWS_PER_BLK) {
+                const bool row_valid = ((valid_mask >> ti) & 1u) != 0u;
+                const int pos = row_valid
+                    ? (use_sparse ? sparse_indices[t0 + ti] : (ctx_start + t0 + ti))
+                    : 0;
+                float* sk_row = s_k + (size_t)ti * (size_t)head_dim;
+                float* sv_row = s_v + (size_t)ti * (size_t)head_dim;
+#pragma unroll
+                for (int k = 0; k < DPL; ++k) {
+                    const int d = lane + k * 32;
+                    if (d < head_dim) {
+                        float kv = 0.0f;
+                        float vv = 0.0f;
+                        if (row_valid) {
+                            prefix_reader.load(pos, d, ring != 0, kv, vv);
+                        }
+                        sk_row[d] = kv;
+                        sv_row[d] = vv;
+                    }
                 }
-                s_k[idx] = kv;
-                s_v[idx] = vv;
             }
             __syncthreads();
             if (active && valid_mask != 0u) {
@@ -258,7 +285,7 @@ __global__ void sigma_block_attn_kernel(
                     }
                 }
                 if (warp_mask != 0u) {
-                    attend_shared_tile<DPL>(
+                    attend_shared_tile<DPL, TILE_K>(
                         s_k,
                         s_v,
                         q_reg,
@@ -287,14 +314,19 @@ __global__ void sigma_block_attn_kernel(
             break;
         }
         const int tile_len = min(TILE_K, block_len - j0);
-        const int elems = tile_len * head_dim;
-        for (int idx = tid; idx < elems; idx += nthreads) {
-            const int ti = idx / head_dim;
-            const int d = idx - ti * head_dim;
-            const size_t base =
-                (size_t)(blk_start + j0 + ti) * (size_t)kv_stride + (size_t)(kv_off + d);
-            s_k[idx] = k_blk[base];
-            s_v[idx] = v_blk[base];
+        for (int ti = warp; ti < tile_len; ti += SIGMA_ATTN_ROWS_PER_BLK) {
+            const size_t row_base =
+                (size_t)(blk_start + j0 + ti) * (size_t)kv_stride + (size_t)kv_off;
+            float* sk_row = s_k + (size_t)ti * (size_t)head_dim;
+            float* sv_row = s_v + (size_t)ti * (size_t)head_dim;
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) {
+                const int d = lane + k * 32;
+                if (d < head_dim) {
+                    sk_row[d] = k_blk[row_base + (size_t)d];
+                    sv_row[d] = v_blk[row_base + (size_t)d];
+                }
+            }
         }
         __syncthreads();
         if (active) {
@@ -311,7 +343,7 @@ __global__ void sigma_block_attn_kernel(
                 }
             }
             if (warp_tile_len > 0 && blk_mask != 0u) {
-                attend_shared_tile<DPL>(
+                attend_shared_tile<DPL, TILE_K>(
                     s_k,
                     s_v,
                     q_reg,
@@ -582,35 +614,62 @@ __device__ __forceinline__ float block_reduce_max_f32(float val, float* shared) 
     return shared[0];
 }
 
-// Reduces `val` across the block into thread 0's return value (other threads'
-// return values are unspecified). The trailing `__syncthreads()` ensures warp 0
-// finishes reading `shared` before the next loop iteration writes to it.
-__device__ __forceinline__ double block_reduce_sum_f64(double val, double* shared) {
+__device__ __forceinline__ void hilo_add_f32(
+    float& a_hi,
+    float& a_lo,
+    float b_hi,
+    float b_lo)
+{
+    const float s = a_hi + b_hi;
+    const float v = s - a_hi;
+    const float err = (a_hi - (s - v)) + (b_hi - v);
+    const float lo = a_lo + b_lo + err;
+    const float t = s + lo;
+    const float w = t - s;
+    a_hi = t;
+    a_lo = (s - (t - w)) + (lo - w);
+}
+
+// Reduces a compensated FP32 `(hi, lo)` pair across the block into thread 0.
+// The trailing `__syncthreads()` ensures warp 0 finishes reading shared memory
+// before the next loop iteration writes to it.
+__device__ __forceinline__ void block_reduce_sum_hilo(
+    float& hi,
+    float& lo,
+    float* s_hi,
+    float* s_lo)
+{
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        const float o_hi = __shfl_down_sync(0xFFFFFFFFu, hi, offset);
+        const float o_lo = __shfl_down_sync(0xFFFFFFFFu, lo, offset);
+        hilo_add_f32(hi, lo, o_hi, o_lo);
     }
     if (lane == 0) {
-        shared[warp] = val;
+        s_hi[warp] = hi;
+        s_lo[warp] = lo;
     }
     __syncthreads();
     if (warp == 0) {
         const int num_warps = blockDim.x >> 5;
-        val = (lane < num_warps) ? shared[lane] : 0.0;
+        hi = (lane < num_warps) ? s_hi[lane] : 0.0f;
+        lo = (lane < num_warps) ? s_lo[lane] : 0.0f;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+            const float o_hi = __shfl_down_sync(0xFFFFFFFFu, hi, offset);
+            const float o_lo = __shfl_down_sync(0xFFFFFFFFu, lo, offset);
+            hilo_add_f32(hi, lo, o_hi, o_lo);
         }
     }
     __syncthreads();
-    return val;
 }
 
-// Fused max-subtracted softmax(logits) @ E with F64 accumulators.
-// One 256-thread block per row; skips zero-weight tail entries (`expf == 0`)
-// so sharpened distributions avoid reading E and doing F64 FMAs on dead mass.
+// Fused max-subtracted softmax(logits) @ E with hi+lo FP32 compensated
+// accumulators (TwoProd + TwoSum) so consumer GPUs avoid 1:64 FP64 stalls
+// while preserving ~48-bit precision before the final FP64 divide on thread 0.
+// One 256-thread block per row; skips zero-weight tail entries (`expf == 0`).
 template <int MAX_ED>
 __global__ void sigma_softmax_e_f64_kernel(
     const float* __restrict__ logits,
@@ -621,7 +680,8 @@ __global__ void sigma_softmax_e_f64_kernel(
     int embed_dim)
 {
     __shared__ float s_max[8];
-    __shared__ double s_sum[8];
+    __shared__ float s_hi[8];
+    __shared__ float s_lo[8];
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -633,31 +693,80 @@ __global__ void sigma_softmax_e_f64_kernel(
     }
     const float row_max = block_reduce_max_f32(local_max, s_max);
 
-    double local_sum = 0.0;
-    double local_acc[MAX_ED];
+    float sum_hi = 0.0f;
+    float sum_lo = 0.0f;
+    float acc_hi[MAX_ED];
+    float acc_lo[MAX_ED];
 #pragma unroll
     for (int i = 0; i < MAX_ED; ++i) {
-        local_acc[i] = 0.0;
+        acc_hi[i] = 0.0f;
+        acc_lo[i] = 0.0f;
     }
 
     for (int v = tid; v < vocab; v += blockDim.x) {
         const float wf = expf(row_logits[v] - row_max);
         if (wf > 0.0f) {
-            const double w = (double)wf;
-            local_sum += w;
+            const float ss = sum_hi + wf;
+            const float sv = ss - sum_hi;
+            const float sum_err = (sum_hi - (ss - sv)) + (wf - sv);
+            sum_hi = ss;
+            sum_lo += sum_err;
+
             const float* ev = e + (size_t)v * (size_t)embed_dim;
-            for (int i = 0; i < embed_dim; ++i) {
-                local_acc[i] += w * (double)ev[i];
+            if constexpr (MAX_ED <= 16) {
+#pragma unroll
+                for (int i = 0; i < MAX_ED; ++i) {
+                    if (i < embed_dim) {
+                        const float ei = ev[i];
+                        const float p = wf * ei;
+                        const float p_err = fmaf(wf, ei, -p);
+                        const float s = acc_hi[i] + p;
+                        const float v_tmp = s - acc_hi[i];
+                        const float s_err = (acc_hi[i] - (s - v_tmp)) + (p - v_tmp);
+                        acc_hi[i] = s;
+                        acc_lo[i] += p_err + s_err;
+                    }
+                }
+            } else {
+                for (int i = 0; i < embed_dim; ++i) {
+                    const float ei = ev[i];
+                    const float p = wf * ei;
+                    const float p_err = fmaf(wf, ei, -p);
+                    const float s = acc_hi[i] + p;
+                    const float v_tmp = s - acc_hi[i];
+                    const float s_err = (acc_hi[i] - (s - v_tmp)) + (p - v_tmp);
+                    acc_hi[i] = s;
+                    acc_lo[i] += p_err + s_err;
+                }
             }
         }
     }
 
-    const double total_sum = block_reduce_sum_f64(local_sum, s_sum);
+    block_reduce_sum_hilo(sum_hi, sum_lo, s_hi, s_lo);
+    const double total_sum = (double)sum_hi + (double)sum_lo;
     double* row_out = out + (size_t)row * (size_t)embed_dim;
-    for (int i = 0; i < embed_dim; ++i) {
-        const double total_i = block_reduce_sum_f64(local_acc[i], s_sum);
-        if (tid == 0) {
-            row_out[i] = (total_sum > 0.0) ? (total_i / total_sum) : 0.0;
+    if constexpr (MAX_ED <= 16) {
+#pragma unroll
+        for (int i = 0; i < MAX_ED; ++i) {
+            if (i < embed_dim) {
+                float hi_i = acc_hi[i];
+                float lo_i = acc_lo[i];
+                block_reduce_sum_hilo(hi_i, lo_i, s_hi, s_lo);
+                if (tid == 0) {
+                    const double total_i = (double)hi_i + (double)lo_i;
+                    row_out[i] = (total_sum > 0.0) ? (total_i / total_sum) : 0.0;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < embed_dim; ++i) {
+            float hi_i = acc_hi[i];
+            float lo_i = acc_lo[i];
+            block_reduce_sum_hilo(hi_i, lo_i, s_hi, s_lo);
+            if (tid == 0) {
+                const double total_i = (double)hi_i + (double)lo_i;
+                row_out[i] = (total_sum > 0.0) ? (total_i / total_sum) : 0.0;
+            }
         }
     }
 }

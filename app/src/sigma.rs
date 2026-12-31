@@ -1119,7 +1119,11 @@ impl Turns for SigmaDriver {
                             generation_duration: generation,
                             cancelled: stats.cancelled || cancel.load(Ordering::Relaxed),
                             spec_rounds: stats.rounds,
-                            spec_drafted: stats.rounds * spec.draft_width,
+                            spec_drafted: if stats.drafted > 0 {
+                                stats.drafted
+                            } else {
+                                stats.rounds * spec.draft_width
+                            },
                             spec_accepted: stats.accepted,
                         },
                     ));

@@ -82,7 +82,7 @@ unsafe extern "C" {
         stream: ffi::CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    fn mantleCudaDecodeQkPrepDev(
+    fn mantleCudaDecodeQkPrepRowsDev(
         q_in: *const f32,
         k_in: *const f32,
         q_out: *mut f32,
@@ -98,6 +98,7 @@ unsafe extern "C" {
         half: i32,
         n_heads_q: i32,
         n_heads_k: i32,
+        n_rows: i32,
         eps: f32,
         stream: ffi::CudaStream,
     ) -> i32;
@@ -333,6 +334,16 @@ impl QkPrep<'_> {
         self.run_with_dev_pos_at(cuda, step_meta, 1)
     }
 
+    /// Runs [`QkPrep`] over `rows` consecutive positions reading `pos` from `step_meta[1]`.
+    pub fn run_rows_with_dev_pos(
+        self,
+        cuda: &Cuda,
+        step_meta: &DeviceBuffer,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        self.run_inner(cuda, Some((step_meta, 1)), rows)
+    }
+
     /// Runs [`QkPrep`] reading `pos` from `step_meta[pos_slot]` on the device so
     /// a captured graph can use a RoPE position independent of the KV cache slot.
     pub fn run_with_dev_pos_at(
@@ -420,7 +431,7 @@ impl QkPrep<'_> {
         // live `step_meta` buffer, and the stream is live.
         let status = unsafe {
             match pos_ptr {
-                Some(ptr) => mantleCudaDecodeQkPrepDev(
+                Some(ptr) => mantleCudaDecodeQkPrepRowsDev(
                     q_in,
                     k_in,
                     q_out,
@@ -436,6 +447,7 @@ impl QkPrep<'_> {
                     half,
                     n_heads_q,
                     n_heads_k,
+                    rows_cuda,
                     self.eps,
                     cuda.stream,
                 ),

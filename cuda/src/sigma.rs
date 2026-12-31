@@ -665,6 +665,45 @@ pub fn scale_row_llama4_dev(
     )
 }
 
+/// Batched Llama 4 query scale reading `start_pos` from `step_meta[1]` on device
+/// so captured block graphs stay position-independent.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_rows_llama4_dev(
+    cuda: &Cuda,
+    q: &mut DeviceBuffer,
+    n_rows: usize,
+    period: usize,
+    q_dim: usize,
+    step_meta: &DeviceBuffer,
+    beta: f64,
+    original_max: i64,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleRowsLlama4F32";
+    require_f32(OP, q, n_rows * q_dim, "q")?;
+    let n_rows_c = dim(OP, "n_rows", n_rows)?;
+    let period_c = dim(OP, "period", period)?;
+    let q_dim_c = dim(OP, "q_dim", q_dim)?;
+    let pos_ptr = step_meta.i32_const_at(OP, 1)?;
+    let q_ptr = q.f32_ptr(OP)?;
+    // SAFETY: `q` holds `n_rows * q_dim` floats, `step_meta[1]` holds the device pos, and stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaScaleRowsLlama4F32(
+                q_ptr,
+                n_rows_c,
+                period_c,
+                q_dim_c,
+                0,
+                pos_ptr,
+                beta,
+                original_max,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Adds the Sigma output prior `(coef * dot_f64(z[r % z_rows], E[v])) as f32`
 /// to `logits` in place. When `guided` is true, `logits` holds `2 * z_rows`
 /// rows and the same prior delta is applied to both branches.

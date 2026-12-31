@@ -316,7 +316,7 @@ __global__ void df_qk_prep_kernel(
   }
   const size_t head_off = static_cast<size_t>(h) * head_dim;
   const size_t base = row_off + head_off;
-  const int pos_val = pos_ptr ? *pos_ptr : (pos + row);
+  const int pos_val = (pos_ptr ? *pos_ptr : pos) + row;
   if (head_dim <= 256) {
     df_prep_head(src + base, bias ? bias + head_off : nullptr, w, inv_freq,
                  head_buf, red, pos_val, rope_scale, head_dim, half, eps);
@@ -645,6 +645,21 @@ int mantleCudaDecodeQkPrep(const float *q_in, const float *k_in, float *q_out,
                                k_w, inv_freq, nullptr, pos, rope_scale,
                                head_dim, half, n_heads_q, n_heads_k, 1, eps,
                                stream);
+}
+
+int mantleCudaDecodeQkPrepRowsDev(const float *q_in, const float *k_in,
+                                  float *q_out, float *k_out,
+                                  const float *q_bias, const float *k_bias,
+                                  const float *q_w, const float *k_w,
+                                  const double *inv_freq, const int *pos_ptr,
+                                  float rope_scale, int head_dim, int half,
+                                  int n_heads_q, int n_heads_k, int n_rows,
+                                  float eps, cudaStream_t stream) {
+  if (!pos_ptr)
+    return cudaErrorInvalidValue;
+  return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                               k_w, inv_freq, pos_ptr, 0, rope_scale, head_dim,
+                               half, n_heads_q, n_heads_k, n_rows, eps, stream);
 }
 
 int mantleCudaDecodeQkPrepDev(const float *q_in, const float *k_in,

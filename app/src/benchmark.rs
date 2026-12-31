@@ -1109,7 +1109,11 @@ fn bench_sigma_session<B: mantle_engine::diffusion::SigmaBackend>(
                         prompt_duration: s.prompt_duration,
                         generation_duration: s.draft + s.verify,
                         spec_rounds: s.rounds,
-                        spec_drafted: s.rounds * params.spec.draft_width,
+                        spec_drafted: if s.drafted > 0 {
+                            s.drafted
+                        } else {
+                            s.rounds * params.spec.draft_width
+                        },
                         spec_accepted: s.accepted,
                         ..Stats::default()
                     }

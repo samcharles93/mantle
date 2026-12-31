@@ -9,7 +9,7 @@
 //! readout so intermediate denoising steps transfer only `[rows, embed_dim]`
 //! `f64` values across PCIe instead of `[rows, vocab]` logits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use mantle_engine::diffusion::{
@@ -26,13 +26,14 @@ use super::cost;
 use super::looped::copy_d2d;
 use super::prefill::{Batch, Gemm};
 use super::{
-    DeviceError, DeviceHeadInput, DeviceKvType, DeviceModel, DeviceOptions, ResidencyReport,
-    Resident, WeightCache, branch_scale, matvec_selected_ready, shape, unsupported, upload_weight,
+    DeviceError, DeviceFfn, DeviceHeadInput, DeviceKvStorage, DeviceKvType, DeviceModel,
+    DeviceOptions, ResidencyReport, Resident, ResidentLayout, WeightCache, branch_scale,
+    matvec_selected_ready, shape, unsupported, upload_step_meta, upload_weight,
 };
 use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
-    Cuda, DeviceBuffer, add_bias_rows, add_vectors_n, argmax_into_n, argmax_rows_into,
-    logit_softcap, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
+    Cuda, CudaError, DeviceBuffer, add_bias_rows, add_vectors_n, argmax_into_n, argmax_rows_into,
+    ffi, logit_softcap, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
     sigma_add_prior, sigma_softmax_e,
 };
 
@@ -118,6 +119,61 @@ impl SigmaScratch {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct SigmaDenoiseGraphKey {
+    rows: usize,
+    run_guided: bool,
+    has_selfcond: bool,
+    need_argmax: bool,
+    batch_x: usize,
+    ss_x_in: usize,
+}
+
+struct SigmaGraphExec {
+    handle: ffi::CudaGraphExec,
+}
+
+impl SigmaGraphExec {
+    fn launch(&self, cuda: &Cuda) -> Result<(), CudaError> {
+        cuda.launch_graph(self.handle)
+    }
+}
+
+impl Drop for SigmaGraphExec {
+    fn drop(&mut self) {
+        if let Err(error) = Cuda::destroy_graph_exec(self.handle) {
+            eprintln!("{error}");
+        }
+    }
+}
+
+fn capture_sigma_graph(
+    model: &mut DeviceModel,
+    launch: &mut impl FnMut(&mut DeviceModel) -> Result<(), DeviceError>,
+) -> Result<SigmaGraphExec, DeviceError> {
+    model.cuda.begin_graph_capture()?;
+    let launch_result = launch(model);
+    let graph_result = model.cuda.end_graph_capture();
+    let graph = match (launch_result, graph_result) {
+        (Ok(()), Ok(g)) => g,
+        (Err(e), Ok(g)) => {
+            let _ = Cuda::destroy_graph(g);
+            return Err(e);
+        }
+        (Ok(()), Err(e)) => return Err(e.into()),
+        (Err(e), Err(_)) => return Err(e),
+    };
+    let exec = match Cuda::instantiate_graph(graph) {
+        Ok(exec) => exec,
+        Err(e) => {
+            let _ = Cuda::destroy_graph(graph);
+            return Err(e.into());
+        }
+    };
+    let _ = Cuda::destroy_graph(graph);
+    Ok(SigmaGraphExec { handle: exec })
+}
+
 /// Device-resident `nemotron_labs_sigma` model wrapping [`DeviceModel`].
 pub struct DeviceSigma {
     /// Extra Sigma buffers drop before `model` (which owns `Cuda`).
@@ -131,6 +187,11 @@ pub struct DeviceSigma {
     batch: Option<(usize, Batch)>,
     /// Reusable Sigma conditioning + readout scratch (lazily grown).
     sigma_scratch: Option<SigmaScratch>,
+    /// Keys that have completed one direct warmup run (initialising lazy
+    /// `cudaFuncSetAttribute` / cuBLAS state) and are ready for graph capture.
+    denoise_warmed: HashSet<SigmaDenoiseGraphKey>,
+    /// Cached CUDA graphs for [`Self::denoise_step`]; must drop before `model`.
+    denoise_graphs: HashMap<SigmaDenoiseGraphKey, SigmaGraphExec>,
     model: DeviceModel,
     config: SigmaConfig,
     gamma_bounds: [f64; 2],
@@ -402,7 +463,7 @@ impl DeviceSigma {
             ));
         }
 
-        Ok(Self {
+        let mut sigma = Self {
             diffusion_head,
             input_linear,
             selfcond_linear,
@@ -410,6 +471,8 @@ impl DeviceSigma {
             e,
             batch: None,
             sigma_scratch: None,
+            denoise_warmed: HashSet::new(),
+            denoise_graphs: HashMap::new(),
             model,
             config,
             gamma_bounds,
@@ -417,7 +480,56 @@ impl DeviceSigma {
             hidden,
             embed_dim,
             capture: false,
-        })
+        };
+        // Pre-warm cuBLAS kernels for dense Sigma conditioning projections so
+        // step 0 of decoding does not pay cold JIT-init latency.
+        if matches!(
+            sigma.input_linear.layout,
+            ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+        ) || matches!(
+            sigma.gamma_linear.layout,
+            ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+        ) {
+            let warmup_rows = 32.min(sigma.max_batch()).max(1);
+            let (cap, mut batch) = sigma.take_batch(warmup_rows)?;
+            let mut ss = sigma.take_sigma_scratch(warmup_rows, warmup_rows)?;
+            let warm_res = (|| -> Result<(), DeviceError> {
+                let cuda = &sigma.model.cuda;
+                let gemm = Gemm::new(cuda, &sigma.model.blas, sigma.model.mma_terms);
+                if matches!(
+                    sigma.input_linear.layout,
+                    ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+                ) {
+                    gemm.project(
+                        Op::Embed,
+                        &mut batch.gemm,
+                        &sigma.input_linear,
+                        &ss.x_in,
+                        &mut batch.x,
+                        warmup_rows,
+                    )?;
+                }
+                if matches!(
+                    sigma.gamma_linear.layout,
+                    ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+                ) {
+                    gemm.project(
+                        Op::Embed,
+                        &mut batch.gemm,
+                        &sigma.gamma_linear,
+                        &ss.gamma_emb,
+                        &mut ss.gamma_proj,
+                        1,
+                    )?;
+                }
+                cuda.synchronize()?;
+                Ok(())
+            })();
+            sigma.put_batch(cap, batch);
+            sigma.sigma_scratch = Some(ss);
+            warm_res?;
+        }
+        Ok(sigma)
     }
 
     pub fn config(&self) -> &SigmaConfig {
@@ -874,167 +986,253 @@ impl DeviceSigma {
         let mut ss = self.take_sigma_scratch(rows, total_rows)?;
         let res = (|| -> Result<DeviceDenoise, DeviceError> {
             let mut out = DeviceDenoise::default();
-            // 1. Continuous input prep directly into `batch.x` on device.
+            let has_selfcond = x_sc.is_some() && self.selfcond_linear.is_some();
+            let need_argmax = need == DeviceDenoiseNeed::Argmax;
+            let all_layers_graphable = self
+                .model
+                .layers
+                .iter()
+                .all(|l| matches!(l.ffn, DeviceFfn::Dense(_)));
+            let kv_ok = self.model.kv.iter().flatten().all(|k| {
+                matches!(
+                    k.storage,
+                    DeviceKvStorage::F16 { .. } | DeviceKvStorage::Q8 { .. }
+                )
+            });
+            let graph_eligible = self.model.graphs.enabled
+                && !self.capture
+                && self.model.cuda.profile_handle().is_none()
+                && all_layers_graphable
+                && kv_ok;
+
+            // Upload all per-step host inputs outside any CUDA graph capture.
+            ss.x_in.upload_f32_at(&self.model.cuda, 0, &x_in_host)?;
+            if !self.config.replaid_disable_time_conditioning {
+                let embed = gamma_embed(gamma);
+                ss.gamma_emb.upload_f32_at(&self.model.cuda, 0, &embed)?;
+            }
+            if let Some(x_sc) = x_sc
+                && self.selfcond_linear.is_some()
             {
-                let cuda = &self.model.cuda;
-                let gemm = Gemm::new(cuda, &self.model.blas, self.model.mma_terms);
-                ss.x_in.upload_f32_at(cuda, 0, &x_in_host)?;
-                gemm.project(
-                    Op::Embed,
-                    &mut batch.gemm,
-                    &self.input_linear,
-                    &ss.x_in,
-                    &mut batch.x,
-                    rows,
-                )?;
-                if run_guided {
-                    copy_d2d(cuda, &batch.x, rows * hidden, &batch.x, 0, rows * hidden)?;
+                let scale = (ed as f64).sqrt();
+                let scaled: Vec<f32> = x_sc.iter().map(|&v| (v * scale) as f32).collect();
+                ss.x_sc.upload_f32_at(&self.model.cuda, 0, &scaled)?;
+            }
+            let prior_coef = alpha / sigma_sq;
+            if !self.config.replaid_disable_output_prior {
+                if graph_eligible {
+                    let z_scaled: Vec<f64> = z.iter().map(|&v| v * prior_coef).collect();
+                    ss.z_dev
+                        .upload_f64_prefix_async(&self.model.cuda, &z_scaled)?;
+                } else {
+                    ss.z_dev.upload_f64_prefix_async(&self.model.cuda, z)?;
                 }
-                if !self.config.replaid_disable_time_conditioning {
-                    let embed = gamma_embed(gamma);
-                    ss.gamma_emb.upload_f32_at(cuda, 0, &embed)?;
-                    gemm.project(
-                        Op::Embed,
-                        &mut batch.gemm,
-                        &self.gamma_linear,
-                        &ss.gamma_emb,
-                        &mut ss.gamma_proj,
-                        1,
-                    )?;
-                    add_bias_rows(cuda, &mut batch.x, &ss.gamma_proj, total_rows, hidden)?;
-                }
-                if let Some(x_sc) = x_sc
-                    && let Some(sc_weight) = &self.selfcond_linear
+            }
+            if graph_eligible {
+                let pos_u32 = u32::try_from(pos)
+                    .map_err(|_| shape("step_meta", format!("pos {pos} exceeds u32")))?;
+                upload_step_meta(&self.model.cuda, &self.model.step_meta, pos_u32, pos, pos)?;
+            }
+
+            let input_linear = &self.input_linear;
+            let gamma_linear = &self.gamma_linear;
+            let selfcond_linear = self.selfcond_linear.as_ref();
+            let diffusion_head = &self.diffusion_head;
+            let e = &self.e;
+            let disable_time = self.config.replaid_disable_time_conditioning;
+            let disable_prior = self.config.replaid_disable_output_prior;
+            let vocab_stride = diffusion_head.rows;
+            let capture_flag = self.capture;
+
+            let run_gpu_body = |model: &mut DeviceModel,
+                                batch: &mut Batch,
+                                ss: &mut SigmaScratch,
+                                use_dev_pos: bool,
+                                coef: f64,
+                                out: &mut DeviceDenoise|
+             -> Result<(), DeviceError> {
+                batch.gemm.reuse = Default::default();
                 {
-                    let scale = (ed as f64).sqrt();
-                    let scaled: Vec<f32> = x_sc.iter().map(|&v| (v * scale) as f32).collect();
-                    ss.x_sc.upload_f32_at(cuda, 0, &scaled)?;
+                    let cuda = &model.cuda;
+                    let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
                     gemm.project(
                         Op::Embed,
                         &mut batch.gemm,
-                        sc_weight,
-                        &ss.x_sc,
-                        &mut batch.proj,
+                        input_linear,
+                        &ss.x_in,
+                        &mut batch.x,
                         rows,
                     )?;
-                    // Self-conditioning applies to the conditional branch only.
-                    add_vectors_n(cuda, &mut batch.x, &batch.proj, rows * hidden)?;
+                    if run_guided {
+                        copy_d2d(cuda, &batch.x, rows * hidden, &batch.x, 0, rows * hidden)?;
+                    }
+                    if !disable_time {
+                        gemm.project(
+                            Op::Embed,
+                            &mut batch.gemm,
+                            gamma_linear,
+                            &ss.gamma_emb,
+                            &mut ss.gamma_proj,
+                            1,
+                        )?;
+                        add_bias_rows(cuda, &mut batch.x, &ss.gamma_proj, total_rows, hidden)?;
+                    }
+                    if has_selfcond && let Some(sc_weight) = selfcond_linear {
+                        gemm.project(
+                            Op::Embed,
+                            &mut batch.gemm,
+                            sc_weight,
+                            &ss.x_sc,
+                            &mut batch.proj,
+                            rows,
+                        )?;
+                        // Self-conditioning applies to the conditional branch only.
+                        add_vectors_n(cuda, &mut batch.x, &batch.proj, rows * hidden)?;
+                    }
+                    if capture_flag {
+                        out.h = vec![0.0f32; rows * hidden];
+                        batch.x.download_f32_prefix(cuda, &mut out.h)?;
+                    }
                 }
-                if self.capture {
-                    out.h = vec![0.0f32; rows * hidden];
-                    batch.x.download_f32_prefix(cuda, &mut out.h)?;
+
+                // 2. Bidirectional backbone pass (all layers, reusing DeviceModel).
+                if use_dev_pos {
+                    model.run_staged_bidirectional_block_dev_pos(batch, true, rows, run_guided)?;
+                } else {
+                    model.run_staged_bidirectional_block(batch, pos, pos, rows, run_guided)?;
                 }
-            }
 
-            // 2. Bidirectional backbone pass (all layers, reusing DeviceModel).
-            self.model
-                .run_staged_bidirectional_block(&mut batch, pos, pos, rows, run_guided)?;
-
-            // 3. Final RMSNorm + diffusion head projection + output prior + readout.
-            let cuda = &self.model.cuda;
-            let eps = self.model.rms_epsilon;
-            let DeviceHeadInput::Norm(output_norm) = &self.model.head_input else {
-                return Err(unsupported("expected single-stream output_norm"));
-            };
-            {
-                let _norm = span!(
-                    cuda,
-                    Op::RmsNorm,
-                    cost::rmsnorm(total_rows, hidden),
-                    "sigma output_norm [{total_rows}x{hidden}]"
-                );
-                rmsnorm_rows(
-                    cuda,
-                    &mut batch.normed,
-                    &batch.x,
-                    output_norm,
-                    eps,
-                    hidden,
+                // 3. Final RMSNorm + diffusion head projection + output prior + readout.
+                let cuda = &model.cuda;
+                let eps = model.rms_epsilon;
+                let DeviceHeadInput::Norm(output_norm) = &model.head_input else {
+                    return Err(unsupported("expected single-stream output_norm"));
+                };
+                {
+                    let _norm = span!(
+                        cuda,
+                        Op::RmsNorm,
+                        cost::rmsnorm(total_rows, hidden),
+                        "sigma output_norm [{total_rows}x{hidden}]"
+                    );
+                    rmsnorm_rows(
+                        cuda,
+                        &mut batch.normed,
+                        &batch.x,
+                        output_norm,
+                        eps,
+                        hidden,
+                        total_rows,
+                    )?;
+                }
+                if capture_flag {
+                    out.hidden = vec![0.0f32; rows * hidden];
+                    batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
+                }
+                let gemm = Gemm::new(cuda, &model.blas, model.mma_terms);
+                gemm.project(
+                    Op::LmHead,
+                    &mut batch.gemm,
+                    diffusion_head,
+                    &batch.normed,
+                    &mut ss.logits,
                     total_rows,
                 )?;
-            }
-            if self.capture {
-                out.hidden = vec![0.0f32; rows * hidden];
-                batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
-            }
-            let gemm = Gemm::new(cuda, &self.model.blas, self.model.mma_terms);
-            gemm.project(
-                Op::LmHead,
-                &mut batch.gemm,
-                &self.diffusion_head,
-                &batch.normed,
-                &mut ss.logits,
-                total_rows,
-            )?;
 
-            let vocab_stride = self.diffusion_head.rows;
-            if !self.config.replaid_disable_output_prior {
-                let _prior = span!(
-                    cuda,
-                    Op::Residual,
-                    Cost::traffic(2 * total_rows * vocab_stride * 4 + rows * ed * 8),
-                    "sigma output prior [{rows}x{vocab}]"
-                );
-                ss.z_dev.upload_f64_prefix_async(cuda, z)?;
-                sigma_add_prior(
-                    cuda,
-                    &mut ss.logits,
-                    &ss.z_dev,
-                    &self.e,
+                if !disable_prior {
+                    let _prior = span!(
+                        cuda,
+                        Op::Residual,
+                        Cost::traffic(2 * total_rows * vocab_stride * 4 + rows * ed * 8),
+                        "sigma output prior [{rows}x{vocab}]"
+                    );
+                    sigma_add_prior(
+                        cuda,
+                        &mut ss.logits,
+                        &ss.z_dev,
+                        e,
+                        rows,
+                        run_guided,
+                        vocab,
+                        vocab_stride,
+                        ed,
+                        coef,
+                    )?;
+                }
+
+                if need_argmax {
+                    let _argmax = span!(
+                        cuda,
+                        Op::LmHead,
+                        Cost::traffic(rows * vocab_stride * 4 + rows * 4),
+                        "sigma argmax [{rows}x{vocab}]"
+                    );
+                    argmax_rows_into(cuda, &ss.logits, rows, vocab, vocab_stride, &mut ss.argmax)?;
+                } else {
+                    let _readout = span!(
+                        cuda,
+                        Op::LmHead,
+                        Cost::traffic(
+                            total_rows * vocab_stride * 4
+                                + total_rows * ed * 8
+                                + vocab_stride * ed * 8,
+                        ),
+                        "sigma softmax_e [{total_rows}x{vocab}]"
+                    );
+                    sigma_softmax_e(
+                        cuda,
+                        &ss.logits,
+                        e,
+                        &mut ss.x_out,
+                        total_rows,
+                        vocab,
+                        vocab_stride,
+                        ed,
+                    )?;
+                }
+                Ok(())
+            };
+
+            if graph_eligible {
+                let key = SigmaDenoiseGraphKey {
                     rows,
                     run_guided,
-                    vocab,
-                    vocab_stride,
-                    ed,
-                    alpha / sigma_sq,
+                    has_selfcond,
+                    need_argmax,
+                    batch_x: batch.x.address(),
+                    ss_x_in: ss.x_in.address(),
+                };
+                if let Some(exec) = self.denoise_graphs.get(&key) {
+                    exec.launch(&self.model.cuda)?;
+                } else if self.denoise_warmed.contains(&key) {
+                    let exec = capture_sigma_graph(&mut self.model, &mut |model| {
+                        run_gpu_body(model, &mut batch, &mut ss, true, 1.0, &mut out)
+                    })?;
+                    exec.launch(&self.model.cuda)?;
+                    self.denoise_graphs.insert(key, exec);
+                } else {
+                    run_gpu_body(&mut self.model, &mut batch, &mut ss, true, 1.0, &mut out)?;
+                    self.denoise_warmed.insert(key);
+                }
+            } else {
+                run_gpu_body(
+                    &mut self.model,
+                    &mut batch,
+                    &mut ss,
+                    false,
+                    prior_coef,
+                    &mut out,
                 )?;
             }
 
+            let cuda = &self.model.cuda;
             match need {
                 DeviceDenoiseNeed::Argmax => {
-                    {
-                        let _argmax = span!(
-                            cuda,
-                            Op::LmHead,
-                            Cost::traffic(rows * vocab_stride * 4 + rows * 4),
-                            "sigma argmax [{rows}x{vocab}]"
-                        );
-                        argmax_rows_into(
-                            cuda,
-                            &ss.logits,
-                            rows,
-                            vocab,
-                            vocab_stride,
-                            &mut ss.argmax,
-                        )?;
-                    }
                     out.argmax = vec![0i32; rows];
                     ss.argmax.download_i32_prefix(cuda, &mut out.argmax)?;
                     out.nfe = 1;
                 }
                 DeviceDenoiseNeed::Mean | DeviceDenoiseNeed::Logits => {
-                    {
-                        let _readout = span!(
-                            cuda,
-                            Op::LmHead,
-                            Cost::traffic(
-                                total_rows * vocab_stride * 4
-                                    + total_rows * ed * 8
-                                    + vocab_stride * ed * 8,
-                            ),
-                            "sigma softmax_e [{total_rows}x{vocab}]"
-                        );
-                        sigma_softmax_e(
-                            cuda,
-                            &ss.logits,
-                            &self.e,
-                            &mut ss.x_out,
-                            total_rows,
-                            vocab,
-                            vocab_stride,
-                            ed,
-                        )?;
-                    }
                     let mut x_all = vec![0.0f64; total_rows * ed];
                     ss.x_out.download_f64_prefix(cuda, &mut x_all)?;
                     if run_guided {

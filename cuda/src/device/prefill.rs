@@ -67,31 +67,33 @@
 use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, Fp4ChunkStaging, GemmShape, Int8Decode, PrefillBias,
     Q8ChunkStaging, QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget,
-    ResidualRmsNorm, SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors,
-    add_vectors_n, apply_mrope_rows, apply_rope_rows, aq_matvec_batch_raw,
-    attention_batch_fp4_biased, attention_inner_f16_cache, attention_inner_f16_cache_batch,
-    attention_inner_mixed_cache, attention_inner_mixed_cache_batch, attention_prefill_f16,
-    attention_prefill_f16_supported, attention_prefill_fp4, attention_prefill_fp4_ring,
-    attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
-    copy_strided_rows, deltanet_conv_silu_batch, deltanet_conv_silu_batch_snaps,
-    deltanet_conv_silu_decode_batch_ptrs, deltanet_decode_batch_ptrs, deltanet_prefill_batch,
-    deltanet_prefill_batch_snaps, deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs,
-    hadamard_heads, logit_softcap, mamba_conv_silu_dt_decode_batch_ptrs,
-    mamba_conv_silu_dt_prefill, mamba_ssm_scan_decode_batch_ptrs, mamba_ssm_scan_prefill,
-    qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_snapshot_tail_batch,
-    qsa_update_tail_batch, quant_batch_mma_supported, quant_decode_quantize_x_batch,
-    quant_matvec_aq4_batch_mma_hilo, quant_matvec_aq4_gate_up_act_batch_mma,
-    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
-    quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch,
-    quant_matvec_k6_batch_mma_hilo, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo,
-    quant_matvec_q4_gate_up_act_batch_mma, quant_matvec_table_batch,
-    quant_matvec_table_batch_mma_hilo, quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next,
-    repeat_streams_rows, rmsnorm, rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows,
-    round_bf16_n, scale_add, scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4,
+    ResidualRmsNorm, SigmaBlockAttnArgs, SigmaBlockAttnExtArgs, SigmaPrefixKv, TableFormat,
+    add_bias_rows, add_vectors, add_vectors_n, apply_mrope_rows, apply_rope_rows,
+    aq_matvec_batch_raw, attention_batch_fp4_biased, attention_inner_f16_cache,
+    attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
+    attention_prefill_fp4, attention_prefill_fp4_ring, attention_prefill_q8,
+    attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
+    deltanet_conv_silu_batch, deltanet_conv_silu_batch_snaps, deltanet_conv_silu_decode_batch_ptrs,
+    deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_batch_snaps,
+    deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs, hadamard_heads, logit_softcap,
+    mamba_conv_silu_dt_decode_batch_ptrs, mamba_conv_silu_dt_prefill,
+    mamba_ssm_scan_decode_batch_ptrs, mamba_ssm_scan_prefill, qsa_compress_blocks_batch,
+    qsa_prep_queries_batch, qsa_snapshot_tail_batch, qsa_update_tail_batch,
+    quant_batch_mma_supported, quant_decode_quantize_x_batch, quant_matvec_aq4_batch_mma_hilo,
+    quant_matvec_aq4_gate_up_act_batch_mma, quant_matvec_cached_batch,
+    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
+    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
+    quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
+    rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
+    scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, scale_rows_llama4_dev,
     shortconv_depthwise_batch, shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate,
-    sigma_block_attention, silu_mul_n, small_bf16_matmul2_f32, small_f32_matmul2_f32,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4,
-    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
+    sigma_block_attention, sigma_block_attention_ext, silu_mul_n, small_bf16_matmul2_f32,
+    small_f32_matmul2_f32, split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows,
+    store_kv_fp4_rows, store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -2957,6 +2959,7 @@ impl DeviceModel {
                 ranges: None,
                 qsa_rollback: None,
                 sidecar_taps: None,
+                step_meta: None,
             },
         );
         batch.n = saved_n;
@@ -3223,6 +3226,44 @@ impl DeviceModel {
                 pos_start,
                 block_len,
                 guided,
+                use_dev_pos: false,
+            },
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::run_staged_bidirectional_block`] that reads the live
+    /// prefix length from `self.step_meta[0]` and RoPE/Llama4 position from
+    /// `self.step_meta[1]` so a captured CUDA graph stays position-independent.
+    pub(super) fn run_staged_bidirectional_block_dev_pos(
+        &mut self,
+        batch: &mut Batch,
+        with_prefix: bool,
+        block_len: usize,
+        guided: bool,
+    ) -> Result<(), DeviceError> {
+        let owned_end = self.owned_layer_end();
+        if owned_end != self.layers.len() {
+            return Err(unsupported(
+                "bidirectional block forward requires all layers to own KV caches",
+            ));
+        }
+        let rows = if guided { block_len * 2 } else { block_len };
+        batch.n = rows;
+        self.prefill_owned_layers_target(
+            BatchInput::Staged { rows },
+            batch,
+            owned_end,
+            CudaBatchTarget::BidirectionalBlock {
+                prefix_len: usize::from(with_prefix),
+                pos_start: 0,
+                block_len,
+                guided,
+                use_dev_pos: true,
             },
             false,
             false,
@@ -3255,6 +3296,7 @@ impl DeviceModel {
             kv,
             specache,
             scratch,
+            step_meta,
             embedding,
             embedding_norm,
             per_layer,
@@ -3691,6 +3733,7 @@ impl DeviceModel {
                                 .filter(|hr| hr.armed)
                                 .and_then(|hr| hr.qsa.iter_mut().find(|rb| rb.layer == index)),
                             sidecar_taps: sidecar_capture.as_mut().zip(sidecar_slot),
+                            step_meta: Some(step_meta),
                         },
                     )?;
                 }
@@ -4538,6 +4581,7 @@ enum CudaBatchTarget<'a, 'b> {
         pos_start: usize,
         block_len: usize,
         guided: bool,
+        use_dev_pos: bool,
     },
 }
 
@@ -4553,11 +4597,13 @@ impl<'b> CudaBatchTarget<'_, 'b> {
                 pos_start,
                 block_len,
                 guided,
+                use_dev_pos,
             } => CudaBatchTarget::BidirectionalBlock {
                 prefix_len: *prefix_len,
                 pos_start: *pos_start,
                 block_len: *block_len,
                 guided: *guided,
+                use_dev_pos: *use_dev_pos,
             },
         }
     }
@@ -6970,6 +7016,7 @@ struct AttentionArgs<'a> {
     ranges: Option<&'a DeviceBuffer>,
     qsa_rollback: Option<&'a mut QsaRollback>,
     sidecar_taps: Option<(&'a mut SidecarCapture, SidecarCaptureSlot)>,
+    step_meta: Option<&'a DeviceBuffer>,
 }
 
 /// Which attention launch a layer takes, in the reference's order of
@@ -7295,6 +7342,7 @@ fn run_attention_batch(
         ranges,
         qsa_rollback,
         sidecar_taps,
+        step_meta,
     } = args;
     let q_dim = n_head * attention.head_dim;
     let kv_stride = attention.kv_stride;
@@ -7530,6 +7578,7 @@ fn run_attention_batch(
             pos_start,
             block_len,
             guided,
+            use_dev_pos,
             ..
         } => {
             let _prep_range = span!(
@@ -7544,13 +7593,23 @@ fn run_attention_batch(
             } else {
                 0
             };
+            let dev_step_meta = if *use_dev_pos {
+                Some(step_meta.ok_or_else(|| {
+                    shape(
+                        "prefill attention",
+                        "dev-pos bidirectional block requires step_meta",
+                    )
+                })?)
+            } else {
+                None
+            };
             let run_half = |q_in: &DeviceBuffer,
                             q_out: &mut DeviceBuffer,
                             k_in: &DeviceBuffer,
                             k_out: &mut DeviceBuffer,
                             rows: usize|
              -> Result<(), CudaError> {
-                QkPrep {
+                let prep = QkPrep {
                     q: QkSide {
                         input: q_in,
                         output: q_out,
@@ -7571,8 +7630,12 @@ fn run_attention_batch(
                     pos: *pos_start,
                     rope_scale: attention.rope_scale,
                     eps,
+                };
+                if let Some(meta) = dev_step_meta {
+                    prep.run_rows_with_dev_pos(cuda, meta, rows)
+                } else {
+                    prep.run_rows(cuda, rows)
                 }
-                .run_rows(cuda, rows)
             };
             if *guided {
                 let half_q = block_len * q_dim;
@@ -7586,19 +7649,30 @@ fn run_attention_batch(
             } else {
                 run_half(q, q_normed, k, k_normed, n)?;
             }
-            if let Some((beta, original_max)) = attention.llama4_query_scale
-                && (*pos_start + *block_len) as i64 > original_max
-            {
-                scale_rows_llama4(
-                    cuda,
-                    q_normed,
-                    n,
-                    *block_len,
-                    q_dim,
-                    *pos_start,
-                    beta,
-                    original_max,
-                )?;
+            if let Some((beta, original_max)) = attention.llama4_query_scale {
+                if let Some(meta) = dev_step_meta {
+                    scale_rows_llama4_dev(
+                        cuda,
+                        q_normed,
+                        n,
+                        *block_len,
+                        q_dim,
+                        meta,
+                        beta,
+                        original_max,
+                    )?;
+                } else if (*pos_start + *block_len) as i64 > original_max {
+                    scale_rows_llama4(
+                        cuda,
+                        q_normed,
+                        n,
+                        *block_len,
+                        q_dim,
+                        *pos_start,
+                        beta,
+                        original_max,
+                    )?;
+                }
             }
         }
         CudaBatchTarget::Decode { seqs } => {
@@ -7820,6 +7894,7 @@ fn run_attention_batch(
         prefix_len,
         block_len,
         guided,
+        use_dev_pos,
         ..
     } = target
     {
@@ -7865,26 +7940,61 @@ fn run_attention_batch(
                 }
             }
         };
-        sigma_block_attention(
-            cuda,
-            SigmaBlockAttnArgs {
-                q: q_normed,
-                k_blk: k_normed,
-                v_blk: v,
-                prefix,
-                out: attn,
-                block_len,
-                prefix_len,
-                guided,
-                kv_stride,
-                head_dim: attention.head_dim,
-                n_head,
-                kv_heads: attention.kv_heads,
-                scale: attention.scale,
-                softcap,
-                window: attention.window,
-            },
-        )?;
+        if use_dev_pos && prefix_len > 0 {
+            let meta = step_meta.ok_or_else(|| {
+                shape(
+                    "prefill attention",
+                    "dev-pos bidirectional block requires step_meta",
+                )
+            })?;
+            sigma_block_attention_ext(
+                cuda,
+                SigmaBlockAttnExtArgs {
+                    q: q_normed,
+                    k_blk: k_normed,
+                    v_blk: v,
+                    prefix,
+                    out: attn,
+                    block_len,
+                    prefix_len: 0,
+                    prefix_len_dev: Some(meta),
+                    sink_logits: None,
+                    sparse_indices: None,
+                    sparse_len: 0,
+                    guided,
+                    causal_in_block: false,
+                    ring: cache.ring,
+                    kv_stride,
+                    head_dim: attention.head_dim,
+                    n_head,
+                    kv_heads: attention.kv_heads,
+                    scale: attention.scale,
+                    softcap,
+                    window: attention.window,
+                },
+            )?;
+        } else {
+            sigma_block_attention(
+                cuda,
+                SigmaBlockAttnArgs {
+                    q: q_normed,
+                    k_blk: k_normed,
+                    v_blk: v,
+                    prefix,
+                    out: attn,
+                    block_len,
+                    prefix_len,
+                    guided,
+                    kv_stride,
+                    head_dim: attention.head_dim,
+                    n_head,
+                    kv_heads: attention.kv_heads,
+                    scale: attention.scale,
+                    softcap,
+                    window: attention.window,
+                },
+            )?;
+        }
     } else if let Some(qsa) = sparse_qsa {
         if cache.ring || start_pos + n > cache.cache_len {
             return Err(unsupported(format!(

@@ -2987,7 +2987,7 @@ static inline int launchBatchGateUpActMMA(
                     y, outXq, outXsc, nullptr, nullptr, n, rows, rows >> 5,
                     false, false, false, false, stream));
             };
-            if (n <= 32) {
+            if (n <= 16) {
                 return runFewAndQuant();
             }
             const WideChoice choice = chooseWide<WType>(rows * 2, n, cols, tiledSingleBn(n));
@@ -2996,7 +2996,7 @@ static inline int launchBatchGateUpActMMA(
             }
             const int bn = (choice.kind == WideChoice::kWide)
                                ? choice.bn
-                               : (n <= 64 ? 64 : (n <= 96 ? 96 : 128));
+                               : (n <= 32 ? 32 : (n <= 64 ? 64 : (n <= 96 ? 96 : 128)));
             return launchBatchTile<WType, kAct>(
                 W_gate, W_up, bn, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, stream);
         };

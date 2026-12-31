@@ -1725,6 +1725,8 @@ pub struct SpecStats {
     pub rounds: usize,
     /// Drafted tokens accepted, excluding bonus tokens.
     pub accepted: usize,
+    /// Draft tokens drawn from the denoiser, which varies when the draft width adapts.
+    pub drafted: usize,
     pub committed: usize,
     /// The paper's AL: accepted draft tokens per round.
     pub mean_accepted_length: f64,
@@ -2126,6 +2128,39 @@ fn run_generate<B: SigmaBackend + ?Sized>(
     Ok((committed, stats))
 }
 
+/// Snap the adaptive draft width across `{8, 16, 32}`, capped to `max_block`.
+///
+/// Widths below 16 stay fixed so fixed small-width configs behave identically.
+fn next_adaptive_draft_width(
+    cur: usize,
+    max_block: usize,
+    ema_accepted: f64,
+    last_k: usize,
+) -> usize {
+    if max_block < 16 {
+        return max_block;
+    }
+    if cur <= 8 {
+        if max_block >= 16 && (ema_accepted >= 5.5 || last_k >= 7) {
+            16.min(max_block)
+        } else {
+            8
+        }
+    } else if cur <= 16 {
+        if max_block >= 32 && (ema_accepted >= 11.5 || last_k >= 14) {
+            32.min(max_block)
+        } else if ema_accepted < 4.5 && last_k < 5 {
+            8
+        } else {
+            16.min(max_block)
+        }
+    } else if ema_accepted < 8.5 && last_k < 10 {
+        16.min(max_block)
+    } else {
+        32.min(max_block)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generate_speculative<B: SigmaBackend + ?Sized>(
     backend: &mut B,
@@ -2148,10 +2183,10 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
             "self-speculative decoding needs `ar_head.weight` as the output projection",
         ));
     }
-    let block = config.draft_width;
-    if block < 2 || block > backend.max_batch() {
+    let max_block = config.draft_width;
+    if max_block < 2 || max_block > backend.max_batch() {
         return Err(unsupported(&format!(
-            "draft width {block} is outside [2,{}]",
+            "draft width {max_block} is outside [2,{}]",
             backend.max_batch()
         )));
     }
@@ -2188,7 +2223,9 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
     let mut next_ar = next_ar_vec[0];
 
     let mut committed: Vec<i32> = Vec::with_capacity(max_new);
-    let mut z = vec![0.0f64; block * ed];
+    let mut z = vec![0.0f64; max_block * ed];
+    let mut cur_block = if max_block >= 16 { 8 } else { max_block };
+    let mut ema_accepted = 3.5_f64;
     while committed.len() < max_new {
         if hooks.is_cancelled() {
             stats.cancelled = true;
@@ -2200,7 +2237,9 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
         // 1. Draft a whole block from pure noise. Drafts never use
         //    self-conditioning or guidance.
         let started = Instant::now();
-        noise.fill_normal(&mut z);
+        stats.drafted += cur_block;
+        let z_round = &mut z[..cur_block * ed];
+        noise.fill_normal(z_round);
         let mut draft = Vec::new();
         let mut cancelled = false;
         for i in 0..config.diffusion_calls {
@@ -2224,7 +2263,7 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
             } else {
                 DenoiseNeed::Mean
             };
-            let out = backend.denoise_step(&z, block, grid[i], None, 1.0, need)?;
+            let out = backend.denoise_step(z_round, cur_block, grid[i], None, 1.0, need)?;
             stats.nfe += out.nfe as usize;
             if hooks.is_cancelled() {
                 cancelled = true;
@@ -2236,7 +2275,7 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
             }
             transition(
                 Sampler::FreshX0,
-                &mut z,
+                z_round,
                 &out.x_guided,
                 grid[i],
                 grid[i + 1],
@@ -2281,6 +2320,12 @@ fn run_generate_speculative<B: SigmaBackend + ?Sized>(
         let accepted_kv = k.min(take);
         stats.accepted += accepted_kv;
         stats.rounds += 1;
+        ema_accepted = if stats.rounds == 1 {
+            k as f64
+        } else {
+            0.7 * ema_accepted + 0.3 * k as f64
+        };
+        cur_block = next_adaptive_draft_width(cur_block, max_block, ema_accepted, k);
 
         // 4. Always drop unaccepted draft KV rows before breaking or continuing
         //    so subsequent turns never see speculative tail entries.
