@@ -125,59 +125,58 @@ __global__ void small_matvec_multi_f32_kernel(
         local_row -= args.rows0;
     }
     const int seg_rows = (seg == 0) ? args.rows0 : args.rows1;
-    if (local_row >= seg_rows) {
-        return;
-    }
+    if (local_row < seg_rows) {
+        const int cols = args.cols;
+        const typename Policy::Elem* __restrict__ wbase = (seg == 0) ? args.w0 : args.w1;
+        const typename Policy::Elem* __restrict__ wrow =
+            wbase + static_cast<size_t>(local_row) * cols;
+        float* __restrict__ y = (seg == 0) ? args.y0 : args.y1;
 
-    const int cols = args.cols;
-    const typename Policy::Elem* __restrict__ wbase = (seg == 0) ? args.w0 : args.w1;
-    const typename Policy::Elem* __restrict__ wrow =
-        wbase + static_cast<size_t>(local_row) * cols;
-    float* __restrict__ y = (seg == 0) ? args.y0 : args.y1;
+        const int t_in_row = (W == 1) ? lane : threadIdx.x;
+        constexpr int STEP_THREADS = W * 32;
 
-    const int t_in_row = (W == 1) ? lane : threadIdx.x;
-    constexpr int STEP_THREADS = W * 32;
+        MANTLE_PDL_WAIT();
 
-    MANTLE_PDL_WAIT();
+        float acc = 0.0f;
+        const bool vec8 = ((cols & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(wrow) & Policy::VEC8_ALIGN) == 0)
+            && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
 
-    float acc = 0.0f;
-    const bool vec8 = ((cols & 7) == 0)
-        && ((reinterpret_cast<uintptr_t>(wrow) & Policy::VEC8_ALIGN) == 0)
-        && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
-
-    if (vec8) {
-        const int vec_cols = cols >> 3;
-        const float4* __restrict__ x_v = reinterpret_cast<const float4*>(x);
-        for (int idx = t_in_row; idx < vec_cols; idx += STEP_THREADS) {
-            const float4 x0 = __ldg(x_v + idx * 2);
-            const float4 x1 = __ldg(x_v + idx * 2 + 1);
-            acc = Policy::fma8(wrow, idx, x0, x1, acc);
+        if (vec8) {
+            const int vec_cols = cols >> 3;
+            const float4* __restrict__ x_v = reinterpret_cast<const float4*>(x);
+            for (int idx = t_in_row; idx < vec_cols; idx += STEP_THREADS) {
+                const float4 x0 = __ldg(x_v + idx * 2);
+                const float4 x1 = __ldg(x_v + idx * 2 + 1);
+                acc = Policy::fma8(wrow, idx, x0, x1, acc);
+            }
+        } else {
+            for (int c = t_in_row; c < cols; c += STEP_THREADS) {
+                acc = fmaf(Policy::load1(wrow + c), __ldg(x + c), acc);
+            }
         }
-    } else {
-        for (int c = t_in_row; c < cols; c += STEP_THREADS) {
-            acc = fmaf(Policy::load1(wrow + c), __ldg(x + c), acc);
-        }
-    }
 
-    acc = warp_reduce_sum(acc);
-    if constexpr (W == 1) {
-        if (lane == 0) {
-            y[local_row] = acc;
-        }
-    } else {
-        __shared__ float warp_sums[W];
-        if (lane == 0) {
-            warp_sums[warp] = acc;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float total = (lane < W) ? warp_sums[lane] : 0.0f;
-            total = warp_reduce_sum(total);
+        acc = warp_reduce_sum(acc);
+        if constexpr (W == 1) {
             if (lane == 0) {
-                y[local_row] = total;
+                y[local_row] = acc;
+            }
+        } else {
+            __shared__ float warp_sums[W];
+            if (lane == 0) {
+                warp_sums[warp] = acc;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float total = (lane < W) ? warp_sums[lane] : 0.0f;
+                total = warp_reduce_sum(total);
+                if (lane == 0) {
+                    y[local_row] = total;
+                }
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 template <typename Policy>
@@ -204,7 +203,8 @@ int launch_small_matvec(
             small_matvec_multi_f32_kernel<Policy, 8>,
             args,
             x);
-    } else if (args.cols >= 256 && total_rows <= 128) {
+    } else if ((args.cols >= 256 && total_rows <= 128) ||
+               (args.cols >= 1024 && total_rows <= 256 && mantle_device_cc_at_least<9>())) {
         err = mantle_launch_pdl(
             stream,
             dim3(static_cast<unsigned>(total_rows)),

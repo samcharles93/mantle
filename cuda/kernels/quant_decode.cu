@@ -47,6 +47,7 @@ __global__ void quant_decode_dp4a_kernel(const int8_t *__restrict__ q,
   const float total = qd_reduce_row_split<W>(sum, lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     y[row] = total;
+  MANTLE_PDL_TRIGGER();
 }
 
 // Multi-segment launch: up to six cached-int8 matrices that share one
@@ -98,6 +99,7 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
   const float total = qd_reduce_row_split<W>(sum, lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     qd_store_seg_row(segs[seg], lrow, total);
+  MANTLE_PDL_TRIGGER();
 }
 
 // Per-32-block int8 activation quantizer with one f32 scale per block.
@@ -112,6 +114,7 @@ __global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
   const int row = blockIdx.y;
   if (blk >= blocks_per_row)
     return;
+  MANTLE_PDL_WAIT();
   const size_t base = static_cast<size_t>(blk) * QD_BLOCK;
   const int n = static_cast<int>(
       min(static_cast<size_t>(QD_BLOCK), static_cast<size_t>(cols) - base));
@@ -122,6 +125,7 @@ __global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
   qd_quantize_block(value, valid, lane,
                     xq + static_cast<size_t>(row) * blocks_per_row * QD_BLOCK,
                     xs + static_cast<size_t>(row) * blocks_per_row, blk);
+  MANTLE_PDL_TRIGGER();
 }
 
 // Block-64 forward RHT (`H_64 * D`) followed by per-32-block int8 activation
@@ -137,6 +141,7 @@ __global__ void quant_decode_quantize_x_rht64_kernel(
   const int b0 = b64 * 2;
   if (b0 >= blocks_per_row)
     return;
+  MANTLE_PDL_WAIT();
   const int b1 = b0 + 1;
   const int lane = threadIdx.x;
   const int c0 = b0 * QD_BLOCK + lane;
@@ -155,6 +160,7 @@ __global__ void quant_decode_quantize_x_rht64_kernel(
   if (b1 < blocks_per_row) {
     qd_quantize_block(v1, valid1, lane, xq_row, xs_row, b1);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // Applies gated activation (SiLU or softcapped SwiGLU) to `topK` gate/up slots
@@ -170,6 +176,7 @@ __global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
   const int slot = blockIdx.y;
   if (blk >= blocksPerRow || slot >= topK)
     return;
+  MANTLE_PDL_WAIT();
   const int lane = threadIdx.x;
   const int col = blk * QD_BLOCK + lane;
   const int valid = col < width;
@@ -186,6 +193,7 @@ __global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
   qd_quantize_block(val, valid, lane,
                     actXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK,
                     actXs + static_cast<size_t>(slot) * blocksPerRow, blk);
+  MANTLE_PDL_TRIGGER();
 }
 
 // Block-64 RHT variant of `moe_act_quantize_kernel` for `tc2`/`tc3` down
@@ -200,6 +208,7 @@ __global__ void moe_act_quantize_rht64_kernel(
   const int b0 = b64 * 2;
   if (b0 >= blocksPerRow || slot >= topK)
     return;
+  MANTLE_PDL_WAIT();
   const int b1 = b0 + 1;
   const int lane = threadIdx.x;
   const int c0 = b0 * QD_BLOCK + lane;
@@ -233,6 +242,7 @@ __global__ void moe_act_quantize_rht64_kernel(
   if (b1 < blocksPerRow) {
     qd_quantize_block(v1, valid1, lane, xq_slot, xs_slot, b1);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 #define QD_MOE_TILE_M 8
@@ -511,9 +521,9 @@ int mantleCudaQuantDecodeQuantizeXBatch(const float *x, int8_t *xq, float *xs,
     return cudaErrorInvalidValue;
   const dim3 grid(static_cast<unsigned>(blocksPerRow),
                   static_cast<unsigned>(nRows));
-  quant_decode_quantize_x_kernel<<<grid, QD_WARP, 0, stream>>>(
-      x, xq, xs, cols, blocksPerRow);
-  return (int)cudaGetLastError();
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, QD_WARP, 0, quant_decode_quantize_x_kernel,
+      x, xq, xs, cols, blocksPerRow));
 }
 
 // Quantizes `x` [cols] into int8 blocks with one f32 scale per 32 elements.
@@ -539,9 +549,9 @@ int mantleCudaQuantDecodeQuantizeXRht64Batch(const float *x, int8_t *xq,
   const int blocks64 = (blocksPerRow + 1) >> 1;
   const dim3 grid(static_cast<unsigned>(blocks64),
                   static_cast<unsigned>(nRows));
-  quant_decode_quantize_x_rht64_kernel<<<grid, QD_WARP, 0, stream>>>(
-      x, xq, xs, cols, blocksPerRow);
-  return (int)cudaGetLastError();
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, QD_WARP, 0, quant_decode_quantize_x_rht64_kernel,
+      x, xq, xs, cols, blocksPerRow));
 }
 
 int mantleCudaQuantDecodeQuantizeXRht64(const float *x, int8_t *xq, float *xs,
@@ -753,10 +763,10 @@ int mantleCudaMoeActQuantize(const float *gateUp, int8_t *actXq, float *actXs,
     return cudaErrorInvalidValue;
   const dim3 grid(static_cast<unsigned>(blocksPerRow),
                   static_cast<unsigned>(topK));
-  moe_act_quantize_kernel<<<grid, QD_WARP, 0, stream>>>(
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, QD_WARP, 0, moe_act_quantize_kernel,
       gateUp, actXq, actXs, width, blocksPerRow, topK, layout, actMode, gateCap,
-      upCap);
-  return (int)cudaGetLastError();
+      upCap));
 }
 
 int mantleCudaMoeActQuantizeRht64(const float *gateUp, int8_t *actXq,
@@ -776,10 +786,10 @@ int mantleCudaMoeActQuantizeRht64(const float *gateUp, int8_t *actXq,
   const int blocks64 = (blocksPerRow + 1) >> 1;
   const dim3 grid(static_cast<unsigned>(blocks64),
                   static_cast<unsigned>(topK));
-  moe_act_quantize_rht64_kernel<<<grid, QD_WARP, 0, stream>>>(
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, QD_WARP, 0, moe_act_quantize_rht64_kernel,
       gateUp, actXq, actXs, width, blocksPerRow, topK, layout, actMode, gateCap,
-      upCap);
-  return (int)cudaGetLastError();
+      upCap));
 }
 
 int mantleCudaMoeTableDownAccumDp4a(

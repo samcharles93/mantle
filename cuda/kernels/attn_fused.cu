@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include "kv_fp4.h"
+#include "pdl.h"
 #include "quant_act.h"
 #include "reduce_utils.cuh"
 #include "rope.h"
@@ -29,21 +30,24 @@ __global__ void apply_rope_f32_inplace_kernel(
     int n_heads)
 {
   const int head = blockIdx.x;
-  if (head >= n_heads) return;
-  const int tid = threadIdx.x;
-  float* xh = x + (size_t)head * head_dim;
-  for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
-    float c, s;
-    rope_sincosf((double)pos, inv_freq[i], &s, &c);
-    c *= attn_scale;
-    s *= attn_scale;
-    const size_t i0 = i;
-    const size_t i1 = i + half;
-    float x0 = xh[i0];
-    float x1 = xh[i1];
-    xh[i0] = x0 * c - x1 * s;
-    xh[i1] = x0 * s + x1 * c;
+  if (head < n_heads) {
+    const int tid = threadIdx.x;
+    float* xh = x + (size_t)head * head_dim;
+    MANTLE_PDL_WAIT();
+    for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
+      float c, s;
+      rope_sincosf((double)pos, inv_freq[i], &s, &c);
+      c *= attn_scale;
+      s *= attn_scale;
+      const size_t i0 = i;
+      const size_t i1 = i + half;
+      float x0 = xh[i0];
+      float x1 = xh[i1];
+      xh[i0] = x0 * c - x1 * s;
+      xh[i1] = x0 * s + x1 * c;
+    }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaApplyRoPEInplaceF32(
@@ -66,9 +70,9 @@ __host__ int mantleCudaApplyRoPEInplaceF32(
   int block = 128;
   if (half < 128) block = 64;
   if (half < 64) block = 32;
-  apply_rope_f32_inplace_kernel<<<n_heads, block, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, n_heads, block, 0, apply_rope_f32_inplace_kernel,
       x, inv_freq, pos, attn_scale, head_dim, half, n_heads);
-  return cudaGetLastError();
 }
 
 // One block. Each thread converts multiple elements.
@@ -80,10 +84,12 @@ __global__ void store_kv_f16_row_kernel(
 {
   const int tid = threadIdx.x;
   uint16_t* dst = cache + (size_t)cache_pos * (size_t)kv_stride;
+  MANTLE_PDL_WAIT();
   for (size_t i = tid; i < (size_t)kv_stride; i += blockDim.x) {
     __half h = __float2half(src[i]);
     dst[i] = __half_as_ushort(h);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaStoreKVF16Row(
@@ -99,9 +105,9 @@ __host__ int mantleCudaStoreKVF16Row(
   int block = 256;
   if (kv_stride < 256) block = 128;
   if (kv_stride < 128) block = 64;
-  store_kv_f16_row_kernel<<<1, block, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, 1, block, 0, store_kv_f16_row_kernel,
       cache, src, cache_pos, kv_stride);
-  return cudaGetLastError();
 }
 
 // Q8 row quantizer. One warp owns one 32-element block of the row: lane `l`
@@ -132,9 +138,11 @@ __global__ void store_kv_q8_row_broadcast_kernel(
   const int warps = blockDim.x >> 5;
   int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
   float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
+  MANTLE_PDL_WAIT();
   for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
     quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaStoreKVQ8RowBroadcast(
@@ -150,9 +158,9 @@ __host__ int mantleCudaStoreKVQ8RowBroadcast(
       blocks_per_row <= 0) {
     return cudaErrorInvalidValue;
   }
-  store_kv_q8_row_broadcast_kernel<<<1, 256, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, 1, 256, 0, store_kv_q8_row_broadcast_kernel,
       q_cache, scales, src, cache_pos, kv_stride, blocks_per_row);
-  return cudaGetLastError();
 }
 
 // One launch applies RoPE in place to both the Q tensor [nHeadsQ, headDim]
@@ -182,6 +190,7 @@ __global__ void apply_rope_f32_pair_kernel(
   }
   const int tid = threadIdx.x;
   float* xh = x + (size_t)h * head_dim;
+  MANTLE_PDL_WAIT();
   for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
     float c, s;
     rope_sincosf((double)pos, inv_freq[i], &s, &c);
@@ -194,6 +203,7 @@ __global__ void apply_rope_f32_pair_kernel(
     xh[i0] = x0 * c - x1 * s;
     xh[i1] = x0 * s + x1 * c;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaApplyRoPEPairF32(
@@ -222,9 +232,9 @@ __host__ int mantleCudaApplyRoPEPairF32(
   int block = 128;
   if (half < 128) block = 64;
   if (half < 64) block = 32;
-  apply_rope_f32_pair_kernel<<<(unsigned)total_heads, block, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, (unsigned)total_heads, block, 0, apply_rope_f32_pair_kernel,
       xQ, xK, inv_freq, pos, attn_scale, head_dim, half, n_heads_q, n_heads_k);
-  return cudaGetLastError();
 }
 
 // One launch writes both the K and V f16 rows (grid = 2: block 0 -> K,
@@ -242,12 +252,14 @@ __global__ void store_kv_pair_f16_kernel(
   uint16_t* cache = (blockIdx.x == 0) ? k_cache : v_cache;
   const float* src = (blockIdx.x == 0) ? k_src : v_src;
   const int tid = threadIdx.x;
+  MANTLE_PDL_WAIT();
   const int slot = pos_ptr ? (*pos_ptr % cache_len) : cache_pos;
   uint16_t* dst = cache + (size_t)slot * (size_t)kv_stride;
   for (size_t i = tid; i < (size_t)kv_stride; i += blockDim.x) {
     __half h = __float2half(src[i]);
     dst[i] = __half_as_ushort(h);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 static __host__ int launch_store_kv_pairs_f16(
@@ -268,9 +280,9 @@ static __host__ int launch_store_kv_pairs_f16(
   int block = 256;
   if (kv_stride < 256) block = 128;
   if (kv_stride < 128) block = 64;
-  store_kv_pair_f16_kernel<<<2, block, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, 2, block, 0, store_kv_pair_f16_kernel,
       k_cache, v_cache, k_src, v_src, pos_ptr, cache_len, cache_pos, kv_stride);
-  return cudaGetLastError();
 }
 
 __host__ int mantleCudaStoreKVPairsF16(
@@ -326,12 +338,14 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
 
   const int lane = threadIdx.x & 31;
   const int warps = blockDim.x >> 5;
+  MANTLE_PDL_WAIT();
   const int slot = pos_ptr ? (*pos_ptr % cache_len) : cache_pos;
   int8_t* qdst = q_cache + (size_t)slot * (size_t)kv_stride;
   float* sdst = scales + (size_t)slot * (size_t)blocks_per_row;
   for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
     quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 static __host__ int launch_store_kv_pairs_q8_row_broadcast(
@@ -353,10 +367,10 @@ static __host__ int launch_store_kv_pairs_q8_row_broadcast(
       (pos_ptr ? cache_len <= 0 : cache_pos < 0)) {
     return cudaErrorInvalidValue;
   }
-  store_kv_pair_q8_row_broadcast_kernel<<<2, 256, 0, stream>>>(
+  return mantle_launch_pdl(
+      stream, 2, 256, 0, store_kv_pair_q8_row_broadcast_kernel,
       k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src,
       pos_ptr, cache_len, cache_pos, kv_stride, blocks_per_row);
-  return cudaGetLastError();
 }
 
 __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
@@ -470,12 +484,15 @@ __global__ void split_fused_q_gate_f32_kernel(
 {
   const size_t total = (size_t)n_head * (size_t)head_dim;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const size_t head = idx / (size_t)head_dim;
-  const size_t d = idx % (size_t)head_dim;
-  const size_t base = head * (size_t)(2 * head_dim);
-  q[idx] = fused[base + d];
-  gate[idx] = fused[base + (size_t)head_dim + d];
+  if (idx < total) {
+    const size_t head = idx / (size_t)head_dim;
+    const size_t d = idx % (size_t)head_dim;
+    const size_t base = head * (size_t)(2 * head_dim);
+    MANTLE_PDL_WAIT();
+    q[idx] = fused[base + d];
+    gate[idx] = fused[base + (size_t)head_dim + d];
+  }
+  MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaSplitFusedQGateF32(
@@ -486,11 +503,15 @@ __host__ int mantleCudaSplitFusedQGateF32(
     int head_dim,
     cudaStream_t stream)
 {
-  if (!q || !gate || !fused) {
+  if (!q || !gate || !fused || n_head <= 0 || head_dim <= 0) {
     return cudaErrorInvalidValue;
   }
-  return mantle_launch_2d_f32(
-      split_fused_q_gate_f32_kernel, n_head, head_dim, stream, q, gate, fused);
+  const size_t total = (size_t)n_head * (size_t)head_dim;
+  constexpr int kBlock = 256;
+  const size_t grid = (total + kBlock - 1) / kBlock;
+  return mantle_launch_pdl(
+      stream, (unsigned)grid, kBlock, 0, split_fused_q_gate_f32_kernel,
+      q, gate, fused, n_head, head_dim);
 }
 
 // Excise one disjoint chunk [src_pos, src_pos + count) -> [dst_pos, dst_pos + count)
@@ -827,19 +848,22 @@ __global__ void hadamard_heads_f32_kernel(
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int head = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
-  if (head >= n_heads_total) return;
-  float* xh = x + static_cast<size_t>(head) * (32 * E);
-  float v[E];
-  const int base = lane * E;
+  if (head < n_heads_total) {
+    float* xh = x + static_cast<size_t>(head) * (32 * E);
+    float v[E];
+    const int base = lane * E;
+    MANTLE_PDL_WAIT();
 #pragma unroll
-  for (int i = 0; i < E; i++) {
-    v[i] = xh[base + i];
-  }
-  fp4_rotate_head_warp<E, FORWARD>(v, lane);
+    for (int i = 0; i < E; i++) {
+      v[i] = xh[base + i];
+    }
+    fp4_rotate_head_warp<E, FORWARD>(v, lane);
 #pragma unroll
-  for (int i = 0; i < E; i++) {
-    xh[base + i] = v[i];
+    for (int i = 0; i < E; i++) {
+      xh[base + i] = v[i];
+    }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int E>
@@ -854,60 +878,63 @@ __global__ void hadamard_out_epilogue_f32_kernel(
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int h = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
-  if (h >= n_head) return;
-  constexpr int HD = 32 * E;
-  const size_t head_off = static_cast<size_t>(h) * HD;
-  float* ah = attn + head_off;
-  float v[E];
-  const int base = lane * E;
-#pragma unroll
-  for (int i = 0; i < E; i++) {
-    v[i] = ah[base + i];
-  }
-  fp4_rotate_head_warp<E, false>(v, lane);
-  if (gate != nullptr) {
-    if (gate_per_head != 0) {
-      const float gs = 1.0f / (1.0f + __expf(-gate[h]));
-#pragma unroll
-      for (int i = 0; i < E; i++) {
-        v[i] *= gs;
-      }
-    } else {
-      const float* gh = gate + head_off + base;
-#pragma unroll
-      for (int i = 0; i < E; i++) {
-        v[i] *= 1.0f / (1.0f + __expf(-gh[i]));
-      }
-    }
-  }
-#pragma unroll
-  for (int i = 0; i < E; i++) {
-    ah[base + i] = v[i];
-  }
-  if (xq != nullptr) {
-    // One 32-element Q8 block spans `32 / E` consecutive lanes (32, 16, 8, 4, 2).
-    float amax = 0.0f;
+  if (h < n_head) {
+    constexpr int HD = 32 * E;
+    const size_t head_off = static_cast<size_t>(h) * HD;
+    float* ah = attn + head_off;
+    float v[E];
+    const int base = lane * E;
+    MANTLE_PDL_WAIT();
 #pragma unroll
     for (int i = 0; i < E; i++) {
-      amax = fmaxf(amax, fabsf(v[i]));
+      v[i] = ah[base + i];
     }
-    constexpr int LANES_PER_Q8 = 32 / E;
+    fp4_rotate_head_warp<E, false>(v, lane);
+    if (gate != nullptr) {
+      if (gate_per_head != 0) {
+        const float gs = 1.0f / (1.0f + __expf(-gate[h]));
 #pragma unroll
-    for (int s = LANES_PER_Q8 / 2; s > 0; s >>= 1) {
-      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, s));
+        for (int i = 0; i < E; i++) {
+          v[i] *= gs;
+        }
+      } else {
+        const float* gh = gate + head_off + base;
+#pragma unroll
+        for (int i = 0; i < E; i++) {
+          v[i] *= 1.0f / (1.0f + __expf(-gh[i]));
+        }
+      }
     }
-    const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
-    const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
-    int8_t* xqh = xq + head_off + base;
 #pragma unroll
     for (int i = 0; i < E; i++) {
-      const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(v[i] * inv_d))) : 0;
-      xqh[i] = static_cast<int8_t>(q);
+      ah[base + i] = v[i];
     }
-    if ((lane & (LANES_PER_Q8 - 1)) == 0) {
-      xs[(head_off + base) >> 5] = d;
+    if (xq != nullptr) {
+      // One 32-element Q8 block spans `32 / E` consecutive lanes (32, 16, 8, 4, 2).
+      float amax = 0.0f;
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        amax = fmaxf(amax, fabsf(v[i]));
+      }
+      constexpr int LANES_PER_Q8 = 32 / E;
+#pragma unroll
+      for (int s = LANES_PER_Q8 / 2; s > 0; s >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, s));
+      }
+      const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+      const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+      int8_t* xqh = xq + head_off + base;
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(v[i] * inv_d))) : 0;
+        xqh[i] = static_cast<int8_t>(q);
+      }
+      if ((lane & (LANES_PER_Q8 - 1)) == 0) {
+        xs[(head_off + base) >> 5] = d;
+      }
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int E>
@@ -932,6 +959,7 @@ __global__ void store_kv_pairs_fp4_kernel(
   const int kv_total = 2 * kv_heads;
   constexpr int HD = 32 * E;
 
+  MANTLE_PDL_WAIT();
   if (idx < kv_total) {
     const bool is_v = idx >= kv_heads;
     const int kh = is_v ? (idx - kv_heads) : idx;
@@ -944,10 +972,7 @@ __global__ void store_kv_pairs_fp4_kernel(
     uint8_t* sdst = (is_v ? v_scales : k_scales) + static_cast<size_t>(slot) * row_scales +
                     static_cast<size_t>(kh) * (HD >> 4);
     fp4_rotate_quantize_head_warp<E>(src, qdst, sdst, lane);
-    return;
-  }
-
-  if (q_inplace != nullptr) {
+  } else if (q_inplace != nullptr) {
     const int qh = idx - kv_total;
     if (qh < n_head_q) {
       float* qp = q_inplace + static_cast<size_t>(qh) * HD;
@@ -964,6 +989,7 @@ __global__ void store_kv_pairs_fp4_kernel(
       }
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int E>
@@ -1046,32 +1072,31 @@ static __host__ int launch_store_kv_pairs_fp4(
   const int threads = FP4_WARPS_PER_BLOCK * 32;
   switch (head_dim) {
   case 32:
-    store_kv_pairs_fp4_kernel<1><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, store_kv_pairs_fp4_kernel<1>,
         k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
         cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
-    break;
   case 64:
-    store_kv_pairs_fp4_kernel<2><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, store_kv_pairs_fp4_kernel<2>,
         k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
         cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
-    break;
   case 128:
-    store_kv_pairs_fp4_kernel<4><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, store_kv_pairs_fp4_kernel<4>,
         k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
         cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
-    break;
   case 256:
-    store_kv_pairs_fp4_kernel<8><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, store_kv_pairs_fp4_kernel<8>,
         k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
         cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
-    break;
   default:
-    store_kv_pairs_fp4_kernel<16><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, store_kv_pairs_fp4_kernel<16>,
         k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
         cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
-    break;
   }
-  return cudaGetLastError();
 }
 
 } // namespace
@@ -1092,22 +1117,21 @@ __host__ int mantleCudaHadamardHeadsF32(
   const int threads = FP4_WARPS_PER_BLOCK * 32;
   if (forward != 0) {
     switch (head_dim) {
-    case 32:  hadamard_heads_f32_kernel<1, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 64:  hadamard_heads_f32_kernel<2, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 128: hadamard_heads_f32_kernel<4, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 256: hadamard_heads_f32_kernel<8, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    default:  hadamard_heads_f32_kernel<16, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 32:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<1, true>, x, n_heads_total);
+    case 64:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<2, true>, x, n_heads_total);
+    case 128: return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<4, true>, x, n_heads_total);
+    case 256: return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<8, true>, x, n_heads_total);
+    default:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<16, true>, x, n_heads_total);
     }
   } else {
     switch (head_dim) {
-    case 32:  hadamard_heads_f32_kernel<1, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 64:  hadamard_heads_f32_kernel<2, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 128: hadamard_heads_f32_kernel<4, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    case 256: hadamard_heads_f32_kernel<8, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
-    default:  hadamard_heads_f32_kernel<16, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 32:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<1, false>, x, n_heads_total);
+    case 64:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<2, false>, x, n_heads_total);
+    case 128: return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<4, false>, x, n_heads_total);
+    case 256: return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<8, false>, x, n_heads_total);
+    default:  return mantle_launch_pdl(stream, blocks, threads, 0, hadamard_heads_f32_kernel<16, false>, x, n_heads_total);
     }
   }
-  return cudaGetLastError();
 }
 
 __host__ int mantleCudaHadamardOutEpilogueF32(
@@ -1130,27 +1154,26 @@ __host__ int mantleCudaHadamardOutEpilogueF32(
   const int threads = FP4_WARPS_PER_BLOCK * 32;
   switch (head_dim) {
   case 32:
-    hadamard_out_epilogue_f32_kernel<1><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, hadamard_out_epilogue_f32_kernel<1>,
         attn, gate, xq, xs, n_head, gate_per_head);
-    break;
   case 64:
-    hadamard_out_epilogue_f32_kernel<2><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, hadamard_out_epilogue_f32_kernel<2>,
         attn, gate, xq, xs, n_head, gate_per_head);
-    break;
   case 128:
-    hadamard_out_epilogue_f32_kernel<4><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, hadamard_out_epilogue_f32_kernel<4>,
         attn, gate, xq, xs, n_head, gate_per_head);
-    break;
   case 256:
-    hadamard_out_epilogue_f32_kernel<8><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, hadamard_out_epilogue_f32_kernel<8>,
         attn, gate, xq, xs, n_head, gate_per_head);
-    break;
   default:
-    hadamard_out_epilogue_f32_kernel<16><<<blocks, threads, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, blocks, threads, 0, hadamard_out_epilogue_f32_kernel<16>,
         attn, gate, xq, xs, n_head, gate_per_head);
-    break;
   }
-  return cudaGetLastError();
 }
 
 __host__ int mantleCudaStoreKVPairsFp4(

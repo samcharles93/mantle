@@ -494,10 +494,12 @@ __global__ void native_matvec_f32_kernel(
   if (row >= rows) {
     return;
   }
+  MANTLE_PDL_WAIT();
   float sum = Fmt::row_dot(codes, scales, factor, x, row, cols, lane);
   if (lane == 0) {
     y[row] = sum;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <typename Fmt>
@@ -569,6 +571,7 @@ __global__ void native_routed_matvec_f32_kernel(
   if (row0 >= rows) {
     return;
   }
+  MANTLE_PDL_WAIT();
   const uint8_t *ecodes = nullptr;
   const uint8_t *escales = nullptr;
   float factor = 1.0f;
@@ -591,6 +594,7 @@ __global__ void native_routed_matvec_f32_kernel(
       y[y_base + static_cast<size_t>(r)] = total;
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // Fused gate_up + SwiGLU activation directly into `act_out`
@@ -678,9 +682,9 @@ static int launch_native_matvec(
   unsigned grid = static_cast<unsigned>(
       (static_cast<size_t>(rows) + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK);
   int block = NE_WARP * NE_WARPS_PER_BLOCK;
-  native_matvec_f32_kernel<Fmt><<<grid, block, 0, stream>>>(
-      codes, scales, factor, x, y, rows, cols);
-  return static_cast<int>(cudaGetLastError());
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, block, 0, native_matvec_f32_kernel<Fmt>,
+      codes, scales, factor, x, y, rows, cols));
 }
 
 template <typename Fmt, int kPairs>
@@ -834,16 +838,17 @@ static int launch_native_routed_matvec(
     unsigned row_blocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
     dim3 grid(row_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
-    native_routed_matvec_f32_kernel<Fmt, kRows><<<grid, block, 0, stream>>>(
-        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, native_routed_matvec_f32_kernel<Fmt, kRows>,
+        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride));
   } else {
     unsigned row_blocks = static_cast<unsigned>(
         (static_cast<size_t>(rows) + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK);
     dim3 grid(row_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
-    native_routed_matvec_f32_kernel<Fmt, 1><<<grid, block, 0, stream>>>(
-        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, native_routed_matvec_f32_kernel<Fmt, 1>,
+        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride));
   }
-  return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int mantleCudaNvfp4MatVecF32(
@@ -1050,6 +1055,7 @@ __global__ void native_routed_down_accum_f32_kernel(
       }
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <typename Fmt, int kRows, int kSlotWarps>
@@ -2254,6 +2260,7 @@ __global__ void moe_swiglu_f32_kernel(
   if (i >= static_cast<size_t>(n)) {
     return;
   }
+  MANTLE_PDL_WAIT();
   float g;
   float u;
   if (layout == 1) {
@@ -2268,6 +2275,7 @@ __global__ void moe_swiglu_f32_kernel(
     u = gate_up[base + w + col];
   }
   out[i] = ne_swiglu_value(g, u, mode, gate_cap, up_cap);
+  MANTLE_PDL_TRIGGER();
 }
 
 extern "C" int mantleCudaMoeSwigluF32(
@@ -2291,7 +2299,7 @@ extern "C" int mantleCudaMoeSwigluF32(
   }
   int block = 256;
   unsigned grid = static_cast<unsigned>((static_cast<size_t>(n) + block - 1) / block);
-  moe_swiglu_f32_kernel<<<grid, block, 0, stream>>>(
-      gate_up, out, width, n, layout, mode, gate_cap, up_cap);
-  return static_cast<int>(cudaGetLastError());
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, block, 0, moe_swiglu_f32_kernel,
+      gate_up, out, width, n, layout, mode, gate_cap, up_cap));
 }

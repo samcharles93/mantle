@@ -1,3 +1,4 @@
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -975,9 +976,55 @@ __global__ void stream_mix_down_inject_bf16_kernel(
     MANTLE_PDL_TRIGGER();
 }
 
+inline int bf16_stream_mix_sm_count() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        int sm = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+            cached = sm;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached;
+}
+
+template <typename... ExpTypes, typename... ActTypes>
+inline cudaError_t launch_cluster_pdl(
+    cudaStream_t stream,
+    dim3 grid,
+    dim3 block,
+    int cluster_x,
+    void (*kernel)(ExpTypes...),
+    ActTypes&&... args
+) {
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = cluster_x;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[1].val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cfg.attrs = attrs;
+    cfg.numAttrs = 2;
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<ActTypes>(args)...);
+}
+
 // Fused BF16 `mixer.up` + `stream_mix_reduce` (+ optional int8 quantise).
-// One block covers 32 output columns so the quantise runs as one warp; each of
-// the 8 warps owns 4 columns and reduces every stream's dot product in f32.
+// Default `COLS_PER_CTA == 32` covers 32 output columns per block (8 warps x 4
+// cols/warp) so quantisation runs in one warp. `COLS_PER_CTA == 8` assigns 1
+// warp per column for 4x higher CTA occupancy on wide GPUs; with
+// `CLUSTER_QUANT == true` on Hopper (`sm_90+`), a 4-CTA cluster reduces block
+// `amax` through DSMEM to produce bit-identical Q8 outputs.
+template <int COLS_PER_CTA = 32, bool CLUSTER_QUANT = false>
 __global__ void stream_mix_up_reduce_quant_bf16_kernel(
     float* __restrict__ mixed,
     int8_t* __restrict__ out_xq,
@@ -989,14 +1036,16 @@ __global__ void stream_mix_up_reduce_quant_bf16_kernel(
     int rank,
     int streams
 ) {
+    static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8);
+    static_assert(!CLUSTER_QUANT || COLS_PER_CTA == 8);
     constexpr int WARPS = 8;
-    constexpr int COLS_PER_WARP = 32 / WARPS;
-    __shared__ float s_low[512];
-    __shared__ float s_out[32];
+    constexpr int COLS_PER_WARP = COLS_PER_CTA / WARPS;
+    __shared__ __align__(16) float s_low[512];
+    __shared__ float s_out[COLS_PER_CTA];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col_base = static_cast<int>(blockIdx.x) * 32;
+    const int col_base = static_cast<int>(blockIdx.x) * COLS_PER_CTA;
     MANTLE_PDL_WAIT();
     for (int i = tid; i < rank; i += WARPS * 32) {
         s_low[i] = __ldg(low + i);
@@ -1019,8 +1068,10 @@ __global__ void stream_mix_up_reduce_quant_bf16_kernel(
                 for (int i8 = lane; i8 < n8; i8 += 32) {
                     const uint4 w = __ldg(wv + i8);
                     const float* lp = s_low + i8 * 8;
+                    const float4 l0 = *reinterpret_cast<const float4*>(lp);
+                    const float4 l1 = *reinterpret_cast<const float4*>(lp + 4);
                     dot += stream_mix_bf16_dot8(
-                        w, lp[0], lp[1], lp[2], lp[3], lp[4], lp[5], lp[6], lp[7]);
+                        w, l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w);
                 }
             } else {
                 for (int k = lane; k < rank; k += 32) {
@@ -1033,18 +1084,76 @@ __global__ void stream_mix_up_reduce_quant_bf16_kernel(
             }
         }
         if (lane == 0) {
-            s_out[c] = acc / static_cast<float>(streams);
+            const float v = acc / static_cast<float>(streams);
+            if constexpr (COLS_PER_CTA == 8 && !CLUSTER_QUANT) {
+                mixed[col] = v;
+            } else if constexpr (CLUSTER_QUANT) {
+                s_out[c] = v;
+                mixed[col] = v;
+            } else {
+                s_out[c] = v;
+            }
         }
     }
-    __syncthreads();
-    if (warp == 0) {
-        const int col = col_base + lane;
-        const float v = (col < hidden) ? s_out[lane] : 0.0f;
-        if (col < hidden) {
-            mixed[col] = v;
+    if constexpr (CLUSTER_QUANT) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        __shared__ float s_amax;
+        namespace cg = cooperative_groups;
+        cg::cluster_group cluster = cg::this_cluster();
+        __syncthreads();
+        if (warp == 0) {
+            float local_amax = 0.0f;
+            if (lane < COLS_PER_CTA) {
+                const int col = col_base + lane;
+                local_amax = (col < hidden) ? fabsf(s_out[lane]) : 0.0f;
+            }
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, offset));
+            }
+            if (lane == 0) {
+                s_amax = local_amax;
+            }
         }
-        if (out_xq != nullptr) {
-            mantle_quantize_block_32(v, col < hidden, lane, out_xq, out_xs, col_base >> 5);
+        __syncthreads();
+        cluster.sync();
+        if (warp == 0 && lane < COLS_PER_CTA) {
+            float g_amax = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float* peer_amax = cluster.map_shared_rank(&s_amax, r);
+                g_amax = fmaxf(g_amax, *peer_amax);
+            }
+            const float d = (g_amax > 0.0f) ? (g_amax * (1.0f / 127.0f)) : 0.0f;
+            const int col = col_base + lane;
+            const bool valid = (col < hidden);
+            int quantized = 0;
+            if (d > 0.0f && valid) {
+                const float scaled = s_out[lane] * (1.0f / d);
+                quantized = __float2int_rn(scaled);
+                quantized = max(-127, min(127, quantized));
+            }
+            const int blk = static_cast<int>(blockIdx.x) >> 2;
+            const int rank_in_cluster = static_cast<int>(cluster.block_rank());
+            out_xq[static_cast<size_t>(blk) * 32 + rank_in_cluster * COLS_PER_CTA + lane] =
+                valid ? static_cast<int8_t>(quantized) : static_cast<int8_t>(0);
+            if (rank_in_cluster == 0 && lane == 0) {
+                out_xs[blk] = d;
+            }
+        }
+        cluster.sync();
+#endif
+    } else if constexpr (COLS_PER_CTA == 32) {
+        __syncthreads();
+        if (warp == 0) {
+            const int col = col_base + lane;
+            const float v = (col < hidden) ? s_out[lane] : 0.0f;
+            if (col < hidden) {
+                mixed[col] = v;
+            }
+            if (out_xq != nullptr) {
+                mantle_quantize_block_32(v, col < hidden, lane, out_xq, out_xs, col_base >> 5);
+            }
         }
     }
     MANTLE_PDL_TRIGGER();
@@ -1566,8 +1675,23 @@ int mantleCudaStreamMixUpReduceQuantBf16F32(
     if (out_xq && !out_xs) {
         return cudaErrorInvalidValue;
     }
+    const int sm_count = bf16_stream_mix_sm_count();
+    const bool underfill = sm_count > 0 && (hidden / 32) < sm_count;
+    if (out_xq == nullptr && underfill && (hidden % 8) == 0) {
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(hidden / 8), dim3(256), 0,
+            stream_mix_up_reduce_quant_bf16_kernel<8, false>,
+            mixed, out_xq, out_xs, low, normed, up_bf16, hidden, rank, streams));
+    }
+    if (out_xq != nullptr && underfill && (hidden % 32) == 0 && mantle_device_cc_at_least<9>()) {
+        return static_cast<int>(launch_cluster_pdl(
+            stream, dim3(hidden / 8), dim3(256), 4,
+            stream_mix_up_reduce_quant_bf16_kernel<8, true>,
+            mixed, out_xq, out_xs, low, normed, up_bf16, hidden, rank, streams));
+    }
     return static_cast<int>(mantle_launch_pdl(
-        stream, dim3(hidden / 32), dim3(256), 0, stream_mix_up_reduce_quant_bf16_kernel,
+        stream, dim3(hidden / 32), dim3(256), 0,
+        stream_mix_up_reduce_quant_bf16_kernel<32, false>,
         mixed, out_xq, out_xs, low, normed, up_bf16, hidden, rank, streams));
 }
 

@@ -81,6 +81,8 @@ __global__ void moe_router_warp_f32_kernel(
     int* idxTok = idxOut + tok * static_cast<size_t>(k);
     float* weightsTok = weightsOut + tok * static_cast<size_t>(k);
 
+    MANTLE_PDL_WAIT();
+
     float my_sig[8];
     float my_sel[8];
     if (scoreMode == 2) {
@@ -229,6 +231,8 @@ __global__ void moe_router_f32_kernel(
     float* weightsTok = weightsOut + tok * static_cast<size_t>(k);
 
     int tid = threadIdx.x;
+
+    MANTLE_PDL_WAIT();
 
     // Phase 1: score(raw) into both sig[] and raw[]; sel[] = score + bias
     if (scoreMode == 2) {
@@ -382,9 +386,13 @@ int mantleCudaMoERouterBatchF32(
         return cudaErrorInvalidValue;
     }
     if (numExperts <= 256 && k <= 16) {
-        moe_router_warp_f32_kernel<<<static_cast<unsigned>(nTokens), 32, 0, stream>>>(
+        return mantle_launch_pdl(
+            stream,
+            dim3(static_cast<unsigned>(nTokens)),
+            dim3(32),
+            0,
+            moe_router_warp_f32_kernel,
             raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
-        return cudaGetLastError();
     }
     int blockSize = nextPow2(numExperts);
     if (blockSize > 1024) blockSize = 1024;
@@ -392,9 +400,13 @@ int mantleCudaMoERouterBatchF32(
     size_t shBytes = sizeof(float) * (size_t)numExperts * 2
                    + sizeof(float) * (size_t)blockSize
                    + sizeof(int)   * (size_t)blockSize;
-    moe_router_f32_kernel<<<static_cast<unsigned>(nTokens), blockSize, shBytes, stream>>>(
+    return mantle_launch_pdl(
+        stream,
+        dim3(static_cast<unsigned>(nTokens)),
+        dim3(static_cast<unsigned>(blockSize)),
+        shBytes,
+        moe_router_f32_kernel,
         raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
-    return cudaGetLastError();
 }
 
 int mantleCudaMoERouterF32(
