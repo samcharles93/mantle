@@ -1468,7 +1468,7 @@ impl DeviceModel {
     /// Overrides the maximum draft tokens proposed per round by an attached
     /// sidecar drafter (`None` uses the drafter's default `max_draft_tokens`).
     pub fn set_sidecar_draft_tokens(&mut self, tokens: Option<usize>) -> Result<(), DeviceError> {
-        let Some(sidecar) = self.sidecar.as_deref() else {
+        let Some(sidecar) = self.sidecar.as_deref_mut() else {
             return Err(unsupported("no sidecar drafter attached"));
         };
         let max_tokens = sidecar.max_draft_tokens();
@@ -1481,6 +1481,7 @@ impl DeviceModel {
                 )));
             }
         };
+        sidecar.on_explicit_draft_tokens(self.sidecar_draft_tokens.is_some());
         Ok(())
     }
 

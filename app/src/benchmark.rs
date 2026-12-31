@@ -210,7 +210,7 @@ pub struct BenchmarkArgs {
     )]
     pub draft_tokens: usize,
 
-    /// Also accept rejected DSpark draft tokens with at least this confidence
+    /// Also accept rejected draft tokens with at least this confidence
     #[arg(
         long = "draft-confidence",
         default_value_t = 0.0,

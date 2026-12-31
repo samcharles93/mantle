@@ -8,7 +8,7 @@ use crate::forward::{ForwardError, activated, quant_blocks_of, shape_error};
 
 use mantle_kernels::gemm::quant::{
     Nq4ActBatch, QuantMat, can_batch_quant, can_nq4_prequant, matmat_nq4_prequant,
-    matmat_quant_rows_serial,
+    matmat_nq4_prequant_raw, matmat_quant_rows_serial,
 };
 use mantle_kernels::parallel;
 use mcf::DType;
@@ -573,6 +573,12 @@ pub(crate) fn run_moe_quant_grouped(
         gu_act: Nq4ActBatch,
         dn_act: Nq4ActBatch,
     }
+    struct FusedGroupScratch {
+        gu_slab: Vec<f32>,
+        act_slab: Vec<f32>,
+        gu_acts: Vec<Nq4ActBatch>,
+        dn_acts: Vec<Nq4ActBatch>,
+    }
     thread_local! {
         #[allow(clippy::missing_const_for_thread_local)]
         static DOWN_SLAB: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -586,6 +592,14 @@ pub(crate) fn run_moe_quant_grouped(
                 act: Vec::new(),
                 gu_act: Nq4ActBatch::new(),
                 dn_act: Nq4ActBatch::new(),
+            }) };
+        #[allow(clippy::missing_const_for_thread_local)]
+        static FUSED_GROUP_SCRATCH: std::cell::RefCell<FusedGroupScratch> =
+            const { std::cell::RefCell::new(FusedGroupScratch {
+                gu_slab: Vec::new(),
+                act_slab: Vec::new(),
+                gu_acts: Vec::new(),
+                dn_acts: Vec::new(),
             }) };
     }
     let seq = xs.len() / hidden;
@@ -602,76 +616,209 @@ pub(crate) fn run_moe_quant_grouped(
         let total_experts = work.len();
         let workers = parallel::moe_pool_threads(total_experts);
         let slab_ptr = parallel::DisjointPtr(down_slab.as_mut_ptr());
+        // Fine-grained row tiling eliminates big.LITTLE tail stragglers when
+        // fewer than ~4 experts per core are active (e.g. speculative verify
+        // batches of 2..8 tokens). Larger prefill batches already have enough
+        // whole-expert parallelism and keep better per-expert L1 locality.
+        let use_fused = gu_prequant
+            && dn_prequant
+            && workers > 1
+            && total_experts <= parallel::MAX_FUSED_MOE_SLOTS
+            && total_experts < workers * 4;
         XS_ACT_BATCH.with(|xs_cell| {
             let mut xs_batch = xs_cell.borrow_mut();
             if gu_prequant {
-                xs_batch.quantize_rows(xs, seq, hidden, seq >= 4);
+                xs_batch.quantize_rows(xs, seq, hidden, seq >= 16);
             }
             let xs_ref = &*xs_batch;
-            parallel::moe_pool_for_each(workers, total_experts, |idx| {
-                // Reverse-index ascending-sorted `work` so largest batches run first (LPT).
-                let (expert, offset, group) = work[total_experts - 1 - idx];
-                // SAFETY: `partition_expert_work` assigns disjoint
-                // `[offset..offset + group.len() * hidden]` slices of `down_slab`
-                // to distinct `idx` items, and `moe_pool_for_each` visits each once.
-                let dst = unsafe { slab_ptr.slice_mut(offset, group.len() * hidden) };
-                QUANT_GROUP_SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let buf = &mut *guard;
-                    let rows = group.len();
-                    if buf.gate_up.len() < rows * gu_rows {
-                        buf.gate_up.resize(rows * gu_rows, 0.0);
+            if use_fused {
+                FUSED_GROUP_SCRATCH.with(|fcell| {
+                    let mut fg = fcell.borrow_mut();
+                    let need_gu = selections.len() * gu_rows;
+                    if fg.gu_slab.len() < need_gu {
+                        fg.gu_slab.resize(need_gu, 0.0);
                     }
-                    if buf.act.len() < rows * width {
-                        buf.act.resize(rows * width, 0.0);
+                    let need_act = selections.len() * width;
+                    if fg.act_slab.len() < need_act {
+                        fg.act_slab.resize(need_act, 0.0);
                     }
-                    if gu_prequant {
-                        buf.gu_act.gather_from_selections(xs_ref, group);
-                        let ok = matmat_nq4_prequant(
-                            &mut buf.gate_up[..rows * gu_rows],
-                            &gu_qm,
-                            expert * gu_rows,
-                            gu_rows,
-                            &buf.gu_act,
+                    if fg.gu_acts.len() < total_experts {
+                        fg.gu_acts.resize_with(total_experts, Nq4ActBatch::new);
+                    }
+                    if fg.dn_acts.len() < total_experts {
+                        fg.dn_acts.resize_with(total_experts, Nq4ActBatch::new);
+                    }
+                    let dn_blocks = width / 32;
+                    for s in 0..total_experts {
+                        let (_, _, group) = work[total_experts - 1 - s];
+                        fg.gu_acts[s].gather_from_selections(xs_ref, group);
+                        let rows = group.len();
+                        let dn = &mut fg.dn_acts[s];
+                        if dn.q8_pair.len() < rows * width {
+                            dn.q8_pair.resize(rows * width, 0);
+                        }
+                        if dn.scales.len() < rows * dn_blocks {
+                            dn.scales.resize(rows * dn_blocks, 0.0);
+                        }
+                        if dn.bias_128.len() < rows * dn_blocks {
+                            dn.bias_128.resize(rows * dn_blocks, 0);
+                        }
+                    }
+                    let gu_ptr = parallel::DisjointPtr(fg.gu_slab.as_mut_ptr());
+                    let act_ptr = parallel::DisjointPtr(fg.act_slab.as_mut_ptr());
+                    let dn_acts_ptr = parallel::DisjointPtr(fg.dn_acts.as_mut_ptr());
+                    let gu_acts = &fg.gu_acts[..total_experts];
+                    let total_macs = selections
+                        .len()
+                        .saturating_mul(gu_rows)
+                        .saturating_mul(hidden)
+                        .saturating_add(
+                            selections
+                                .len()
+                                .saturating_mul(hidden)
+                                .saturating_mul(width),
                         );
-                        debug_assert!(ok);
-                    } else {
-                        gather_expert_rows(&mut buf.x, xs, group, hidden);
-                        matmat_quant_rows_serial(
-                            &mut buf.gate_up[..rows * gu_rows],
-                            &gu_qm,
-                            expert * gu_rows,
-                            gu_rows,
-                            &buf.x[..rows * hidden],
-                            rows,
-                        );
-                    }
-                    activate_stacked_gate_up(
-                        &mut buf.act[..rows * width],
-                        &buf.gate_up[..rows * gu_rows],
-                        stacked.rows,
-                        width,
-                        rows,
-                        activation,
+                    let _fused = crate::profile::host_moe::scope(
+                        crate::profile::host_moe::Phase::FusedDispatch,
                     );
-                    if dn_prequant {
-                        buf.dn_act
-                            .quantize_rows(&buf.act[..rows * width], rows, width, false);
-                        let ok =
-                            matmat_nq4_prequant(dst, &dn_qm, expert * hidden, hidden, &buf.dn_act);
-                        debug_assert!(ok);
-                    } else {
-                        matmat_quant_rows_serial(
-                            dst,
-                            &dn_qm,
-                            expert * hidden,
-                            hidden,
-                            &buf.act[..rows * width],
-                            rows,
-                        );
-                    }
+                    parallel::moe_fused_schedule(
+                        total_experts,
+                        gu_rows,
+                        hidden,
+                        total_macs,
+                        |s, r0, len| {
+                            let (expert, offset, _) = work[total_experts - 1 - s];
+                            let sel_off = offset / hidden;
+                            // SAFETY: `(s, r0..r0+len)` is uniquely assigned by
+                            // `moe_fused_schedule`, writing disjoint column bands
+                            // across `rows` rows of stride `gu_rows`.
+                            let ok = unsafe {
+                                matmat_nq4_prequant_raw(
+                                    gu_ptr.ptr_add(sel_off * gu_rows + r0),
+                                    gu_rows,
+                                    &gu_qm,
+                                    expert * gu_rows + r0,
+                                    len,
+                                    &gu_acts[s],
+                                )
+                            };
+                            debug_assert!(ok);
+                        },
+                        |s| {
+                            let (_, offset, group) = work[total_experts - 1 - s];
+                            let sel_off = offset / hidden;
+                            let rows = group.len();
+                            // SAFETY: every `gate_up` chunk of slot `s` completed
+                            // before `finish_slot(s)` runs, and no worker reads
+                            // `dn_acts[s]` until `moe_fused_schedule` publishes `s`
+                            // with Release ordering.
+                            unsafe {
+                                let gu_s = gu_ptr.slice_ref(sel_off * gu_rows, rows * gu_rows);
+                                let act_s = act_ptr.slice_mut(sel_off * width, rows * width);
+                                activate_stacked_gate_up(
+                                    act_s,
+                                    gu_s,
+                                    stacked.rows,
+                                    width,
+                                    rows,
+                                    activation,
+                                );
+                                let dn_act = &mut *dn_acts_ptr.ptr_add(s);
+                                dn_act.quantize_rows(act_s, rows, width, false);
+                            }
+                        },
+                        |s, r0, len| {
+                            let (expert, offset, _) = work[total_experts - 1 - s];
+                            // SAFETY: `finish_slot(s)` published `dn_acts[s]` with
+                            // Release/Acquire before any `run_dn(s, ..)` executes,
+                            // and `(s, r0..r0+len)` writes disjoint column bands
+                            // across `rows` rows of stride `hidden` in `down_slab`.
+                            let ok = unsafe {
+                                let dn_act = &*dn_acts_ptr.ptr_add(s);
+                                matmat_nq4_prequant_raw(
+                                    slab_ptr.ptr_add(offset + r0),
+                                    hidden,
+                                    &dn_qm,
+                                    expert * hidden + r0,
+                                    len,
+                                    dn_act,
+                                )
+                            };
+                            debug_assert!(ok);
+                        },
+                    );
                 });
-            });
+            } else {
+                parallel::moe_pool_for_each(workers, total_experts, |idx| {
+                    // Reverse-index ascending-sorted `work` so largest batches run first (LPT).
+                    let (expert, offset, group) = work[total_experts - 1 - idx];
+                    // SAFETY: `partition_expert_work` assigns disjoint
+                    // `[offset..offset + group.len() * hidden]` slices of `down_slab`
+                    // to distinct `idx` items, and `moe_pool_for_each` visits each once.
+                    let dst = unsafe { slab_ptr.slice_mut(offset, group.len() * hidden) };
+                    QUANT_GROUP_SCRATCH.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let buf = &mut *guard;
+                        let rows = group.len();
+                        if buf.gate_up.len() < rows * gu_rows {
+                            buf.gate_up.resize(rows * gu_rows, 0.0);
+                        }
+                        if buf.act.len() < rows * width {
+                            buf.act.resize(rows * width, 0.0);
+                        }
+                        if gu_prequant {
+                            buf.gu_act.gather_from_selections(xs_ref, group);
+                            let ok = matmat_nq4_prequant(
+                                &mut buf.gate_up[..rows * gu_rows],
+                                &gu_qm,
+                                expert * gu_rows,
+                                gu_rows,
+                                &buf.gu_act,
+                            );
+                            debug_assert!(ok);
+                        } else {
+                            gather_expert_rows(&mut buf.x, xs, group, hidden);
+                            matmat_quant_rows_serial(
+                                &mut buf.gate_up[..rows * gu_rows],
+                                &gu_qm,
+                                expert * gu_rows,
+                                gu_rows,
+                                &buf.x[..rows * hidden],
+                                rows,
+                            );
+                        }
+                        activate_stacked_gate_up(
+                            &mut buf.act[..rows * width],
+                            &buf.gate_up[..rows * gu_rows],
+                            stacked.rows,
+                            width,
+                            rows,
+                            activation,
+                        );
+                        if dn_prequant {
+                            buf.dn_act
+                                .quantize_rows(&buf.act[..rows * width], rows, width, false);
+                            let ok = matmat_nq4_prequant(
+                                dst,
+                                &dn_qm,
+                                expert * hidden,
+                                hidden,
+                                &buf.dn_act,
+                            );
+                            debug_assert!(ok);
+                        } else {
+                            matmat_quant_rows_serial(
+                                dst,
+                                &dn_qm,
+                                expert * hidden,
+                                hidden,
+                                &buf.act[..rows * width],
+                                rows,
+                            );
+                        }
+                    });
+                });
+            }
         });
 
         accumulate_expert_slab(out, selections, down_slab, hidden);
@@ -1236,5 +1383,46 @@ mod tests {
             norm_eps: 0.0,
         };
         verify_b1_to_16_matches_serial_single_expert(&dense_block, hidden);
+    }
+
+    #[test]
+    fn run_moe_quant_grouped_fused_nq4_matches_serial_bit_for_bit() {
+        let hidden = 128usize;
+        let width = 64usize;
+        let experts = 32usize;
+        let top_k = 4usize;
+
+        let make_nq4_mat = |rows: usize, cols: usize, seed: usize| {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * (seed + 5) + seed * 17) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let (dtype, raw) = mcf::encode_nq_tensor(&vals, rows, cols, 32).expect("encode nq4");
+            Mat::from_owned_raw(rows, cols, dtype, raw).expect("nq4 mat")
+        };
+
+        let block = MoELayer {
+            router: dummy_router(experts, hidden),
+            expert_bias: LoadedVec {
+                name: String::new(),
+                dtype: DType::F32,
+                values: vec![0.0; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Stacked(Box::new(StackedExperts {
+                gate_up_name: "gate_up".to_string(),
+                down_name: "down".to_string(),
+                gate_up: StackedMat::Quant(make_nq4_mat(experts * 2 * width, hidden, 3)),
+                down: StackedMat::Quant(make_nq4_mat(experts * hidden, width, 7)),
+                experts,
+                intermediate: width,
+                rows: StackedRows::Halves,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::Softmax,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        };
+        verify_b1_to_16_matches_serial_single_expert(&block, hidden);
     }
 }

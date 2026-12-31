@@ -439,7 +439,7 @@ pub(super) trait DeviceSidecarDrafter {
     fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
         if confidence > 0.0 {
             return Err(unsupported(
-                "draft confidence override is only supported for DSpark",
+                "draft confidence override is only supported for DSpark and DFlash 2",
             ));
         }
         Ok(())
@@ -458,6 +458,9 @@ pub(super) trait DeviceSidecarDrafter {
 
     /// Updates adaptive draft state after verification accepted `accepted_drafts` tokens.
     fn on_round_accepted(&mut self, _accepted_drafts: usize) {}
+
+    /// Notifies the drafter when the caller explicitly pins or clears `--draft-tokens`.
+    fn on_explicit_draft_tokens(&mut self, _explicit: bool) {}
 
     /// Graph replay counters for drafters that capture CUDA graphs.
     #[cfg(test)]

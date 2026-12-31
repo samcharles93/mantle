@@ -2366,7 +2366,7 @@ impl DeviceModel {
             SidecarConfig::DFlash2(cfg) => {
                 let weights =
                     mantle_engine::dflash2::load_dflash2_weights(&draft_file, cfg, &load_opts)?;
-                let dev = dflash2::DeviceDFlash2::load(
+                let mut dev = dflash2::DeviceDFlash2::load(
                     &self.cuda,
                     &self.blas,
                     cfg,
@@ -2374,6 +2374,12 @@ impl DeviceModel {
                     self.kv_type,
                     placement,
                 )?;
+                let auto_default =
+                    dflash2::default_dflash2_adaptive(self.residency.host_expert_layers);
+                let explicit = std::env::var("MANTLE_DFLASH2_ADAPTIVE")
+                    .ok()
+                    .and_then(|v| dflash2::parse_dflash2_adaptive_spec(&v));
+                dev.configure_adaptive_draft(auto_default, explicit);
                 Box::new(dev)
             }
             SidecarConfig::DSpine2(cfg) => {

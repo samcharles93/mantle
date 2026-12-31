@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use mantle_engine::DFlash2Config;
 use mantle_engine::dflash2::{DFlash2LayerWeights, DFlash2Weights, SelectorSoftcapMode};
+use mantle_engine::dspark::{
+    AdaptiveCriterion, AdaptiveDraft, next_adaptive_block_len, should_stop_after_logits,
+};
 use mantle_engine::model::Mat;
 use mantle_engine::runtime::Weight;
 use mcf::DType as ModelDType;
@@ -448,6 +451,150 @@ fn dense_bf16_mat(weight: &Weight) -> Option<&Mat> {
     }
 }
 
+/// Computes `(best_idx, top1_prob, margin)` from a slot's `top_k` candidate
+/// selector scores without allocating. `top1_prob` is the softmax probability of
+/// the highest-scoring candidate within the shortlisted `top_k` set; `margin`
+/// is `best - second_best` (`INFINITY` when only one candidate is finite).
+fn selector_slot_stats(scores: &[f32]) -> (usize, f32, f32) {
+    let mut best_j = 0usize;
+    let mut best = f32::NEG_INFINITY;
+    let mut second = f32::NEG_INFINITY;
+    let mut found = false;
+    for (j, &sc) in scores.iter().enumerate() {
+        if sc.is_nan() {
+            continue;
+        }
+        if !found || sc > best {
+            if found {
+                second = best;
+            }
+            best = sc;
+            best_j = j;
+            found = true;
+        } else if sc > second {
+            second = sc;
+        }
+    }
+    if !found || !best.is_finite() {
+        return (best_j, 0.0, 0.0);
+    }
+    let margin = if second.is_finite() {
+        best - second
+    } else {
+        f32::INFINITY
+    };
+    let mut sum_exp = 0.0f32;
+    for &sc in scores {
+        if sc.is_finite() {
+            sum_exp += (sc - best).exp();
+        }
+    }
+    let top1_prob = if sum_exp > 0.0 && sum_exp.is_finite() {
+        (1.0 / sum_exp).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (best_j, top1_prob, margin)
+}
+
+/// Softmax probability of `chosen_id` among `cand_ids`/`scores` within the
+/// shortlisted `top_k` set, returning `0.0` when scores are non-finite or the
+/// token is absent.
+fn selector_token_prob(cand_ids: &[i32], scores: &[f32], chosen_id: i32) -> f32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut chosen_score: Option<f32> = None;
+    for (&cid, &sc) in cand_ids.iter().zip(scores) {
+        if sc.is_finite() {
+            if sc > best {
+                best = sc;
+            }
+            if cid == chosen_id && chosen_score.is_none_or(|prev| sc > prev) {
+                chosen_score = Some(sc);
+            }
+        }
+    }
+    let Some(target) = chosen_score else {
+        return 0.0;
+    };
+    let mut sum_exp = 0.0f32;
+    for &sc in scores {
+        if sc.is_finite() {
+            sum_exp += (sc - best).exp();
+        }
+    }
+    if sum_exp > 0.0 && sum_exp.is_finite() {
+        ((target - best).exp() / sum_exp).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Default lossless adaptive truncation policy for DFlash 2.
+///
+/// On host-offloaded MoE targets (`host_expert_layers > 0`), verify latency
+/// scales nearly linearly with the number of drafted tokens because each
+/// additional token widens the active expert set read from host RAM. Truncating
+/// uncertain slots (`top1_prob < 0.50`, including skipping verification when
+/// slot 0 is uncertain) prunes low-probability prose drafts while preserving
+/// exact greedy target parity and full acceptance on high-confidence math/code
+/// spans. All-GPU targets keep fixed-length drafting by default.
+pub(super) fn default_dflash2_adaptive(host_expert_layers: usize) -> Option<AdaptiveDraft> {
+    if host_expert_layers > 0 {
+        Some(AdaptiveDraft {
+            criterion: AdaptiveCriterion::Top1Prob,
+            threshold: 0.50,
+            min_tokens: 0,
+            adapt_block_len: false,
+        })
+    } else {
+        None
+    }
+}
+
+/// Parses an explicit `MANTLE_DFLASH2_ADAPTIVE` override (`off`,
+/// `prob:<threshold>[:min<m>][:adapt]`, or `margin:<threshold>[:min<m>][:adapt]`).
+/// Returns `None` when unset or invalid so callers keep their default policy.
+pub(super) fn parse_dflash2_adaptive_spec(raw: &str) -> Option<Option<AdaptiveDraft>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s == "0"
+        || s.eq_ignore_ascii_case("false")
+    {
+        return Some(None);
+    }
+    let mut parts = s.split(':');
+    let criterion = match parts.next()?.to_ascii_lowercase().as_str() {
+        "prob" | "top1" => AdaptiveCriterion::Top1Prob,
+        "margin" => AdaptiveCriterion::LogitMargin,
+        _ => return None,
+    };
+    let threshold: f32 = parts.next()?.parse().ok()?;
+    if !threshold.is_finite() || threshold < 0.0 {
+        return None;
+    }
+    let mut min_tokens = 0usize;
+    let mut adapt_block_len = false;
+    for part in parts {
+        if let Some(rest) = part.strip_prefix("min") {
+            min_tokens = rest.parse().ok()?;
+        } else if part.eq_ignore_ascii_case("adapt") {
+            adapt_block_len = true;
+        } else {
+            return None;
+        }
+    }
+    Some(Some(AdaptiveDraft {
+        criterion,
+        threshold,
+        min_tokens,
+        adapt_block_len,
+    }))
+}
+
 fn upload_codebook_bf16(
     cuda: &Cuda,
     weight: &Weight,
@@ -612,6 +759,14 @@ pub(super) struct DeviceDFlash2 {
     host_embed_row: Vec<f32>,
     host_cand_ids: Vec<i32>,
     host_scores: Vec<f32>,
+    confidence: f64,
+    last_draft_conf: Vec<f32>,
+    adaptive: Option<AdaptiveDraft>,
+    auto_adaptive: Option<AdaptiveDraft>,
+    adaptive_explicit: bool,
+    current_block_len: usize,
+    last_block_n: usize,
+    last_actual_n: usize,
     pos: usize,
     max_written_pos: usize,
     valid_start: usize,
@@ -863,11 +1018,54 @@ impl DeviceDFlash2 {
             host_embed_row: vec![0.0f32; dims.hidden],
             host_cand_ids: vec![0i32; max_draft * dims.selector_top_k],
             host_scores: vec![0.0f32; dims.selector_top_k],
+            confidence: 0.0,
+            last_draft_conf: Vec::with_capacity(max_draft),
+            adaptive: None,
+            auto_adaptive: None,
+            adaptive_explicit: false,
+            current_block_len: max_draft,
+            last_block_n: 0,
+            last_actual_n: 0,
             pos: 0,
             max_written_pos: 0,
             valid_start: 0,
             vram_bytes,
         })
+    }
+
+    /// Configures lossless confidence-adaptive draft truncation on this
+    /// drafter. Passing `None` restores fixed-length drafting.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn set_adaptive_draft(&mut self, adaptive: Option<AdaptiveDraft>) {
+        self.adaptive = adaptive;
+        self.adaptive_explicit = true;
+        if adaptive.is_none() {
+            self.current_block_len = self.max_draft_tokens();
+        }
+    }
+
+    /// Configures adaptive draft truncation from load-time auto defaults or an
+    /// explicit environment override. Auto defaults yield to explicit
+    /// `--draft-tokens` overrides; explicit env policies stay active.
+    pub(super) fn configure_adaptive_draft(
+        &mut self,
+        auto_default: Option<AdaptiveDraft>,
+        explicit_override: Option<Option<AdaptiveDraft>>,
+    ) {
+        self.auto_adaptive = auto_default;
+        match explicit_override {
+            Some(policy) => {
+                self.adaptive_explicit = true;
+                self.adaptive = policy;
+            }
+            None => {
+                self.adaptive_explicit = false;
+                self.adaptive = auto_default;
+            }
+        }
+        if self.adaptive.is_none() {
+            self.current_block_len = self.max_draft_tokens();
+        }
     }
 
     fn sync_prefix_bounds(&self, cuda: &Cuda) -> Result<(), DeviceError> {
@@ -1559,6 +1757,9 @@ impl DeviceDFlash2 {
         let pred_bf16 = dense_bf16_mat(pred);
         let succ_bf16 = dense_bf16_mat(succ);
 
+        let need_conf = self.confidence > 0.0;
+        let adaptive = self.adaptive;
+        self.last_draft_conf.clear();
         let mut proposed = Vec::with_capacity(n);
         let mut pred_tok = anchor;
         for slot in 0..n {
@@ -1596,25 +1797,28 @@ impl DeviceDFlash2 {
                 self.host_scores[j] = sc;
             }
 
-            let chosen = if let Some(sampler) = sample_candidates.as_deref_mut() {
+            let (best_j, top1_prob, margin) = selector_slot_stats(&self.host_scores[..top_k]);
+            if let Some(policy) = adaptive
+                && should_stop_after_logits(policy, slot, margin, top1_prob)
+            {
+                break;
+            }
+
+            let (chosen, chosen_prob) = if let Some(sampler) = sample_candidates.as_deref_mut() {
                 let pairs: Vec<(usize, f32)> = cids_slot
                     .iter()
                     .zip(&self.host_scores[..top_k])
                     .map(|(&id, &sc)| (id as usize, sc))
                     .collect();
-                sampler(&pairs)
+                let tok = sampler(&pairs);
+                let prob = if need_conf {
+                    selector_token_prob(cids_slot, &self.host_scores[..top_k], tok)
+                } else {
+                    0.0
+                };
+                (tok, prob)
             } else {
-                let mut best_j = 0usize;
-                let mut best_score = f32::NEG_INFINITY;
-                let mut found = false;
-                for (j, &sc) in self.host_scores[..top_k].iter().enumerate() {
-                    if !sc.is_nan() && (!found || sc > best_score) {
-                        best_score = sc;
-                        best_j = j;
-                        found = true;
-                    }
-                }
-                cids_slot[best_j]
+                (cids_slot[best_j], top1_prob)
             };
 
             if chosen < 0 || (chosen as usize) >= eff_vocab {
@@ -1624,6 +1828,9 @@ impl DeviceDFlash2 {
                 });
             }
             proposed.push(chosen);
+            if need_conf {
+                self.last_draft_conf.push(chosen_prob);
+            }
             pred_tok = chosen as u32;
         }
         Ok(proposed)
@@ -1935,6 +2142,14 @@ impl DeviceDFlash2 {
             ));
         }
 
+        let block_n = if let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            n.min(self.current_block_len).max(1)
+        } else {
+            n
+        };
+
         let emb_scale = branch_scale(ctx.embedding_multiplier);
         self.load_token_row_into_h_row0(ctx, anchor, emb_scale)?;
         copy_d2d(
@@ -1946,7 +2161,7 @@ impl DeviceDFlash2 {
             self.hidden,
         )?;
         self.load_token_row_into_h_row0(ctx, self.mask_token_id as u32, emb_scale)?;
-        for slot in 1..=n {
+        for slot in 1..=block_n {
             copy_d2d(
                 ctx.cuda,
                 &self.scratch.h_in,
@@ -1957,7 +2172,7 @@ impl DeviceDFlash2 {
             )?;
         }
 
-        let b = 1 + n;
+        let b = 1 + block_n;
         let out_rows = ctx.output.rows;
         let scale = if (self.output_multiplier - 1.0).abs() > 1e-6 {
             self.output_multiplier
@@ -1978,7 +2193,7 @@ impl DeviceDFlash2 {
         let screen_ready = ctx.lm_head_screen.and_then(|screen| {
             if scale.is_finite()
                 && scale > 0.0
-                && n <= LM_HEAD_SCREEN_BATCH_MAX_ROWS
+                && block_n <= LM_HEAD_SCREEN_BATCH_MAX_ROWS
                 && top_k <= 64
                 && top_k <= LM_HEAD_SCREEN_BATCH_MAX_TOPK
                 && screen.cols() == self.hidden
@@ -2083,7 +2298,7 @@ impl DeviceDFlash2 {
             out_rows,
         };
         let stage1 = Stage1Params {
-            n,
+            n: block_n,
             b,
             scale,
             unary_softcap,
@@ -2092,83 +2307,120 @@ impl DeviceDFlash2 {
         };
         self.launch_or_run_stage1(ctx, key, &stage1)?;
 
-        if matches!(self.codebooks, CodebookStorage::Host { .. }) {
-            return self.score_slots_on_host(
+        let proposed = if matches!(self.codebooks, CodebookStorage::Host { .. }) {
+            self.score_slots_on_host(
                 ctx.cuda,
                 anchor,
-                n,
+                block_n,
                 eff_vocab,
                 softcap,
                 stage1.screen.map(|(_, _, sk)| sk),
                 sample_candidates,
-            );
-        }
-
-        if let Some((_screen, _gw, screen_k)) = stage1.screen {
-            let s = &mut self.scratch;
-            let screen_ids = s.screen_ids.as_ref().expect("preallocated screen_ids");
-            let local_idx = s
-                .screen_local_idx
-                .as_ref()
-                .expect("preallocated screen_local_idx");
-            s.screen_ids_host.resize(n * screen_k, 0);
-            s.screen_local_host.resize(n * top_k, 0);
-            screen_ids.download_i32_prefix(ctx.cuda, &mut s.screen_ids_host)?;
-            local_idx.download_i32_prefix(ctx.cuda, &mut s.screen_local_host)?;
-            for r in 0..n {
-                for j in 0..top_k {
-                    let loc = s.screen_local_host[r * top_k + j] as usize;
-                    self.host_cand_ids[r * top_k + j] = s.screen_ids_host[r * screen_k + loc];
-                }
-            }
-            s.cand_ids
-                .upload_i32_prefix(ctx.cuda, &self.host_cand_ids[..n * top_k])?;
+            )?
         } else {
-            self.scratch
-                .cand_ids
-                .download_i32_prefix(ctx.cuda, &mut self.host_cand_ids[..n * top_k])?;
-        }
-
-        let mut proposed = Vec::with_capacity(n);
-        let mut pred_tok = anchor;
-        for slot in 0..n {
-            self.score_slot_on_device(ctx.cuda, slot, pred_tok)?;
-            if self.selector_softcap_mode == SelectorSoftcapMode::AfterCorrection && softcap > 0.0 {
-                logit_softcap_n(ctx.cuda, &mut self.scratch.scores, softcap, top_k)?;
-            }
-
-            let chosen = if let Some(sampler) = sample_candidates.as_deref_mut() {
-                self.scratch
-                    .scores
-                    .download(ctx.cuda, &mut self.host_scores[..top_k])?;
-                let pairs: Vec<(usize, f32)> = self.host_cand_ids[slot * top_k..(slot + 1) * top_k]
-                    .iter()
-                    .zip(&self.host_scores[..top_k])
-                    .map(|(&id, &sc)| (id as usize, sc))
-                    .collect();
-                sampler(&pairs)
+            if let Some((_screen, _gw, screen_k)) = stage1.screen {
+                let s = &mut self.scratch;
+                let screen_ids = s.screen_ids.as_ref().expect("preallocated screen_ids");
+                let local_idx = s
+                    .screen_local_idx
+                    .as_ref()
+                    .expect("preallocated screen_local_idx");
+                s.screen_ids_host.resize(block_n * screen_k, 0);
+                s.screen_local_host.resize(block_n * top_k, 0);
+                screen_ids.download_i32_prefix(ctx.cuda, &mut s.screen_ids_host)?;
+                local_idx.download_i32_prefix(ctx.cuda, &mut s.screen_local_host)?;
+                for r in 0..block_n {
+                    for j in 0..top_k {
+                        let loc = s.screen_local_host[r * top_k + j] as usize;
+                        self.host_cand_ids[r * top_k + j] = s.screen_ids_host[r * screen_k + loc];
+                    }
+                }
+                s.cand_ids
+                    .upload_i32_prefix(ctx.cuda, &self.host_cand_ids[..block_n * top_k])?;
             } else {
-                argmax_into_n(
-                    ctx.cuda,
-                    &self.scratch.scores,
-                    top_k,
-                    &mut self.scratch.best_k_idx,
-                )?;
-                let mut best_k = [0i32; 1];
                 self.scratch
-                    .best_k_idx
-                    .download_i32(ctx.cuda, &mut best_k)?;
-                self.host_cand_ids[slot * top_k + best_k[0].max(0) as usize]
-            };
-
-            if chosen < 0 || (chosen as usize) >= eff_vocab {
-                return Err(DeviceError::TokenOutOfRange {
-                    token: chosen.max(0) as u32,
-                    vocab: eff_vocab,
-                });
+                    .cand_ids
+                    .download_i32_prefix(ctx.cuda, &mut self.host_cand_ids[..block_n * top_k])?;
             }
-            proposed.push(chosen);
-            pred_tok = chosen as u32;
+
+            let need_conf = self.confidence > 0.0;
+            let adaptive = self.adaptive;
+            let need_scores = need_conf || adaptive.is_some();
+            self.last_draft_conf.clear();
+            let mut proposed = Vec::with_capacity(block_n);
+            let mut pred_tok = anchor;
+            for slot in 0..block_n {
+                self.score_slot_on_device(ctx.cuda, slot, pred_tok)?;
+                if self.selector_softcap_mode == SelectorSoftcapMode::AfterCorrection
+                    && softcap > 0.0
+                {
+                    logit_softcap_n(ctx.cuda, &mut self.scratch.scores, softcap, top_k)?;
+                }
+
+                let cids_slot = &self.host_cand_ids[slot * top_k..(slot + 1) * top_k];
+                let (chosen, chosen_prob) = if sample_candidates.is_some() || need_scores {
+                    self.scratch
+                        .scores
+                        .download(ctx.cuda, &mut self.host_scores[..top_k])?;
+                    let (best_j, top1_prob, margin) =
+                        selector_slot_stats(&self.host_scores[..top_k]);
+                    if let Some(policy) = adaptive
+                        && should_stop_after_logits(policy, slot, margin, top1_prob)
+                    {
+                        break;
+                    }
+                    if let Some(sampler) = sample_candidates.as_deref_mut() {
+                        let pairs: Vec<(usize, f32)> = cids_slot
+                            .iter()
+                            .zip(&self.host_scores[..top_k])
+                            .map(|(&id, &sc)| (id as usize, sc))
+                            .collect();
+                        let tok = sampler(&pairs);
+                        let prob = if need_conf {
+                            selector_token_prob(cids_slot, &self.host_scores[..top_k], tok)
+                        } else {
+                            0.0
+                        };
+                        (tok, prob)
+                    } else {
+                        (cids_slot[best_j], top1_prob)
+                    }
+                } else {
+                    argmax_into_n(
+                        ctx.cuda,
+                        &self.scratch.scores,
+                        top_k,
+                        &mut self.scratch.best_k_idx,
+                    )?;
+                    let mut best_k = [0i32; 1];
+                    self.scratch
+                        .best_k_idx
+                        .download_i32(ctx.cuda, &mut best_k)?;
+                    (cids_slot[best_k[0].max(0) as usize], 0.0)
+                };
+
+                if chosen < 0 || (chosen as usize) >= eff_vocab {
+                    return Err(DeviceError::TokenOutOfRange {
+                        token: chosen.max(0) as u32,
+                        vocab: eff_vocab,
+                    });
+                }
+                proposed.push(chosen);
+                if need_conf {
+                    self.last_draft_conf.push(chosen_prob);
+                }
+                pred_tok = chosen as u32;
+            }
+            proposed
+        };
+
+        self.last_block_n = block_n;
+        self.last_actual_n = proposed.len();
+        if proposed.is_empty()
+            && let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            self.current_block_len = 2.min(max_draft.max(1));
         }
         Ok(proposed)
     }
@@ -2313,6 +2565,7 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
         self.sync_prefix_bounds(cuda)?;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
+        self.last_draft_conf.clear();
         Ok(())
     }
 
@@ -2322,9 +2575,61 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
         self.valid_start = 0;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
+        self.last_draft_conf.clear();
+        self.current_block_len = self.max_draft_tokens();
+        self.last_block_n = 0;
+        self.last_actual_n = 0;
         self.draft_graphs = BoundedGraphs::new(DFLASH2_GRAPH_CAP);
         self.sync_prefix_bounds(cuda)?;
         Ok(())
+    }
+
+    fn set_confidence(&mut self, confidence: f64) -> Result<(), DeviceError> {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(unsupported(format!(
+                "draft confidence {confidence} outside [0, 1]"
+            )));
+        }
+        self.confidence = confidence;
+        if confidence == 0.0 {
+            self.last_draft_conf.clear();
+        }
+        Ok(())
+    }
+
+    fn confidence(&self) -> f64 {
+        self.confidence
+    }
+
+    fn last_draft_confidences(&self) -> &[f32] {
+        &self.last_draft_conf
+    }
+
+    fn on_round_accepted(&mut self, accepted_drafts: usize) {
+        if let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            let max_tokens = self.max_draft_tokens();
+            if max_tokens < 2 || self.last_actual_n == 0 {
+                self.current_block_len = 2.min(max_tokens.max(1));
+            } else {
+                self.current_block_len = next_adaptive_block_len(
+                    self.last_block_n,
+                    self.last_actual_n,
+                    accepted_drafts,
+                    max_tokens,
+                );
+            }
+        }
+    }
+
+    fn on_explicit_draft_tokens(&mut self, explicit: bool) {
+        if !self.adaptive_explicit {
+            self.adaptive = if explicit { None } else { self.auto_adaptive };
+            if self.adaptive.is_none() {
+                self.current_block_len = self.max_draft_tokens();
+            }
+        }
     }
 
     fn has_ring_kv(&self) -> bool {
@@ -2377,6 +2682,10 @@ impl DeviceSidecarDrafter for DeviceDFlash2 {
         self.valid_start = *valid_start;
         self.verify_start_pos = 0;
         self.verify_seq_len = 0;
+        self.last_draft_conf.clear();
+        self.current_block_len = self.max_draft_tokens();
+        self.last_block_n = 0;
+        self.last_actual_n = 0;
         self.sync_prefix_bounds(cuda)?;
         Ok(())
     }
@@ -4518,5 +4827,249 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selector_slot_stats_and_token_prob_handle_edge_cases() {
+        // Distinct scores: verify top1_prob and margin against closed form.
+        let scores = [1.0f32, 3.0, 2.0, f32::NEG_INFINITY];
+        let (best_j, top1_prob, margin) = selector_slot_stats(&scores);
+        assert_eq!(best_j, 1);
+        assert!((margin - 1.0).abs() < 1e-6);
+        let denom = (-2.0f32).exp() + 1.0 + (-1.0f32).exp();
+        assert!((top1_prob - 1.0 / denom).abs() < 1e-6);
+        let cids = [10i32, 20, 30, 40];
+        assert!((selector_token_prob(&cids, &scores, 20) - top1_prob).abs() < 1e-6);
+        assert!((selector_token_prob(&cids, &scores, 30) - (-1.0f32).exp() / denom).abs() < 1e-6);
+        assert_eq!(selector_token_prob(&cids, &scores, 99), 0.0);
+
+        // Single finite candidate has prob = 1.0 and infinite margin.
+        let single = [f32::NEG_INFINITY, 2.5, f32::NAN];
+        let (best_j, prob, margin) = selector_slot_stats(&single);
+        assert_eq!(best_j, 1);
+        assert!((prob - 1.0).abs() < 1e-6);
+        assert!(margin.is_infinite() && margin.is_sign_positive());
+
+        // All non-finite scores yield zero confidence and zero margin.
+        let (_, prob, margin) = selector_slot_stats(&[f32::NEG_INFINITY, f32::NAN]);
+        assert_eq!(prob, 0.0);
+        assert_eq!(margin, 0.0);
+    }
+
+    #[test]
+    fn dflash2_adaptive_defaults_and_env_parser() {
+        assert_eq!(default_dflash2_adaptive(0), None);
+        assert_eq!(
+            default_dflash2_adaptive(23),
+            Some(AdaptiveDraft {
+                criterion: AdaptiveCriterion::Top1Prob,
+                threshold: 0.50,
+                min_tokens: 0,
+                adapt_block_len: false,
+            })
+        );
+        assert_eq!(parse_dflash2_adaptive_spec("off"), Some(None));
+        assert_eq!(parse_dflash2_adaptive_spec("0"), Some(None));
+        assert_eq!(
+            parse_dflash2_adaptive_spec("prob:0.45:min1:adapt"),
+            Some(Some(AdaptiveDraft {
+                criterion: AdaptiveCriterion::Top1Prob,
+                threshold: 0.45,
+                min_tokens: 1,
+                adapt_block_len: true,
+            }))
+        );
+        assert_eq!(
+            parse_dflash2_adaptive_spec("margin:1.25"),
+            Some(Some(AdaptiveDraft {
+                criterion: AdaptiveCriterion::LogitMargin,
+                threshold: 1.25,
+                min_tokens: 0,
+                adapt_block_len: false,
+            }))
+        );
+        assert_eq!(parse_dflash2_adaptive_spec(""), None);
+        assert_eq!(parse_dflash2_adaptive_spec("bogus:0.5"), None);
+        assert_eq!(parse_dflash2_adaptive_spec("prob:-0.1"), None);
+    }
+
+    #[test]
+    fn dflash2_confidence_and_adaptive_truncation_match_host_and_device() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("blas");
+        let (cfg, weights, target_embed, target_lm_head) =
+            build_synth_dflash2_fixture(false, None, SelectorSoftcapMode::BeforeCorrection, 1.0);
+        let hidden = cfg.hidden_size as usize;
+        let vocab = cfg.vocab_size as usize;
+        let heads = cfg.num_attention_heads as usize;
+        let mut cache = HashMap::new();
+        let resident_embed = upload_weight(&cuda, &target_embed, &mut cache).expect("embed");
+        let resident_output = upload_weight(&cuda, &target_lm_head, &mut cache).expect("lm_head");
+        let ctx_len = 4usize;
+        let tap_vals: Vec<f32> = (0..ctx_len * hidden)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let tap_devs = vec![
+            (1usize, cuda.alloc_from(&tap_vals).unwrap()),
+            (3usize, cuda.alloc_from(&tap_vals).unwrap()),
+        ];
+        let taps = SidecarCapturedTaps {
+            start_pos: 0,
+            seq_len: ctx_len,
+            hidden_taps: &tap_devs,
+            aux_prev_taps: &[],
+            final_hidden: None,
+            gdn_views: &[],
+            qsa_indices: &[],
+        };
+        let mut scratch = dummy_scratch(&cuda, hidden, vocab, heads);
+        let ctx = SidecarTargetCtx {
+            cuda: &cuda,
+            blas: &blas,
+            mma_terms: MmaTerms::One,
+            int8_decode: Int8Decode::Fast,
+            embedding: &target_embed,
+            resident_embedding: Some(&resident_embed),
+            embedding_norm: None,
+            output: &resident_output,
+            lm_head_screen: None,
+            target_hidden: hidden,
+            embedding_multiplier: 1.0,
+            mu_p_scale: 1.0,
+            lm_head_multiplier: 1.0,
+            final_logit_softcap: 0.0,
+            rms_epsilon: cfg.rms_norm_eps as f32,
+            unpadded_vocab_size: vocab,
+            kv_cache: &[],
+            gdn_states: &[],
+            gdn_boundaries: &[],
+            target_pos: ctx_len,
+        };
+
+        let mut dev = DeviceDFlash2::load(
+            &cuda,
+            &blas,
+            &cfg,
+            &weights,
+            DeviceKvType::F16,
+            DraftCodebookPlacement::Device,
+        )
+        .expect("load device");
+        let mut host = DeviceDFlash2::load(
+            &cuda,
+            &blas,
+            &cfg,
+            &weights,
+            DeviceKvType::F16,
+            DraftCodebookPlacement::Host,
+        )
+        .expect("load host");
+        dev.on_target_commit(&ctx, &taps).expect("commit dev");
+        host.on_target_commit(&ctx, &taps).expect("commit host");
+
+        // Confidence validation and disabled default.
+        assert_eq!(dev.confidence(), 0.0);
+        assert!(dev.set_confidence(-0.1).is_err());
+        assert!(dev.set_confidence(1.1).is_err());
+        assert!(dev.set_confidence(f64::NAN).is_err());
+        let n_draft = 4usize;
+        let full_dev = dev
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("full dev");
+        assert!(dev.last_draft_confidences().is_empty());
+
+        // Enabling confidence produces identical per-slot probabilities on Host and Device.
+        dev.set_confidence(0.5).expect("set dev conf");
+        host.set_confidence(0.5).expect("set host conf");
+        let dev_toks = dev
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("dev greedy conf");
+        let host_toks = host
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("host greedy conf");
+        assert_eq!(dev_toks, full_dev);
+        assert_eq!(host_toks, full_dev);
+        let dev_conf = dev.last_draft_confidences().to_vec();
+        let host_conf = host.last_draft_confidences().to_vec();
+        assert_eq!(dev_conf.len(), n_draft);
+        assert_eq!(host_conf.len(), n_draft);
+        for (slot, (&dc, &hc)) in dev_conf.iter().zip(&host_conf).enumerate() {
+            assert!(
+                (0.0..=1.0).contains(&dc) && dc > 0.0,
+                "slot {slot}: dev prob {dc} outside (0, 1]"
+            );
+            assert!(
+                (dc - hc).abs() < 1e-4,
+                "slot {slot}: dev prob {dc} != host prob {hc}"
+            );
+        }
+
+        // Lossless adaptive truncation: impossible threshold with min_tokens=0 yields 0 tokens.
+        let zero_policy = AdaptiveDraft {
+            criterion: AdaptiveCriterion::Top1Prob,
+            threshold: 1.01,
+            min_tokens: 0,
+            adapt_block_len: true,
+        };
+        dev.set_adaptive_draft(Some(zero_policy));
+        host.set_adaptive_draft(Some(zero_policy));
+        assert!(
+            dev.draft_greedy(&ctx, &mut scratch, 3, n_draft)
+                .expect("dev zero")
+                .is_empty()
+        );
+        assert!(
+            host.draft_greedy(&ctx, &mut scratch, 3, n_draft)
+                .expect("host zero")
+                .is_empty()
+        );
+        assert!(dev.last_draft_confidences().is_empty());
+        assert!(host.last_draft_confidences().is_empty());
+
+        // Impossible threshold with min_tokens=2 keeps exact 2-token prefix on both paths.
+        let min2_policy = AdaptiveDraft {
+            criterion: AdaptiveCriterion::LogitMargin,
+            threshold: 1e6,
+            min_tokens: 2,
+            adapt_block_len: false,
+        };
+        dev.set_adaptive_draft(Some(min2_policy));
+        host.set_adaptive_draft(Some(min2_policy));
+        let dev_min2 = dev
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("dev min2");
+        let host_min2 = host
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("host min2");
+        assert_eq!(dev_min2, full_dev[..2]);
+        assert_eq!(host_min2, full_dev[..2]);
+        assert_eq!(dev.last_draft_confidences().len(), 2);
+        assert_eq!(host.last_draft_confidences().len(), 2);
+
+        // Adaptive block length grows back on full acceptance and resets on `reset`.
+        let grow_policy = AdaptiveDraft {
+            criterion: AdaptiveCriterion::Top1Prob,
+            threshold: 0.0,
+            min_tokens: 0,
+            adapt_block_len: true,
+        };
+        host.set_adaptive_draft(Some(grow_policy));
+        host.current_block_len = 2;
+        let grown0 = host
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("adapt 2");
+        assert_eq!(grown0, full_dev[..2]);
+        host.on_round_accepted(2);
+        let grown1 = host
+            .draft_greedy(&ctx, &mut scratch, 3, n_draft)
+            .expect("adapt 4");
+        assert_eq!(grown1, full_dev);
+        host.set_confidence(0.0).expect("clear conf");
+        assert!(host.last_draft_confidences().is_empty());
+        host.reset(&cuda).expect("reset host");
+        assert_eq!(host.current_block_len, host.max_draft_tokens());
     }
 }

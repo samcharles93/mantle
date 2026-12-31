@@ -1385,7 +1385,7 @@ pub fn matmat_nq4_prequant_strided(
 /// For every `r in 0..act.n`, the range `dst.add(r * ld) .. dst.add(r * ld + row_count)`
 /// must be valid for writes and disjoint from every concurrent access, with
 /// `ld >= row_count`.
-unsafe fn matmat_nq4_prequant_raw(
+pub unsafe fn matmat_nq4_prequant_raw(
     dst: *mut f32,
     ld: usize,
     w: &QuantMat<'_>,

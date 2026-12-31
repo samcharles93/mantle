@@ -407,8 +407,9 @@ pub fn quant_matvec_decoded_batch(
         });
 }
 
-/// Maximum active routed slots in one [`moe_fused_decoded_batch`] call.
-pub const MAX_FUSED_MOE_SLOTS: usize = 16;
+/// Maximum active routed slots in one [`moe_fused_schedule`] or
+/// [`moe_fused_decoded_batch`] call.
+pub const MAX_FUSED_MOE_SLOTS: usize = 64;
 
 /// Per-slot decoded weight slices for [`moe_fused_decoded_batch`].
 #[derive(Clone, Copy, Debug)]
@@ -504,6 +505,14 @@ impl<T> DisjointPtr<T> {
     pub unsafe fn slice_ref<'a>(self, offset: usize, len: usize) -> &'a [T] {
         // SAFETY: caller upholds bounds and absence of concurrent writers on `[offset..offset+len]`.
         unsafe { std::slice::from_raw_parts(self.0.add(offset), len) }
+    }
+
+    /// # Safety
+    /// Caller upholds in-bounds pointer arithmetic and synchronization across workers.
+    #[inline]
+    pub unsafe fn ptr_add(self, offset: usize) -> *mut T {
+        // SAFETY: caller upholds in-bounds pointer arithmetic.
+        unsafe { self.0.add(offset) }
     }
 }
 
