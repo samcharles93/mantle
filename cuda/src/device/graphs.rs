@@ -160,6 +160,11 @@ pub(super) fn layer_segment_graphable(
             layer.ffn,
             DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
         )
+        && !matches!(
+            &layer.ffn,
+            DeviceFfn::DeviceRouted(routed)
+                if matches!(routed.as_ref(), DeviceRoutedFfn::ResidentSeparate(_))
+        )
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

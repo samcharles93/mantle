@@ -22,13 +22,14 @@ use mantle_engine::model::{Mat, ModelFile};
 use mantle_engine::runtime::Weight;
 use mcf::SectionType;
 
+use super::cost;
 use super::looped::copy_d2d;
 use super::prefill::{Batch, Gemm};
 use super::{
     DeviceError, DeviceHeadInput, DeviceKvType, DeviceModel, DeviceOptions, ResidencyReport,
     Resident, WeightCache, branch_scale, matvec_selected_ready, shape, unsupported, upload_weight,
 };
-use crate::profile::Op;
+use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
     Cuda, DeviceBuffer, add_bias_rows, add_vectors_n, argmax_into_n, argmax_rows_into,
     logit_softcap, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
@@ -467,6 +468,20 @@ impl DeviceSigma {
         self.model.residency()
     }
 
+    /// A handle to the per-operation table, when the model was loaded with
+    /// [`DeviceOptions::profile`].
+    pub fn profile_handle(&self) -> Option<crate::ProfileHandle> {
+        self.model.profile_handle()
+    }
+
+    /// Drops recorded profile samples, so a warm-up or earlier chat turn does
+    /// not count.
+    pub fn reset_profile(&self) {
+        if let Some(handle) = self.model.profile_handle() {
+            handle.reset();
+        }
+    }
+
     pub fn model(&self) -> &DeviceModel {
         &self.model
     }
@@ -546,6 +561,7 @@ impl DeviceSigma {
                 max: self.model.dims.max_context,
             });
         }
+        let _stage = StageGuard::new(&self.model.cuda, Stage::Prefill, n);
         let chunk_max = n.min(ENCODE_CHUNK_MAX);
         let (cap, mut batch) = self.take_batch(chunk_max)?;
         let res = (|| {
@@ -585,6 +601,7 @@ impl DeviceSigma {
                 max: self.model.dims.max_context,
             });
         }
+        let _stage = StageGuard::new(&self.model.cuda, Stage::Prefill, n);
         if n == 1 {
             let next = self.model.forward_token_argmax(ids[0])?;
             return Ok(vec![next as i32]);
@@ -780,6 +797,7 @@ impl DeviceSigma {
             });
         }
         let prefix_len = if with_prefix { pos } else { 0 };
+        let _stage = StageGuard::new(&self.model.cuda, Stage::Decode, total);
         let (cap, mut batch) = self.take_batch(total)?;
         let res = (|| -> Result<Vec<f32>, DeviceError> {
             batch.x.upload_f32_at(&self.model.cuda, 0, rows)?;
@@ -841,6 +859,7 @@ impl DeviceSigma {
                 max: self.model.dims.max_context,
             });
         }
+        let _stage = StageGuard::new(&self.model.cuda, Stage::Decode, rows);
 
         // Greedy readout never uses the unconditional CFG branch.
         let run_guided = guidance != 1.0 && need != DeviceDenoiseNeed::Argmax;
@@ -917,15 +936,23 @@ impl DeviceSigma {
             let DeviceHeadInput::Norm(output_norm) = &self.model.head_input else {
                 return Err(unsupported("expected single-stream output_norm"));
             };
-            rmsnorm_rows(
-                cuda,
-                &mut batch.normed,
-                &batch.x,
-                output_norm,
-                eps,
-                hidden,
-                total_rows,
-            )?;
+            {
+                let _norm = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    cost::rmsnorm(total_rows, hidden),
+                    "sigma output_norm [{total_rows}x{hidden}]"
+                );
+                rmsnorm_rows(
+                    cuda,
+                    &mut batch.normed,
+                    &batch.x,
+                    output_norm,
+                    eps,
+                    hidden,
+                    total_rows,
+                )?;
+            }
             if self.capture {
                 out.hidden = vec![0.0f32; rows * hidden];
                 batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
@@ -942,6 +969,12 @@ impl DeviceSigma {
 
             let vocab_stride = self.diffusion_head.rows;
             if !self.config.replaid_disable_output_prior {
+                let _prior = span!(
+                    cuda,
+                    Op::Residual,
+                    Cost::traffic(2 * total_rows * vocab_stride * 4 + rows * ed * 8),
+                    "sigma output prior [{rows}x{vocab}]"
+                );
                 ss.z_dev.upload_f64_prefix_async(cuda, z)?;
                 sigma_add_prior(
                     cuda,
@@ -959,22 +992,49 @@ impl DeviceSigma {
 
             match need {
                 DeviceDenoiseNeed::Argmax => {
-                    argmax_rows_into(cuda, &ss.logits, rows, vocab, vocab_stride, &mut ss.argmax)?;
+                    {
+                        let _argmax = span!(
+                            cuda,
+                            Op::LmHead,
+                            Cost::traffic(rows * vocab_stride * 4 + rows * 4),
+                            "sigma argmax [{rows}x{vocab}]"
+                        );
+                        argmax_rows_into(
+                            cuda,
+                            &ss.logits,
+                            rows,
+                            vocab,
+                            vocab_stride,
+                            &mut ss.argmax,
+                        )?;
+                    }
                     out.argmax = vec![0i32; rows];
                     ss.argmax.download_i32_prefix(cuda, &mut out.argmax)?;
                     out.nfe = 1;
                 }
                 DeviceDenoiseNeed::Mean | DeviceDenoiseNeed::Logits => {
-                    sigma_softmax_e(
-                        cuda,
-                        &ss.logits,
-                        &self.e,
-                        &mut ss.x_out,
-                        total_rows,
-                        vocab,
-                        vocab_stride,
-                        ed,
-                    )?;
+                    {
+                        let _readout = span!(
+                            cuda,
+                            Op::LmHead,
+                            Cost::traffic(
+                                total_rows * vocab_stride * 4
+                                    + total_rows * ed * 8
+                                    + vocab_stride * ed * 8,
+                            ),
+                            "sigma softmax_e [{total_rows}x{vocab}]"
+                        );
+                        sigma_softmax_e(
+                            cuda,
+                            &ss.logits,
+                            &self.e,
+                            &mut ss.x_out,
+                            total_rows,
+                            vocab,
+                            vocab_stride,
+                            ed,
+                        )?;
+                    }
                     let mut x_all = vec![0.0f64; total_rows * ed];
                     ss.x_out.download_f64_prefix(cuda, &mut x_all)?;
                     if run_guided {

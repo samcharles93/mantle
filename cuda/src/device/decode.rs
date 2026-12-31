@@ -1401,6 +1401,11 @@ pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opti
                 }
             }
             DeviceRoutedFfn::Native(_) => None,
+            DeviceRoutedFfn::ResidentSeparate(sep) => sep
+                .experts
+                .first()
+                .and_then(|e| quantised_width(&e.up))
+                .or_else(|| sep.shared.as_ref().and_then(shared_ffn_quantised_width)),
         },
         DeviceFfn::HostRouted(host) => {
             let shared_wants = host

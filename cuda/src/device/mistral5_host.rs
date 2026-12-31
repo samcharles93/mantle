@@ -6,6 +6,7 @@
 //! like the generic routed-expert host path.
 
 use mantle_engine::forward::{run_mistral5_host_dense_ffn, run_mistral5_host_shared_ffn};
+use mantle_engine::prefill;
 use mantle_engine::runtime::Weight;
 
 use super::DeviceError;
@@ -21,10 +22,6 @@ fn check_len(len: usize, need: usize, what: &str) -> Result<(), DeviceError> {
         )));
     }
     Ok(())
-}
-
-fn quant_scratch_blocks(columns: usize) -> usize {
-    columns.div_ceil(32).max(1)
 }
 
 /// Host-resident dense clamped-ReLU2 FFN (`w1 -> relu2 -> w2`).
@@ -99,22 +96,16 @@ impl Mistral5HostDenseFfn {
         check_len(inputs.len(), total, "dense FFN batch input")?;
         check_len(out.len(), total, "dense FFN batch output")?;
 
-        let mut act = vec![0.0f32; self.inter];
-        let blocks = quant_scratch_blocks(hidden.max(self.inter));
-        let mut q_i16 = vec![0i16; blocks * 32];
-        let mut q_scales = vec![0.0f32; blocks];
-        for row in 0..rows {
-            let start = row * hidden;
-            let end = start + hidden;
-            self.run_single(
-                &inputs[start..end],
-                &mut out[start..end],
-                &mut act,
-                clamp_scale,
-                &mut q_i16,
-                &mut q_scales,
-            )?;
-        }
+        prefill::mistral5_host_dense_ffn_batch(
+            &self.w1,
+            &self.w2,
+            inputs,
+            rows,
+            hidden,
+            out,
+            clamp_scale,
+        )
+        .map_err(host_error)?;
         Ok(())
     }
 }
@@ -208,25 +199,18 @@ impl Mistral5HostSharedFfn {
         check_len(inputs.len(), total, "shared FFN batch input")?;
         check_len(out.len(), total, "shared FFN batch output")?;
 
-        let mut act = vec![0.0f32; self.width];
-        let mut norm_tmp = vec![0.0f32; hidden];
-        let blocks = quant_scratch_blocks(hidden.max(self.width));
-        let mut q_i16 = vec![0i16; blocks * 32];
-        let mut q_scales = vec![0.0f32; blocks];
-        for row in 0..rows {
-            let start = row * hidden;
-            let end = start + hidden;
-            self.run_single_add(
-                &inputs[start..end],
-                &mut out[start..end],
-                &mut act,
-                &mut norm_tmp,
-                rms_eps,
-                clamp_scale,
-                &mut q_i16,
-                &mut q_scales,
-            )?;
-        }
+        prefill::mistral5_host_shared_ffn_batch(
+            &self.ffn_norm,
+            &self.w1,
+            &self.w2,
+            inputs,
+            rows,
+            hidden,
+            out,
+            rms_eps,
+            clamp_scale,
+        )
+        .map_err(host_error)?;
         Ok(())
     }
 }

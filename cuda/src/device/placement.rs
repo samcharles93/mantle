@@ -79,7 +79,9 @@ pub(super) fn supports_table_device_moe(moe: &MoELayer, hidden: usize) -> bool {
 }
 
 pub(super) fn supports_device_moe(moe: &MoELayer, hidden: usize) -> bool {
-    looped::supports_native_device_moe(moe, hidden) || supports_table_device_moe(moe, hidden)
+    looped::supports_native_device_moe(moe, hidden)
+        || supports_table_device_moe(moe, hidden)
+        || routed::supports_resident_separate_moe(moe, hidden)
 }
 
 pub(super) fn planned_table_moe_aux_bytes(
@@ -146,8 +148,10 @@ pub(super) fn planned_device_moe_aux_bytes(
 ) -> Result<(usize, usize), DeviceError> {
     if looped::supports_native_device_moe(moe, hidden) {
         looped::planned_native_moe_bytes(moe, hidden)
-    } else {
+    } else if supports_table_device_moe(moe, hidden) {
         planned_table_moe_aux_bytes(moe, hidden)
+    } else {
+        routed::planned_resident_separate_moe_bytes(moe, hidden)
     }
 }
 
@@ -183,6 +187,9 @@ pub(super) fn planned_device_moe_footprint(
     moe: &MoELayer,
     hidden: usize,
 ) -> Result<usize, DeviceError> {
+    if !looped::supports_native_device_moe(moe, hidden) && !supports_table_device_moe(moe, hidden) {
+        return routed::planned_resident_separate_moe_footprint(moe, hidden);
+    }
     let mut footprint = granule_round(router_planned_bytes(moe, moe.experts.len(), hidden));
     if !moe.expert_bias.is_empty() {
         footprint = footprint.saturating_add(moe.expert_bias.len() * 4);

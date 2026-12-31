@@ -1329,6 +1329,7 @@ fn sigma_request(args: &CompareArgs) -> Result<crate::sigma::Request, Box<dyn st
         gamma_bounds: args.gamma_bounds.clone(),
         stop_strings: Vec::new(),
         show_progress: false,
+        profile: false,
     };
     request.validate()?;
     Ok(request)

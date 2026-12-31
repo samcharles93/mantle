@@ -4793,6 +4793,214 @@ pub fn dense_ffn_host_batch(
 }
 
 // ---------------------------------------------------------------------------
+// Mistral 5 host FFN batching
+// ---------------------------------------------------------------------------
+
+/// Blocks of 32 columns the per-row quantisation scratch must hold; a batched
+/// projection quantises one activation row at a time.
+fn mistral5_ffn_quant_blocks(hidden: usize, inter: usize) -> usize {
+    hidden.max(inter).div_ceil(32).max(1)
+}
+
+/// Shared shape gate for the batched Mistral 5 host FFNs.
+fn check_mistral5_ffn_shapes(
+    w1: &Weight,
+    w2: &Weight,
+    inputs: &[f32],
+    rows: usize,
+    hidden: usize,
+    out: &[f32],
+) -> Result<(), ForwardError> {
+    let inter = w1.rows();
+    if w1.cols() != hidden {
+        return Err(shape_error(
+            w1.name(),
+            format!(
+                "mistral5 ffn expects {hidden} input columns, weight has {}",
+                w1.cols()
+            ),
+        ));
+    }
+    if w2.rows() != hidden {
+        return Err(shape_error(
+            w2.name(),
+            format!(
+                "mistral5 ffn down weight expects {hidden} output rows, weight has {}",
+                w2.rows()
+            ),
+        ));
+    }
+    if w2.cols() != inter {
+        return Err(shape_error(
+            w2.name(),
+            format!(
+                "mistral5 ffn down weight expects {inter} input columns, weight has {}",
+                w2.cols()
+            ),
+        ));
+    }
+    let need = rows.checked_mul(hidden).ok_or_else(|| {
+        shape_error(
+            w1.name(),
+            format!("mistral5 ffn row count {rows} overflows"),
+        )
+    })?;
+    if inputs.len() < need {
+        return Err(shape_error(
+            w1.name(),
+            format!(
+                "mistral5 ffn needs {need} input elements, buffer holds {}",
+                inputs.len()
+            ),
+        ));
+    }
+    if out.len() < need {
+        return Err(shape_error(
+            w2.name(),
+            format!(
+                "mistral5 ffn needs {need} output elements, buffer holds {}",
+                out.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluates a host-resident Mistral 5 dense clamped-ReLU2 FFN
+/// (`w1 -> relu2 -> w2`) over `rows` tokens through the batched CPU
+/// projection path. One row delegates to the per-token kernel so decode stays
+/// bit-identical.
+pub fn mistral5_host_dense_ffn_batch(
+    w1: &Weight,
+    w2: &Weight,
+    inputs: &[f32],
+    rows: usize,
+    hidden: usize,
+    out: &mut [f32],
+    clamp_scale: f32,
+) -> Result<(), ForwardError> {
+    check_mistral5_ffn_shapes(w1, w2, inputs, rows, hidden, out)?;
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let inter = w1.rows();
+    let blocks = mistral5_ffn_quant_blocks(hidden, inter);
+    let mut quant_q16 = vec![0i16; blocks * 32];
+    let mut quant_scales = vec![0.0f32; blocks];
+    let mut act = vec![0.0f32; rows * inter];
+    if rows == 1 {
+        return crate::forward::run_mistral5_host_dense_ffn(
+            w1,
+            w2,
+            &inputs[..hidden],
+            &mut out[..hidden],
+            &mut act[..inter],
+            clamp_scale,
+            &mut quant_q16,
+            &mut quant_scales,
+        );
+    }
+    let total = rows * inter;
+    project_rows(
+        &mut act[..total],
+        w1,
+        &inputs[..rows * hidden],
+        rows,
+        &mut quant_q16,
+        &mut quant_scales,
+    )?;
+    crate::forward::mistral5::clamped_relu2_in_place(&mut act[..total], clamp_scale);
+    project_rows(
+        &mut out[..rows * hidden],
+        w2,
+        &act[..total],
+        rows,
+        &mut quant_q16,
+        &mut quant_scales,
+    )
+}
+
+/// Evaluates a host-resident Mistral 5 MoE shared expert (RMSNorm +
+/// `w1 -> relu2 -> w2`) over `rows` tokens and accumulates into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn mistral5_host_shared_ffn_batch(
+    ffn_norm: &[f32],
+    w1: &Weight,
+    w2: &Weight,
+    inputs: &[f32],
+    rows: usize,
+    hidden: usize,
+    out: &mut [f32],
+    rms_eps: f32,
+    clamp_scale: f32,
+) -> Result<(), ForwardError> {
+    check_mistral5_ffn_shapes(w1, w2, inputs, rows, hidden, out)?;
+    if ffn_norm.len() != hidden {
+        return Err(shape_error(
+            w1.name(),
+            format!(
+                "mistral5 shared ffn norm expects {hidden} weights, slice holds {}",
+                ffn_norm.len()
+            ),
+        ));
+    }
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let width = w1.rows();
+    let blocks = mistral5_ffn_quant_blocks(hidden, width);
+    let mut quant_q16 = vec![0i16; blocks * 32];
+    let mut quant_scales = vec![0.0f32; blocks];
+    let mut act = vec![0.0f32; rows * width];
+    if rows == 1 {
+        let mut norm_tmp = vec![0.0f32; hidden];
+        return crate::forward::run_mistral5_host_shared_ffn(
+            ffn_norm,
+            w1,
+            w2,
+            &inputs[..hidden],
+            &mut out[..hidden],
+            &mut act[..width],
+            &mut norm_tmp[..hidden],
+            rms_eps,
+            clamp_scale,
+            &mut quant_q16,
+            &mut quant_scales,
+        );
+    }
+    let mut normed = vec![0.0f32; rows * hidden];
+    for (src_row, dst_row) in inputs[..rows * hidden]
+        .chunks_exact(hidden)
+        .zip(normed.chunks_exact_mut(hidden))
+    {
+        rms_norm(dst_row, src_row, ffn_norm, rms_eps);
+    }
+    let total = rows * width;
+    project_rows(
+        &mut act[..total],
+        w1,
+        &normed,
+        rows,
+        &mut quant_q16,
+        &mut quant_scales,
+    )?;
+    crate::forward::mistral5::clamped_relu2_in_place(&mut act[..total], clamp_scale);
+    let mut tmp_out = vec![0.0f32; rows * hidden];
+    project_rows(
+        &mut tmp_out,
+        w2,
+        &act[..total],
+        rows,
+        &mut quant_q16,
+        &mut quant_scales,
+    )?;
+    for (dst, &v) in out[..rows * hidden].iter_mut().zip(&tmp_out) {
+        *dst += v;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Residual add
 // ---------------------------------------------------------------------------
 

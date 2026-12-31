@@ -1138,6 +1138,10 @@ struct Mistral5HostScratch {
     shared_norm_tmp: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
+    batch_in: Vec<f32>,
+    batch_out: Vec<f32>,
+    batch_idx: Vec<i32>,
+    batch_w: Vec<f32>,
 }
 
 impl Mistral5HostScratch {
@@ -1161,6 +1165,10 @@ impl Mistral5HostScratch {
             shared_norm_tmp: vec![0.0; s.hidden],
             quant_q16: vec![0; blocks * 32],
             quant_scales: vec![0.0; blocks],
+            batch_in: Vec::new(),
+            batch_out: Vec::new(),
+            batch_idx: Vec::new(),
+            batch_w: Vec::new(),
         }
     }
 }
@@ -2283,7 +2291,15 @@ pub(super) fn run_mistral5_core_layers(
     let n_streams = m5.cfg.num_residual_streams;
     let stream_width = n_streams * hidden;
 
-    repeat_streams(cuda, &mut m5.scratch.streams, &scratch.x, hidden, n_streams)?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic((hidden + stream_width) * 4),
+            "m5_repeat_streams"
+        );
+        repeat_streams(cuda, &mut m5.scratch.streams, &scratch.x, hidden, n_streams)?;
+    }
 
     let num_layers = m5.layers.len();
     for index in 0..num_layers {
@@ -2300,28 +2316,43 @@ pub(super) fn run_mistral5_core_layers(
         )?;
     }
 
-    wide_residual_read(
-        cuda,
-        &mut scratch.x,
-        &m5.scratch.streams,
-        &m5.wide_residual_readout,
-        1,
-        n_streams,
-        hidden,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic((stream_width + hidden) * 4),
+            "m5_wide_readout"
+        );
+        wide_residual_read(
+            cuda,
+            &mut scratch.x,
+            &m5.scratch.streams,
+            &m5.wide_residual_readout,
+            1,
+            n_streams,
+            hidden,
+        )?;
+    }
 
-    let _ = stream_width;
     match head_output {
         HeadOutput::None => Ok(false),
         HeadOutput::FullLogits | HeadOutput::Argmax | HeadOutput::ScreenedTopK => {
             let _ = lm_head_quantised_width_for_screen(output, int8_decode, screen);
-            rmsnorm(
-                cuda,
-                &mut scratch.norm,
-                &scratch.x,
-                output_norm,
-                rms_epsilon,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(hidden * 12),
+                    "m5_output_norm"
+                );
+                rmsnorm(
+                    cuda,
+                    &mut scratch.norm,
+                    &scratch.x,
+                    output_norm,
+                    rms_epsilon,
+                )?;
+            }
             run_lm_head(
                 cuda,
                 blas,
@@ -2358,6 +2389,12 @@ fn run_mistral5_layer_decode(
     let need_snapshot =
         shortcut_pos1 && matches!(m5.layers[index].ffn, DeviceMistral5Ffn::Moe { .. });
     if need_snapshot {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic(n_streams * hidden * 8),
+            "L{index} m5_snapshot"
+        );
         copy_d2d(
             cuda,
             &m5.scratch.pre_mixer_streams,
@@ -2369,22 +2406,38 @@ fn run_mistral5_layer_decode(
     }
 
     // 1. Wide read + pre-attention RMSNorm
-    wide_residual_read(
-        cuda,
-        &mut m5.scratch.read_buf,
-        &m5.scratch.streams,
-        &m5.layers[index].attn_conn.read_logit,
-        1,
-        n_streams,
-        hidden,
-    )?;
-    rmsnorm(
-        cuda,
-        &mut m5.scratch.norm_buf,
-        &m5.scratch.read_buf,
-        &m5.layers[index].attn_norm,
-        eps,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic((n_streams + 1) * hidden * 4),
+            "L{index} m5_attn_read"
+        );
+        wide_residual_read(
+            cuda,
+            &mut m5.scratch.read_buf,
+            &m5.scratch.streams,
+            &m5.layers[index].attn_conn.read_logit,
+            1,
+            n_streams,
+            hidden,
+        )?;
+    }
+    {
+        let _span = span!(
+            cuda,
+            Op::RmsNorm,
+            Cost::traffic(hidden * 12),
+            "L{index} m5_attn_norm"
+        );
+        rmsnorm(
+            cuda,
+            &mut m5.scratch.norm_buf,
+            &m5.scratch.read_buf,
+            &m5.layers[index].attn_norm,
+            eps,
+        )?;
+    }
 
     // 2. Mixer
     match &mut m5.layers[index].mixer {
@@ -2397,17 +2450,25 @@ fn run_mistral5_layer_decode(
     }
 
     // 3. Wide write back
-    wide_residual_write(
-        cuda,
-        &mut m5.scratch.streams,
-        &m5.scratch.mixer_out,
-        &m5.layers[index].attn_conn.write_logit,
-        &m5.layers[index].attn_conn.retention_logit,
-        max_forget,
-        1,
-        n_streams,
-        hidden,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic((2 * n_streams + 1) * hidden * 4),
+            "L{index} m5_attn_write"
+        );
+        wide_residual_write(
+            cuda,
+            &mut m5.scratch.streams,
+            &m5.scratch.mixer_out,
+            &m5.layers[index].attn_conn.write_logit,
+            &m5.layers[index].attn_conn.retention_logit,
+            max_forget,
+            1,
+            n_streams,
+            hidden,
+        )?;
+    }
 
     // 4. Optional FFN
     let DeviceMistral5 {
@@ -2425,52 +2486,90 @@ fn run_mistral5_layer_decode(
             w2,
             inter,
         } => {
-            wide_residual_read(
-                cuda,
-                &mut m5s.read_buf,
-                &m5s.streams,
-                &ffn_conn.read_logit,
-                1,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, ffn_norm, eps)?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                w1,
-                &mut m5s.ffn_act,
-                &m5s.norm_buf,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                None,
-            )?;
-            clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *inter, clamp_scale)?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                w2,
-                &mut m5s.ffn_out,
-                &m5s.ffn_act,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                None,
-            )?;
-            wide_residual_write(
-                cuda,
-                &mut m5s.streams,
-                &m5s.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                1,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_read"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut m5s.read_buf,
+                    &m5s.streams,
+                    &ffn_conn.read_logit,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(hidden * 12),
+                    "L{index} m5_ffn_norm"
+                );
+                rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, ffn_norm, eps)?;
+            }
+            {
+                let _span = span!(cuda, Op::GateUp, Cost::traffic(0), "L{index} m5_dense_w1");
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    w1,
+                    &mut m5s.ffn_act,
+                    &m5s.norm_buf,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::Activation,
+                    Cost::traffic(*inter * 8),
+                    "L{index} m5_dense_act"
+                );
+                clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *inter, clamp_scale)?;
+            }
+            {
+                let _span = span!(cuda, Op::Down, Cost::traffic(0), "L{index} m5_dense_w2");
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    w2,
+                    &mut m5s.ffn_out,
+                    &m5s.ffn_act,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut m5s.streams,
+                    &m5s.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
         DeviceMistral5Ffn::HostDense {
@@ -2478,39 +2577,66 @@ fn run_mistral5_layer_decode(
             ffn_norm,
             host,
         } => {
-            wide_residual_read(
-                cuda,
-                &mut m5s.read_buf,
-                &m5s.streams,
-                &ffn_conn.read_logit,
-                1,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, ffn_norm, eps)?;
-            m5s.norm_buf
-                .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
-            host.run_single(
-                &m5h.dense_in[..hidden],
-                &mut m5h.dense_out[..hidden],
-                &mut m5h.dense_act[..host.inter],
-                clamp_scale,
-                &mut m5h.quant_q16,
-                &mut m5h.quant_scales,
-            )?;
-            m5s.ffn_out
-                .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
-            wide_residual_write(
-                cuda,
-                &mut m5s.streams,
-                &m5s.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                1,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_read"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut m5s.read_buf,
+                    &m5s.streams,
+                    &ffn_conn.read_logit,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(hidden * 12),
+                    "L{index} m5_ffn_norm"
+                );
+                rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, ffn_norm, eps)?;
+            }
+            {
+                let _span = span!(cuda, Op::GateUp, Cost::traffic(0), "L{index} m5_host_dense");
+                m5s.norm_buf
+                    .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
+                host.run_single(
+                    &m5h.dense_in[..hidden],
+                    &mut m5h.dense_out[..hidden],
+                    &mut m5h.dense_act[..host.inter],
+                    clamp_scale,
+                    &mut m5h.quant_q16,
+                    &mut m5h.quant_scales,
+                )?;
+                m5s.ffn_out
+                    .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut m5s.streams,
+                    &m5s.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
         DeviceMistral5Ffn::Moe { ffn_conn, moe } => {
@@ -2529,17 +2655,25 @@ fn run_mistral5_layer_decode(
                 shortcut_pos1,
                 mode,
             )?;
-            wide_residual_write(
-                cuda,
-                &mut m5s.streams,
-                &m5s.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                1,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut m5s.streams,
+                    &m5s.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
     }
@@ -2555,141 +2689,150 @@ fn run_gdp_decode(
     scratch: &mut Scratch,
     m5s: &mut Mistral5DeviceScratch,
 ) -> Result<(), DeviceError> {
-    let _span = span!(cuda, Op::RecurrentProj, Cost::traffic(0), "m5_gdp_decode");
     let mut ready = None;
-    for (weight, out) in [
-        (&gdp.z_proj, &mut m5s.gdp_z),
-        (&gdp.q_proj, &mut m5s.gdp_q),
-        (&gdp.k_proj, &mut m5s.gdp_k),
-        (&gdp.v_proj, &mut m5s.gdp_v),
-        (&gdp.a_proj, &mut m5s.gdp_a),
-        (&gdp.b_proj, &mut m5s.gdp_b),
-    ] {
+    {
+        let _span = span!(cuda, Op::RecurrentProj, Cost::traffic(0), "m5_gdp_proj");
+        for (weight, out) in [
+            (&gdp.z_proj, &mut m5s.gdp_z),
+            (&gdp.q_proj, &mut m5s.gdp_q),
+            (&gdp.k_proj, &mut m5s.gdp_k),
+            (&gdp.v_proj, &mut m5s.gdp_v),
+            (&gdp.a_proj, &mut m5s.gdp_a),
+            (&gdp.b_proj, &mut m5s.gdp_b),
+        ] {
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                weight,
+                out,
+                &m5s.norm_buf,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                ready,
+            )?;
+            if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
+                ready = Some(weight.cols);
+            }
+        }
+    }
+
+    let out_ready = {
+        let _span = span!(cuda, Op::Recurrent, Cost::traffic(0), "m5_gdp_recurrent");
+        match gdp.channel_order {
+            GdpChannelOrder::Qkv => concat_3_rows(
+                cuda,
+                &mut m5s.gdp_mixed,
+                &m5s.gdp_q,
+                &m5s.gdp_k,
+                &m5s.gdp_v,
+                1,
+                gdp.q_dim,
+                gdp.k_dim,
+                gdp.v_proj_dim,
+            )?,
+            GdpChannelOrder::Vkq => concat_3_rows(
+                cuda,
+                &mut m5s.gdp_mixed,
+                &m5s.gdp_v,
+                &m5s.gdp_k,
+                &m5s.gdp_q,
+                1,
+                gdp.v_proj_dim,
+                gdp.k_dim,
+                gdp.q_dim,
+            )?,
+        }
+
+        deltanet_conv_silu_batch(
+            cuda,
+            &m5s.gdp_mixed,
+            &gdp.conv_kernel,
+            &mut gdp.conv_state,
+            &mut m5s.gdp_conv,
+            1,
+            gdp.conv_dim,
+            gdp.conv_klen,
+        )?;
+
+        let scale = (1.0f64 / (gdp.head_key_dim as f64).sqrt()) as f32;
+        gdp_recurrent_clamped(
+            cuda,
+            &mut gdp.ssm_state,
+            &m5s.gdp_conv,
+            &gdp.a_log,
+            &m5s.gdp_a,
+            &m5s.gdp_b,
+            &gdp.dt_bias,
+            &mut m5s.gdp_out,
+            scale,
+            gdp.l2_eps,
+            gdp.decay_lower_bound,
+            1,
+            gdp.head_key_dim,
+            gdp.head_value_dim,
+            gdp.num_value_heads,
+            gdp.num_key_heads,
+            gdp.num_householder,
+            gdp.channel_order == GdpChannelOrder::Qkv,
+            gdp.head_major,
+        )?;
+
+        let group_size = gdp.v_dim / gdp.num_key_heads;
+        let out_ready = (mode == Int8Decode::Fast
+            && group_size.is_multiple_of(32)
+            && quantised_width(&gdp.out_proj) == Some(gdp.v_dim))
+        .then_some(gdp.v_dim);
+        if let Some(cols) = out_ready {
+            group_rmsnorm_gated(
+                cuda,
+                None,
+                &m5s.gdp_out,
+                &m5s.gdp_z,
+                &gdp.norm,
+                eps,
+                group_size,
+                gdp.num_key_heads,
+                1,
+                gdp.norm_before_gate,
+                Some(QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+            )?;
+        } else {
+            group_rmsnorm_gated_in_place(
+                cuda,
+                &mut m5s.gdp_out,
+                &m5s.gdp_z,
+                &gdp.norm,
+                eps,
+                group_size,
+                gdp.num_key_heads,
+                1,
+                gdp.norm_before_gate,
+            )?;
+        }
+        out_ready
+    };
+
+    {
+        let _span = span!(cuda, Op::RecurrentProj, Cost::traffic(0), "m5_gdp_out_proj");
         matvec_selected_ready(
             cuda,
             blas,
             mode,
-            weight,
-            out,
-            &m5s.norm_buf,
+            &gdp.out_proj,
+            &mut m5s.mixer_out,
+            &m5s.gdp_out,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
-            ready,
-        )?;
-        if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
-            ready = Some(weight.cols);
-        }
-    }
-
-    match gdp.channel_order {
-        GdpChannelOrder::Qkv => concat_3_rows(
-            cuda,
-            &mut m5s.gdp_mixed,
-            &m5s.gdp_q,
-            &m5s.gdp_k,
-            &m5s.gdp_v,
-            1,
-            gdp.q_dim,
-            gdp.k_dim,
-            gdp.v_proj_dim,
-        )?,
-        GdpChannelOrder::Vkq => concat_3_rows(
-            cuda,
-            &mut m5s.gdp_mixed,
-            &m5s.gdp_v,
-            &m5s.gdp_k,
-            &m5s.gdp_q,
-            1,
-            gdp.v_proj_dim,
-            gdp.k_dim,
-            gdp.q_dim,
-        )?,
-    }
-
-    deltanet_conv_silu_batch(
-        cuda,
-        &m5s.gdp_mixed,
-        &gdp.conv_kernel,
-        &mut gdp.conv_state,
-        &mut m5s.gdp_conv,
-        1,
-        gdp.conv_dim,
-        gdp.conv_klen,
-    )?;
-
-    let scale = (1.0f64 / (gdp.head_key_dim as f64).sqrt()) as f32;
-    gdp_recurrent_clamped(
-        cuda,
-        &mut gdp.ssm_state,
-        &m5s.gdp_conv,
-        &gdp.a_log,
-        &m5s.gdp_a,
-        &m5s.gdp_b,
-        &gdp.dt_bias,
-        &mut m5s.gdp_out,
-        scale,
-        gdp.l2_eps,
-        gdp.decay_lower_bound,
-        1,
-        gdp.head_key_dim,
-        gdp.head_value_dim,
-        gdp.num_value_heads,
-        gdp.num_key_heads,
-        gdp.num_householder,
-        gdp.channel_order == GdpChannelOrder::Qkv,
-        gdp.head_major,
-    )?;
-
-    let group_size = gdp.v_dim / gdp.num_key_heads;
-    let out_ready = (mode == Int8Decode::Fast
-        && group_size.is_multiple_of(32)
-        && quantised_width(&gdp.out_proj) == Some(gdp.v_dim))
-    .then_some(gdp.v_dim);
-    if let Some(cols) = out_ready {
-        group_rmsnorm_gated(
-            cuda,
-            None,
-            &m5s.gdp_out,
-            &m5s.gdp_z,
-            &gdp.norm,
-            eps,
-            group_size,
-            gdp.num_key_heads,
-            1,
-            gdp.norm_before_gate,
-            Some(QuantTarget {
-                xq: &mut scratch.x_quant,
-                xs: &mut scratch.x_scale,
-                cols,
-            }),
-        )?;
-    } else {
-        group_rmsnorm_gated_in_place(
-            cuda,
-            &mut m5s.gdp_out,
-            &m5s.gdp_z,
-            &gdp.norm,
-            eps,
-            group_size,
-            gdp.num_key_heads,
-            1,
-            gdp.norm_before_gate,
+            out_ready,
         )?;
     }
-
-    matvec_selected_ready(
-        cuda,
-        blas,
-        mode,
-        &gdp.out_proj,
-        &mut m5s.mixer_out,
-        &m5s.gdp_out,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-        out_ready,
-    )?;
     Ok(())
 }
 
@@ -2916,56 +3059,67 @@ fn run_full_attn_decode(
         let DeviceMixer::FullAttn(attn) = &mut m5.layers[index].mixer else {
             unreachable!();
         };
-        if !try_dp4a_group(
-            cuda,
-            mode,
-            &mut [
-                (&attn.wq, &mut scratch.q),
-                (&attn.wk, &mut scratch.k),
-                (&attn.wv, &mut scratch.v),
-            ],
-            &m5s.norm_buf,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )? {
-            let mut ready = None;
-            for (weight, out) in [
-                (&attn.wq, &mut scratch.q),
-                (&attn.wk, &mut scratch.k),
-                (&attn.wv, &mut scratch.v),
-            ] {
-                matvec_selected_ready(
-                    cuda,
-                    blas,
-                    mode,
-                    weight,
-                    out,
-                    &m5s.norm_buf,
-                    &mut scratch.bf16_act,
-                    &mut scratch.x_quant,
-                    &mut scratch.x_scale,
-                    ready,
-                )?;
-                if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
-                    ready = Some(weight.cols);
+        {
+            let _span = span!(cuda, Op::QkvProj, Cost::traffic(0), "L{index} m5_qkv");
+            if !try_dp4a_group(
+                cuda,
+                mode,
+                &mut [
+                    (&attn.wq, &mut scratch.q),
+                    (&attn.wk, &mut scratch.k),
+                    (&attn.wv, &mut scratch.v),
+                ],
+                &m5s.norm_buf,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                None,
+            )? {
+                let mut ready = None;
+                for (weight, out) in [
+                    (&attn.wq, &mut scratch.q),
+                    (&attn.wk, &mut scratch.k),
+                    (&attn.wv, &mut scratch.v),
+                ] {
+                    matvec_selected_ready(
+                        cuda,
+                        blas,
+                        mode,
+                        weight,
+                        out,
+                        &m5s.norm_buf,
+                        &mut scratch.bf16_act,
+                        &mut scratch.x_quant,
+                        &mut scratch.x_scale,
+                        ready,
+                    )?;
+                    if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
+                        ready = Some(weight.cols);
+                    }
                 }
             }
         }
         let is_fp4 = matches!(attn.kv.storage, DeviceKvStorage::Fp4 { .. });
-        store_kv_single(
-            cuda,
-            &mut attn.kv,
-            &mut scratch.q,
-            &scratch.k,
-            &scratch.v,
-            pos,
-            dev_meta,
-            attn.heads,
-            attn.kv_heads,
-            attn.head_dim,
-            attn.kv_stride,
-        )?;
+        {
+            let _span = span!(
+                cuda,
+                Op::Attention,
+                Cost::traffic(0),
+                "L{index} m5_kv_store"
+            );
+            store_kv_single(
+                cuda,
+                &mut attn.kv,
+                &mut scratch.q,
+                &scratch.k,
+                &scratch.v,
+                pos,
+                dev_meta,
+                attn.heads,
+                attn.kv_heads,
+                attn.head_dim,
+                attn.kv_stride,
+            )?;
+        }
         let shared_src = match &attn.dsa {
             DeviceDsaMode::Shared { source_block } => Some(*source_block),
             _ => None,
@@ -2983,130 +3137,28 @@ fn run_full_attn_decode(
     };
 
     // 2. DSA indexer update & sparse selection if applicable.
-    let sparse_topk: Option<usize> = if let Some(src_block) = shared_src {
-        let count = match &m5.layers[src_block].mixer {
-            DeviceMixer::FullAttn(src) => match &src.dsa {
-                DeviceDsaMode::Full(idx) => idx.last_sparse_count,
-                _ => 0,
-            },
-            _ => 0,
-        };
-        if count > 0 {
-            let (before, after) = m5.layers.split_at_mut(index);
-            let src_indices = match &before[src_block].mixer {
+    let sparse_topk: Option<usize> = {
+        let _span = span!(cuda, Op::Attention, Cost::traffic(0), "L{index} m5_dsa");
+        if let Some(src_block) = shared_src {
+            let count = match &m5.layers[src_block].mixer {
                 DeviceMixer::FullAttn(src) => match &src.dsa {
-                    DeviceDsaMode::Full(idx) => &idx.selected_indices,
-                    _ => unreachable!(),
+                    DeviceDsaMode::Full(idx) => idx.last_sparse_count,
+                    _ => 0,
                 },
-                _ => unreachable!(),
+                _ => 0,
             };
-            let DeviceMixer::FullAttn(attn) = &after[0].mixer else {
-                unreachable!();
-            };
-            let dst_kv = m5
-                .dsa_gathered_kv
-                .as_mut()
-                .ok_or_else(|| shape("dsa", "missing gathered KV buffer"))?;
-            gather_kv_storage(
-                cuda,
-                dst_kv,
-                &attn.kv.storage,
-                attn.kv.cache_len,
-                src_indices,
-                0,
-                count,
-                kv_stride,
-            )?;
-            Some(count)
-        } else {
-            None
-        }
-    } else {
-        let DeviceMixer::FullAttn(attn) = &mut m5.layers[index].mixer else {
-            unreachable!();
-        };
-        if let DeviceDsaMode::Full(idx) = &mut attn.dsa {
-            // Key path: `k_idx = LayerNorm(wk(x), k_norm)` -> store at `key_cache[pos]`.
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                &idx.wk,
-                &mut m5s.dsa_k_raw,
-                &m5s.norm_buf,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                None,
-            )?;
-            layernorm_rows(
-                cuda,
-                &mut m5s.dsa_k,
-                &m5s.dsa_k_raw,
-                &idx.k_norm,
-                &idx.k_norm_bias,
-                1,
-                idx.head_dim,
-                idx.norm_eps,
-            )?;
-            copy_d2d(
-                cuda,
-                &idx.key_cache,
-                pos * idx.head_dim,
-                &m5s.dsa_k,
-                0,
-                idx.head_dim,
-            )?;
-
-            if pos + 1 > idx.topk {
-                layernorm_rows(
-                    cuda,
-                    &mut m5s.dsa_q_norm,
-                    &m5s.norm_buf,
-                    &idx.q_norm,
-                    &idx.q_norm_bias,
-                    1,
-                    hidden,
-                    idx.norm_eps,
-                )?;
-                matvec_selected_ready(
-                    cuda,
-                    blas,
-                    mode,
-                    &idx.wq_b,
-                    &mut m5s.dsa_q,
-                    &m5s.dsa_q_norm,
-                    &mut scratch.bf16_act,
-                    &mut scratch.x_quant,
-                    &mut scratch.x_scale,
-                    None,
-                )?;
-                matvec_selected_ready(
-                    cuda,
-                    blas,
-                    mode,
-                    &idx.weights_proj,
-                    &mut m5s.dsa_weights,
-                    &m5s.norm_buf,
-                    &mut scratch.bf16_act,
-                    &mut scratch.x_quant,
-                    &mut scratch.x_scale,
-                    None,
-                )?;
-                dsa_score_select(
-                    cuda,
-                    &mut idx.packed_keys,
-                    &mut idx.selected_indices,
-                    &m5s.dsa_q,
-                    &idx.key_cache,
-                    &m5s.dsa_weights,
-                    1,
-                    pos,
-                    idx.heads,
-                    idx.head_dim,
-                    idx.topk,
-                )?;
-                idx.last_sparse_count = idx.topk;
+            if count > 0 {
+                let (before, after) = m5.layers.split_at_mut(index);
+                let src_indices = match &before[src_block].mixer {
+                    DeviceMixer::FullAttn(src) => match &src.dsa {
+                        DeviceDsaMode::Full(idx) => &idx.selected_indices,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                let DeviceMixer::FullAttn(attn) = &after[0].mixer else {
+                    unreachable!();
+                };
                 let dst_kv = m5
                     .dsa_gathered_kv
                     .as_mut()
@@ -3116,76 +3168,184 @@ fn run_full_attn_decode(
                     dst_kv,
                     &attn.kv.storage,
                     attn.kv.cache_len,
-                    &idx.selected_indices,
+                    src_indices,
                     0,
-                    idx.topk,
+                    count,
                     kv_stride,
                 )?;
-                Some(idx.topk)
+                Some(count)
             } else {
-                idx.last_sparse_count = 0;
                 None
             }
         } else {
-            None
+            let DeviceMixer::FullAttn(attn) = &mut m5.layers[index].mixer else {
+                unreachable!();
+            };
+            if let DeviceDsaMode::Full(idx) = &mut attn.dsa {
+                // Key path: `k_idx = LayerNorm(wk(x), k_norm)` -> store at `key_cache[pos]`.
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    &idx.wk,
+                    &mut m5s.dsa_k_raw,
+                    &m5s.norm_buf,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+                layernorm_rows(
+                    cuda,
+                    &mut m5s.dsa_k,
+                    &m5s.dsa_k_raw,
+                    &idx.k_norm,
+                    &idx.k_norm_bias,
+                    1,
+                    idx.head_dim,
+                    idx.norm_eps,
+                )?;
+                copy_d2d(
+                    cuda,
+                    &idx.key_cache,
+                    pos * idx.head_dim,
+                    &m5s.dsa_k,
+                    0,
+                    idx.head_dim,
+                )?;
+
+                if pos + 1 > idx.topk {
+                    layernorm_rows(
+                        cuda,
+                        &mut m5s.dsa_q_norm,
+                        &m5s.norm_buf,
+                        &idx.q_norm,
+                        &idx.q_norm_bias,
+                        1,
+                        hidden,
+                        idx.norm_eps,
+                    )?;
+                    matvec_selected_ready(
+                        cuda,
+                        blas,
+                        mode,
+                        &idx.wq_b,
+                        &mut m5s.dsa_q,
+                        &m5s.dsa_q_norm,
+                        &mut scratch.bf16_act,
+                        &mut scratch.x_quant,
+                        &mut scratch.x_scale,
+                        None,
+                    )?;
+                    matvec_selected_ready(
+                        cuda,
+                        blas,
+                        mode,
+                        &idx.weights_proj,
+                        &mut m5s.dsa_weights,
+                        &m5s.norm_buf,
+                        &mut scratch.bf16_act,
+                        &mut scratch.x_quant,
+                        &mut scratch.x_scale,
+                        None,
+                    )?;
+                    dsa_score_select(
+                        cuda,
+                        &mut idx.packed_keys,
+                        &mut idx.selected_indices,
+                        &m5s.dsa_q,
+                        &idx.key_cache,
+                        &m5s.dsa_weights,
+                        1,
+                        pos,
+                        idx.heads,
+                        idx.head_dim,
+                        idx.topk,
+                    )?;
+                    idx.last_sparse_count = idx.topk;
+                    let dst_kv = m5
+                        .dsa_gathered_kv
+                        .as_mut()
+                        .ok_or_else(|| shape("dsa", "missing gathered KV buffer"))?;
+                    gather_kv_storage(
+                        cuda,
+                        dst_kv,
+                        &attn.kv.storage,
+                        attn.kv.cache_len,
+                        &idx.selected_indices,
+                        0,
+                        idx.topk,
+                        kv_stride,
+                    )?;
+                    Some(idx.topk)
+                } else {
+                    idx.last_sparse_count = 0;
+                    None
+                }
+            } else {
+                None
+            }
         }
     };
 
     // 3. Attention over gathered top-k KV (sparse) or full KV (dense).
-    if let Some(topk_len) = sparse_topk {
-        let storage = m5.dsa_gathered_kv.as_ref().expect("gathered");
-        attend_kv_storage(
-            cuda,
-            &scratch.q,
-            &mut scratch.attn_out,
-            &mut scratch.attn_splits,
-            storage,
-            topk_len - 1,
-            0,
-            None,
-            kv_stride,
-            head_dim,
-            heads,
-            kv_heads,
-            topk_len,
-            false,
-            scale,
-            0.0,
-        )?;
-    } else {
-        let DeviceMixer::FullAttn(attn) = &m5.layers[index].mixer else {
-            unreachable!();
-        };
-        let dev_step = dev_meta.map(|meta| {
-            let chunks = decode_chunks(
-                pos + 1,
-                decode_head_warps(heads, kv_heads, head_dim),
-                cuda.sm_count(),
-            );
-            (meta, 0usize, chunks)
-        });
-        attend_kv_storage(
-            cuda,
-            &scratch.q,
-            &mut scratch.attn_out,
-            &mut scratch.attn_splits,
-            &attn.kv.storage,
-            pos,
-            0,
-            dev_step,
-            kv_stride,
-            head_dim,
-            heads,
-            kv_heads,
-            attn.kv.cache_len,
-            false,
-            scale,
-            0.0,
-        )?;
-    }
+    {
+        let _span = span!(cuda, Op::Attention, Cost::traffic(0), "L{index} m5_attn");
+        if let Some(topk_len) = sparse_topk {
+            let storage = m5.dsa_gathered_kv.as_ref().expect("gathered");
+            attend_kv_storage(
+                cuda,
+                &scratch.q,
+                &mut scratch.attn_out,
+                &mut scratch.attn_splits,
+                storage,
+                topk_len - 1,
+                0,
+                None,
+                kv_stride,
+                head_dim,
+                heads,
+                kv_heads,
+                topk_len,
+                false,
+                scale,
+                0.0,
+            )?;
+        } else {
+            let DeviceMixer::FullAttn(attn) = &m5.layers[index].mixer else {
+                unreachable!();
+            };
+            let dev_step = dev_meta.map(|meta| {
+                let chunks = decode_chunks(
+                    pos + 1,
+                    decode_head_warps(heads, kv_heads, head_dim),
+                    cuda.sm_count(),
+                );
+                (meta, 0usize, chunks)
+            });
+            attend_kv_storage(
+                cuda,
+                &scratch.q,
+                &mut scratch.attn_out,
+                &mut scratch.attn_splits,
+                &attn.kv.storage,
+                pos,
+                0,
+                dev_step,
+                kv_stride,
+                head_dim,
+                heads,
+                kv_heads,
+                attn.kv.cache_len,
+                false,
+                scale,
+                0.0,
+            )?;
+        }
 
-    if is_fp4 {
-        hadamard_heads(cuda, &mut scratch.attn_out, heads, head_dim, false)?;
+        if is_fp4 {
+            hadamard_heads(cuda, &mut scratch.attn_out, heads, head_dim, false)?;
+        }
     }
 
     // 4. Output projection `wo`.
@@ -3193,18 +3353,21 @@ fn run_full_attn_decode(
         unreachable!();
     };
     let _ = q_dim;
-    matvec_selected_ready(
-        cuda,
-        blas,
-        mode,
-        &attn.wo,
-        &mut m5.scratch.mixer_out,
-        &scratch.attn_out,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-        None,
-    )?;
+    {
+        let _span = span!(cuda, Op::OProj, Cost::traffic(0), "L{index} m5_o_proj");
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &attn.wo,
+            &mut m5.scratch.mixer_out,
+            &scratch.attn_out,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            None,
+        )?;
+    }
     Ok(())
 }
 
@@ -3228,6 +3391,7 @@ fn eval_latent_experts_token(
     m5h: &mut Mistral5HostScratch,
 ) -> Result<(), DeviceError> {
     if let DeviceLatentExperts::Host { experts, .. } = experts {
+        let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "m5_host_experts");
         lat_in.download_f32_prefix(cuda, &mut m5h.lat_in[..latent_dim])?;
         for slot in 0..top_k {
             m5h.indices_usize[slot] = usize::try_from(host_idx[slot]).unwrap_or(usize::MAX);
@@ -3249,6 +3413,7 @@ fn eval_latent_experts_token(
         return Ok(());
     }
 
+    let _span = span!(cuda, Op::RoutedFfn, Cost::traffic(0), "m5_routed_experts");
     scale_f32_in_place(cuda, lat_acc, 0.0)?;
     for slot in 0..top_k {
         let Ok(e) = usize::try_from(host_idx[slot]) else {
@@ -3337,68 +3502,87 @@ fn run_latent_moe_decode(
     } else {
         &m5s.streams
     };
-    wide_residual_read(
-        cuda,
-        &mut m5s.read_buf,
-        src_streams,
-        &moe.shortcut_read_logit,
-        1,
-        n_streams,
-        hidden,
-    )?;
-    rmsnorm(
-        cuda,
-        &mut m5s.moe_norm,
-        &m5s.read_buf,
-        &moe.shortcut_pre_norm,
-        eps,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic((n_streams + 1) * hidden * 4),
+            "m5_moe_read"
+        );
+        wide_residual_read(
+            cuda,
+            &mut m5s.read_buf,
+            src_streams,
+            &moe.shortcut_read_logit,
+            1,
+            n_streams,
+            hidden,
+        )?;
+    }
+    {
+        let _span = span!(cuda, Op::RmsNorm, Cost::traffic(hidden * 12), "m5_moe_norm");
+        rmsnorm(
+            cuda,
+            &mut m5s.moe_norm,
+            &m5s.read_buf,
+            &moe.shortcut_pre_norm,
+            eps,
+        )?;
+    }
 
     // Router + latent down-projection share the same `moe_norm` input.
-    matvec_selected_ready(
-        cuda,
-        blas,
-        mode,
-        &moe.router,
-        &mut m5s.moe_router_logits,
-        &m5s.moe_norm,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-        None,
-    )?;
-    matvec_selected_ready(
-        cuda,
-        blas,
-        mode,
-        &moe.down_proj,
-        &mut m5s.moe_latent_in,
-        &m5s.moe_norm,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-        None,
-    )?;
-
-    mistral5_route_topk(
-        cuda,
-        &mut m5s.moe_indices,
-        &mut m5s.moe_weights,
-        &m5s.moe_router_logits,
-        moe.router_biases.as_ref(),
-        1,
-        moe.num_experts,
-        moe.top_k,
-        moe.routed_scale,
-        moe.bias_in_logit_space,
-    )?;
+    {
+        let _span = span!(cuda, Op::MoeRoute, Cost::traffic(0), "m5_moe_router");
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &moe.router,
+            &mut m5s.moe_router_logits,
+            &m5s.moe_norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            None,
+        )?;
+    }
+    {
+        let _span = span!(cuda, Op::GateUp, Cost::traffic(0), "m5_moe_down_proj");
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &moe.down_proj,
+            &mut m5s.moe_latent_in,
+            &m5s.moe_norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            None,
+        )?;
+    }
 
     let mut host_idx = [0i32; 32];
     let mut host_w = [0.0f32; 32];
-    m5s.moe_indices
-        .download_i32_prefix(cuda, &mut host_idx[..moe.top_k])?;
-    m5s.moe_weights
-        .download_f32_prefix(cuda, &mut host_w[..moe.top_k])?;
+    {
+        let _span = span!(cuda, Op::MoeRoute, Cost::traffic(0), "m5_moe_topk");
+        mistral5_route_topk(
+            cuda,
+            &mut m5s.moe_indices,
+            &mut m5s.moe_weights,
+            &m5s.moe_router_logits,
+            moe.router_biases.as_ref(),
+            1,
+            moe.num_experts,
+            moe.top_k,
+            moe.routed_scale,
+            moe.bias_in_logit_space,
+        )?;
+        m5s.moe_indices
+            .download_i32_prefix(cuda, &mut host_idx[..moe.top_k])?;
+        m5s.moe_weights
+            .download_f32_prefix(cuda, &mut host_w[..moe.top_k])?;
+    }
 
     eval_latent_experts_token(
         cuda,
@@ -3420,20 +3604,32 @@ fn run_latent_moe_decode(
     )?;
 
     if let Some(ln) = &moe.latent_norm {
-        rmsnorm(cuda, &mut m5s.moe_latent_in, &m5s.moe_latent_acc, ln, eps)?;
-        matvec_selected_ready(
-            cuda,
-            blas,
-            mode,
-            &moe.up_proj,
-            &mut m5s.ffn_out,
-            &m5s.moe_latent_in,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )?;
+        {
+            let _span = span!(
+                cuda,
+                Op::RmsNorm,
+                Cost::traffic(moe.latent_dim * 12),
+                "m5_moe_latent_norm"
+            );
+            rmsnorm(cuda, &mut m5s.moe_latent_in, &m5s.moe_latent_acc, ln, eps)?;
+        }
+        {
+            let _span = span!(cuda, Op::Down, Cost::traffic(0), "m5_moe_up_proj");
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                &moe.up_proj,
+                &mut m5s.ffn_out,
+                &m5s.moe_latent_in,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                None,
+            )?;
+        }
     } else {
+        let _span = span!(cuda, Op::Down, Cost::traffic(0), "m5_moe_up_proj");
         matvec_selected_ready(
             cuda,
             blas,
@@ -3450,69 +3646,118 @@ fn run_latent_moe_decode(
 
     match &moe.shared {
         Some(DeviceLatentShared::Device(sh_norm, sh_w1, sh_w2, sh_w)) => {
-            wide_residual_read(
-                cuda,
-                &mut m5s.read_buf,
-                &m5s.streams,
-                &ffn_conn.read_logit,
-                1,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, sh_norm, eps)?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                sh_w1,
-                &mut m5s.ffn_act,
-                &m5s.norm_buf,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                None,
-            )?;
-            clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *sh_w, clamp_scale)?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                sh_w2,
-                &mut m5s.mixer_out,
-                &m5s.ffn_act,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                None,
-            )?;
-            add_vectors_n(cuda, &mut m5s.ffn_out, &m5s.mixer_out, hidden)?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((n_streams + 1) * hidden * 4),
+                    "m5_shared_read"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut m5s.read_buf,
+                    &m5s.streams,
+                    &ffn_conn.read_logit,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(hidden * 12),
+                    "m5_shared_norm"
+                );
+                rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, sh_norm, eps)?;
+            }
+            {
+                let _span = span!(cuda, Op::GateUp, Cost::traffic(0), "m5_shared_w1");
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    sh_w1,
+                    &mut m5s.ffn_act,
+                    &m5s.norm_buf,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::Activation,
+                    Cost::traffic(*sh_w * 8),
+                    "m5_shared_act"
+                );
+                clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *sh_w, clamp_scale)?;
+            }
+            {
+                let _span = span!(cuda, Op::Down, Cost::traffic(0), "m5_shared_w2");
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    sh_w2,
+                    &mut m5s.mixer_out,
+                    &m5s.ffn_act,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::Residual,
+                    Cost::traffic(hidden * 12),
+                    "m5_shared_add"
+                );
+                add_vectors_n(cuda, &mut m5s.ffn_out, &m5s.mixer_out, hidden)?;
+            }
         }
         Some(DeviceLatentShared::Host(host)) => {
-            wide_residual_read(
-                cuda,
-                &mut m5s.read_buf,
-                &m5s.streams,
-                &ffn_conn.read_logit,
-                1,
-                n_streams,
-                hidden,
-            )?;
-            m5s.read_buf
-                .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
-            m5s.ffn_out
-                .download_f32_prefix(cuda, &mut m5h.dense_out[..hidden])?;
-            host.run_single_add(
-                &m5h.dense_in[..hidden],
-                &mut m5h.dense_out[..hidden],
-                &mut m5h.dense_act[..host.width],
-                &mut m5h.shared_norm_tmp[..hidden],
-                eps,
-                clamp_scale,
-                &mut m5h.quant_q16,
-                &mut m5h.quant_scales,
-            )?;
-            m5s.ffn_out
-                .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic((n_streams + 1) * hidden * 4),
+                    "m5_shared_read"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut m5s.read_buf,
+                    &m5s.streams,
+                    &ffn_conn.read_logit,
+                    1,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(cuda, Op::GateUp, Cost::traffic(0), "m5_host_shared");
+                m5s.read_buf
+                    .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
+                m5s.ffn_out
+                    .download_f32_prefix(cuda, &mut m5h.dense_out[..hidden])?;
+                host.run_single_add(
+                    &m5h.dense_in[..hidden],
+                    &mut m5h.dense_out[..hidden],
+                    &mut m5h.dense_act[..host.width],
+                    &mut m5h.shared_norm_tmp[..hidden],
+                    eps,
+                    clamp_scale,
+                    &mut m5h.quant_q16,
+                    &mut m5h.quant_scales,
+                )?;
+                m5s.ffn_out
+                    .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
+            }
         }
         None => {}
     }
@@ -3966,14 +4211,22 @@ impl DeviceModel {
         let eps = self.rms_epsilon;
         let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
 
-        repeat_streams_rows(
-            &self.cuda,
-            &mut batch.streams,
-            &batch.x,
-            hidden,
-            n_streams,
-            n,
-        )?;
+        {
+            let _span = span!(
+                &self.cuda,
+                Op::StreamMix,
+                Cost::traffic(n * (hidden + n_streams * hidden) * 4),
+                "m5_repeat_streams_batch"
+            );
+            repeat_streams_rows(
+                &self.cuda,
+                &mut batch.streams,
+                &batch.x,
+                hidden,
+                n_streams,
+                n,
+            )?;
+        }
 
         let num_layers = m5.layers.len();
         for index in 0..num_layers {
@@ -3992,15 +4245,23 @@ impl DeviceModel {
             )?;
         }
 
-        wide_residual_read(
-            &self.cuda,
-            &mut batch.x,
-            &batch.streams,
-            &m5.wide_residual_readout,
-            n,
-            n_streams,
-            hidden,
-        )?;
+        {
+            let _span = span!(
+                &self.cuda,
+                Op::StreamMix,
+                Cost::traffic(n * (n_streams * hidden + hidden) * 4),
+                "m5_wide_readout_batch"
+            );
+            wide_residual_read(
+                &self.cuda,
+                &mut batch.x,
+                &batch.streams,
+                &m5.wide_residual_readout,
+                n,
+                n_streams,
+                hidden,
+            )?;
+        }
         if let Mistral5BatchTarget::Decode { seqs } = &mut target {
             for seq in seqs.iter_mut() {
                 seq.pos += 1;
@@ -4033,6 +4294,12 @@ fn run_mistral5_layer_batch(
     let need_snapshot =
         shortcut_pos1 && matches!(m5.layers[index].ffn, DeviceMistral5Ffn::Moe { .. });
     if need_snapshot {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic(n * n_streams * hidden * 8),
+            "L{index} m5_snapshot_batch"
+        );
         copy_d2d(
             cuda,
             &batch.pre_mixer_streams,
@@ -4044,24 +4311,40 @@ fn run_mistral5_layer_batch(
     }
 
     // 1. Wide read + pre-attention RMSNorm
-    wide_residual_read(
-        cuda,
-        &mut batch.read_buf,
-        &batch.streams,
-        &m5.layers[index].attn_conn.read_logit,
-        n,
-        n_streams,
-        hidden,
-    )?;
-    rmsnorm_rows(
-        cuda,
-        &mut batch.norm_buf,
-        &batch.read_buf,
-        &m5.layers[index].attn_norm,
-        eps,
-        hidden,
-        n,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic(n * (n_streams + 1) * hidden * 4),
+            "L{index} m5_attn_read_batch"
+        );
+        wide_residual_read(
+            cuda,
+            &mut batch.read_buf,
+            &batch.streams,
+            &m5.layers[index].attn_conn.read_logit,
+            n,
+            n_streams,
+            hidden,
+        )?;
+    }
+    {
+        let _span = span!(
+            cuda,
+            Op::RmsNorm,
+            Cost::traffic(n * hidden * 12),
+            "L{index} m5_attn_norm_batch"
+        );
+        rmsnorm_rows(
+            cuda,
+            &mut batch.norm_buf,
+            &batch.read_buf,
+            &m5.layers[index].attn_norm,
+            eps,
+            hidden,
+            n,
+        )?;
+    }
 
     // 2. Mixer
     match &mut m5.layers[index].mixer {
@@ -4115,111 +4398,65 @@ fn run_mistral5_layer_batch(
                 n,
             )?;
 
-            match gdp.channel_order {
-                GdpChannelOrder::Qkv => concat_3_rows(
+            {
+                let _span = span!(
                     cuda,
-                    &mut batch.gdp_mixed,
-                    &batch.gdp_q,
-                    &batch.gdp_k,
-                    &batch.gdp_v,
-                    n,
-                    gdp.q_dim,
-                    gdp.k_dim,
-                    gdp.v_proj_dim,
-                )?,
-                GdpChannelOrder::Vkq => concat_3_rows(
-                    cuda,
-                    &mut batch.gdp_mixed,
-                    &batch.gdp_v,
-                    &batch.gdp_k,
-                    &batch.gdp_q,
-                    n,
-                    gdp.v_proj_dim,
-                    gdp.k_dim,
-                    gdp.q_dim,
-                )?,
-            }
-
-            let scale = (1.0f64 / (gdp.head_key_dim as f64).sqrt()) as f32;
-            let qkv_order = gdp.channel_order == GdpChannelOrder::Qkv;
-            match target {
-                Mistral5BatchTarget::Prefill { .. } => {
-                    deltanet_conv_silu_batch(
+                    Op::Recurrent,
+                    Cost::traffic(0),
+                    "L{index} m5_gdp_recurrent_batch"
+                );
+                match gdp.channel_order {
+                    GdpChannelOrder::Qkv => concat_3_rows(
                         cuda,
-                        &batch.gdp_mixed,
-                        &gdp.conv_kernel,
-                        &mut gdp.conv_state,
-                        &mut batch.gdp_conv,
+                        &mut batch.gdp_mixed,
+                        &batch.gdp_q,
+                        &batch.gdp_k,
+                        &batch.gdp_v,
                         n,
-                        gdp.conv_dim,
-                        gdp.conv_klen,
-                    )?;
-                    gdp_recurrent_clamped(
+                        gdp.q_dim,
+                        gdp.k_dim,
+                        gdp.v_proj_dim,
+                    )?,
+                    GdpChannelOrder::Vkq => concat_3_rows(
                         cuda,
-                        &mut gdp.ssm_state,
-                        &batch.gdp_conv,
-                        &gdp.a_log,
-                        &batch.gdp_a,
-                        &batch.gdp_b,
-                        &gdp.dt_bias,
-                        &mut batch.gdp_out,
-                        scale,
-                        gdp.l2_eps,
-                        gdp.decay_lower_bound,
+                        &mut batch.gdp_mixed,
+                        &batch.gdp_v,
+                        &batch.gdp_k,
+                        &batch.gdp_q,
                         n,
-                        gdp.head_key_dim,
-                        gdp.head_value_dim,
-                        gdp.num_value_heads,
-                        gdp.num_key_heads,
-                        gdp.num_householder,
-                        qkv_order,
-                        gdp.head_major,
-                    )?;
+                        gdp.v_proj_dim,
+                        gdp.k_dim,
+                        gdp.q_dim,
+                    )?,
                 }
-                Mistral5BatchTarget::Decode { seqs } => {
-                    let b_dim = gdp.b_dim();
-                    for (row, seq) in seqs.iter_mut().enumerate() {
-                        let seq_m5 = seq
-                            .mistral5
-                            .as_mut()
-                            .ok_or_else(|| shape("step_batch", "missing mistral5 seq state"))?;
-                        let DeviceMistral5LayerSeqState::Gdp {
-                            conv_state,
-                            ssm_state,
-                        } = &mut seq_m5.layers[index]
-                        else {
-                            return Err(shape("step_batch", "expected mistral5 GDP seq state"));
-                        };
-                        let mixed_row = batch.gdp_mixed.view(row * gdp.conv_dim, gdp.conv_dim)?;
-                        let mut conv_row = batch.gdp_conv.view(row * gdp.conv_dim, gdp.conv_dim)?;
-                        let a_row = batch
-                            .gdp_a
-                            .view(row * gdp.num_value_heads, gdp.num_value_heads)?;
-                        let b_row = batch.gdp_b.view(row * b_dim, b_dim)?;
-                        let mut out_row = batch.gdp_out.view(row * gdp.v_dim, gdp.v_dim)?;
+
+                let scale = (1.0f64 / (gdp.head_key_dim as f64).sqrt()) as f32;
+                let qkv_order = gdp.channel_order == GdpChannelOrder::Qkv;
+                match target {
+                    Mistral5BatchTarget::Prefill { .. } => {
                         deltanet_conv_silu_batch(
                             cuda,
-                            &mixed_row,
+                            &batch.gdp_mixed,
                             &gdp.conv_kernel,
-                            conv_state,
-                            &mut conv_row,
-                            1,
+                            &mut gdp.conv_state,
+                            &mut batch.gdp_conv,
+                            n,
                             gdp.conv_dim,
                             gdp.conv_klen,
                         )?;
                         gdp_recurrent_clamped(
                             cuda,
-                            ssm_state,
-                            &conv_row,
+                            &mut gdp.ssm_state,
+                            &batch.gdp_conv,
                             &gdp.a_log,
-                            &a_row,
-                            &b_row,
+                            &batch.gdp_a,
+                            &batch.gdp_b,
                             &gdp.dt_bias,
-                            &mut out_row,
+                            &mut batch.gdp_out,
                             scale,
                             gdp.l2_eps,
                             gdp.decay_lower_bound,
-                            1,
+                            n,
                             gdp.head_key_dim,
                             gdp.head_value_dim,
                             gdp.num_value_heads,
@@ -4229,21 +4466,77 @@ fn run_mistral5_layer_batch(
                             gdp.head_major,
                         )?;
                     }
+                    Mistral5BatchTarget::Decode { seqs } => {
+                        let b_dim = gdp.b_dim();
+                        for (row, seq) in seqs.iter_mut().enumerate() {
+                            let seq_m5 = seq
+                                .mistral5
+                                .as_mut()
+                                .ok_or_else(|| shape("step_batch", "missing mistral5 seq state"))?;
+                            let DeviceMistral5LayerSeqState::Gdp {
+                                conv_state,
+                                ssm_state,
+                            } = &mut seq_m5.layers[index]
+                            else {
+                                return Err(shape("step_batch", "expected mistral5 GDP seq state"));
+                            };
+                            let mixed_row =
+                                batch.gdp_mixed.view(row * gdp.conv_dim, gdp.conv_dim)?;
+                            let mut conv_row =
+                                batch.gdp_conv.view(row * gdp.conv_dim, gdp.conv_dim)?;
+                            let a_row = batch
+                                .gdp_a
+                                .view(row * gdp.num_value_heads, gdp.num_value_heads)?;
+                            let b_row = batch.gdp_b.view(row * b_dim, b_dim)?;
+                            let mut out_row = batch.gdp_out.view(row * gdp.v_dim, gdp.v_dim)?;
+                            deltanet_conv_silu_batch(
+                                cuda,
+                                &mixed_row,
+                                &gdp.conv_kernel,
+                                conv_state,
+                                &mut conv_row,
+                                1,
+                                gdp.conv_dim,
+                                gdp.conv_klen,
+                            )?;
+                            gdp_recurrent_clamped(
+                                cuda,
+                                ssm_state,
+                                &conv_row,
+                                &gdp.a_log,
+                                &a_row,
+                                &b_row,
+                                &gdp.dt_bias,
+                                &mut out_row,
+                                scale,
+                                gdp.l2_eps,
+                                gdp.decay_lower_bound,
+                                1,
+                                gdp.head_key_dim,
+                                gdp.head_value_dim,
+                                gdp.num_value_heads,
+                                gdp.num_key_heads,
+                                gdp.num_householder,
+                                qkv_order,
+                                gdp.head_major,
+                            )?;
+                        }
+                    }
                 }
-            }
 
-            let group_size = gdp.v_dim / gdp.num_key_heads;
-            group_rmsnorm_gated_in_place(
-                cuda,
-                &mut batch.gdp_out,
-                &batch.gdp_z,
-                &gdp.norm,
-                eps,
-                group_size,
-                gdp.num_key_heads,
-                n,
-                gdp.norm_before_gate,
-            )?;
+                let group_size = gdp.v_dim / gdp.num_key_heads;
+                group_rmsnorm_gated_in_place(
+                    cuda,
+                    &mut batch.gdp_out,
+                    &batch.gdp_z,
+                    &gdp.norm,
+                    eps,
+                    group_size,
+                    gdp.num_key_heads,
+                    n,
+                    gdp.norm_before_gate,
+                )?;
+            }
             gemm.project(
                 Op::RecurrentProj,
                 &mut batch.gemm,
@@ -4259,17 +4552,25 @@ fn run_mistral5_layer_batch(
     }
 
     // 3. Wide write back
-    wide_residual_write(
-        cuda,
-        &mut batch.streams,
-        &batch.mixer_out,
-        &m5.layers[index].attn_conn.write_logit,
-        &m5.layers[index].attn_conn.retention_logit,
-        max_forget,
-        n,
-        n_streams,
-        hidden,
-    )?;
+    {
+        let _span = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic(n * (2 * n_streams + 1) * hidden * 4),
+            "L{index} m5_attn_write_batch"
+        );
+        wide_residual_write(
+            cuda,
+            &mut batch.streams,
+            &batch.mixer_out,
+            &m5.layers[index].attn_conn.write_logit,
+            &m5.layers[index].attn_conn.retention_logit,
+            max_forget,
+            n,
+            n_streams,
+            hidden,
+        )?;
+    }
 
     // 4. Optional FFN
     let DeviceMistral5 {
@@ -4286,24 +4587,40 @@ fn run_mistral5_layer_batch(
             w2,
             inter,
         } => {
-            wide_residual_read(
-                cuda,
-                &mut batch.read_buf,
-                &batch.streams,
-                &ffn_conn.read_logit,
-                n,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut batch.norm_buf,
-                &batch.read_buf,
-                ffn_norm,
-                eps,
-                hidden,
-                n,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_read_batch"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut batch.read_buf,
+                    &batch.streams,
+                    &ffn_conn.read_logit,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(n * hidden * 12),
+                    "L{index} m5_ffn_norm_batch"
+                );
+                rmsnorm_rows(
+                    cuda,
+                    &mut batch.norm_buf,
+                    &batch.read_buf,
+                    ffn_norm,
+                    eps,
+                    hidden,
+                    n,
+                )?;
+            }
             gemm.project(
                 Op::GateUp,
                 &mut batch.gemm,
@@ -4312,7 +4629,15 @@ fn run_mistral5_layer_batch(
                 &mut batch.ffn_act,
                 n,
             )?;
-            clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *inter, clamp_scale)?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::Activation,
+                    Cost::traffic(n * *inter * 8),
+                    "L{index} m5_dense_act_batch"
+                );
+                clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *inter, clamp_scale)?;
+            }
             gemm.project(
                 Op::Down,
                 &mut batch.gemm,
@@ -4321,17 +4646,25 @@ fn run_mistral5_layer_batch(
                 &mut batch.ffn_out,
                 n,
             )?;
-            wide_residual_write(
-                cuda,
-                &mut batch.streams,
-                &batch.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                n,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write_batch"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut batch.streams,
+                    &batch.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
         DeviceMistral5Ffn::HostDense {
@@ -4339,40 +4672,79 @@ fn run_mistral5_layer_batch(
             ffn_norm,
             host,
         } => {
-            wide_residual_read(
-                cuda,
-                &mut batch.read_buf,
-                &batch.streams,
-                &ffn_conn.read_logit,
-                n,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut batch.norm_buf,
-                &batch.read_buf,
-                ffn_norm,
-                eps,
-                hidden,
-                n,
-            )?;
-            let mut inputs = vec![0.0f32; n * hidden];
-            let mut out = vec![0.0f32; n * hidden];
-            batch.norm_buf.download_f32_prefix(cuda, &mut inputs)?;
-            host.run_batch(&inputs, n, hidden, &mut out, clamp_scale)?;
-            batch.ffn_out.upload_f32_at(cuda, 0, &out)?;
-            wide_residual_write(
-                cuda,
-                &mut batch.streams,
-                &batch.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                n,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_read_batch"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut batch.read_buf,
+                    &batch.streams,
+                    &ffn_conn.read_logit,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(n * hidden * 12),
+                    "L{index} m5_ffn_norm_batch"
+                );
+                rmsnorm_rows(
+                    cuda,
+                    &mut batch.norm_buf,
+                    &batch.read_buf,
+                    ffn_norm,
+                    eps,
+                    hidden,
+                    n,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::GateUp,
+                    Cost::traffic(0),
+                    "L{index} m5_host_dense_batch"
+                );
+                let elems = n * hidden;
+                if m5h.batch_in.len() < elems {
+                    m5h.batch_in.resize(elems, 0.0);
+                }
+                if m5h.batch_out.len() < elems {
+                    m5h.batch_out.resize(elems, 0.0);
+                }
+                let inputs = &mut m5h.batch_in[..elems];
+                let out = &mut m5h.batch_out[..elems];
+                batch.norm_buf.download_f32_prefix(cuda, inputs)?;
+                host.run_batch(inputs, n, hidden, out, clamp_scale)?;
+                batch.ffn_out.upload_f32_at(cuda, 0, out)?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write_batch"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut batch.streams,
+                    &batch.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
         DeviceMistral5Ffn::Moe { ffn_conn, moe } => {
@@ -4381,26 +4753,42 @@ fn run_mistral5_layer_batch(
             } else {
                 &batch.streams
             };
-            wide_residual_read(
-                cuda,
-                &mut batch.read_buf,
-                src_streams,
-                &moe.shortcut_read_logit,
-                n,
-                n_streams,
-                hidden,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut batch.moe_norm,
-                &batch.read_buf,
-                &moe.shortcut_pre_norm,
-                eps,
-                hidden,
-                n,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (n_streams + 1) * hidden * 4),
+                    "L{index} m5_moe_read_batch"
+                );
+                wide_residual_read(
+                    cuda,
+                    &mut batch.read_buf,
+                    src_streams,
+                    &moe.shortcut_read_logit,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
+            {
+                let _span = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    Cost::traffic(n * hidden * 12),
+                    "L{index} m5_moe_norm_batch"
+                );
+                rmsnorm_rows(
+                    cuda,
+                    &mut batch.moe_norm,
+                    &batch.read_buf,
+                    &moe.shortcut_pre_norm,
+                    eps,
+                    hidden,
+                    n,
+                )?;
+            }
             gemm.project(
-                Op::GateUp,
+                Op::MoeRoute,
                 &mut batch.gemm,
                 &moe.router,
                 &batch.moe_norm,
@@ -4415,62 +4803,95 @@ fn run_mistral5_layer_batch(
                 &mut batch.moe_latent_in,
                 n,
             )?;
-            mistral5_route_topk(
-                cuda,
-                &mut batch.moe_indices,
-                &mut batch.moe_weights,
-                &batch.moe_router_logits,
-                moe.router_biases.as_ref(),
-                n,
-                moe.num_experts,
-                moe.top_k,
-                moe.routed_scale,
-                moe.bias_in_logit_space,
-            )?;
-            let mut host_idx = vec![0i32; n * moe.top_k];
-            let mut host_w = vec![0.0f32; n * moe.top_k];
-            batch.moe_indices.download_i32_prefix(cuda, &mut host_idx)?;
-            batch.moe_weights.download_f32_prefix(cuda, &mut host_w)?;
-
-            for row in 0..n {
-                let lat_in = batch
-                    .moe_latent_in
-                    .view(row * moe.latent_dim, moe.latent_dim)?;
-                let mut lat_acc = batch
-                    .moe_latent_acc
-                    .view(row * moe.latent_dim, moe.latent_dim)?;
-                let row_idx = &host_idx[row * moe.top_k..(row + 1) * moe.top_k];
-                let row_w = &host_w[row * moe.top_k..(row + 1) * moe.top_k];
-                eval_latent_experts_token(
+            let route_len = n * moe.top_k;
+            if m5h.batch_idx.len() < route_len {
+                m5h.batch_idx.resize(route_len, 0);
+            }
+            if m5h.batch_w.len() < route_len {
+                m5h.batch_w.resize(route_len, 0.0);
+            }
+            {
+                let _span = span!(
                     cuda,
-                    blas,
-                    mode,
-                    &moe.experts,
-                    row_idx,
-                    row_w,
+                    Op::MoeRoute,
+                    Cost::traffic(0),
+                    "L{index} m5_moe_topk_batch"
+                );
+                mistral5_route_topk(
+                    cuda,
+                    &mut batch.moe_indices,
+                    &mut batch.moe_weights,
+                    &batch.moe_router_logits,
+                    moe.router_biases.as_ref(),
+                    n,
                     moe.num_experts,
                     moe.top_k,
-                    moe.latent_dim,
-                    clamp_scale,
-                    &lat_in,
-                    &mut lat_acc,
-                    &mut batch.moe_latent_ex,
-                    &mut batch.moe_expert_act,
-                    scratch,
-                    m5h,
+                    moe.routed_scale,
+                    moe.bias_in_logit_space,
                 )?;
+                batch
+                    .moe_indices
+                    .download_i32_prefix(cuda, &mut m5h.batch_idx[..route_len])?;
+                batch
+                    .moe_weights
+                    .download_f32_prefix(cuda, &mut m5h.batch_w[..route_len])?;
             }
 
+            let batch_idx = std::mem::take(&mut m5h.batch_idx);
+            let batch_w = std::mem::take(&mut m5h.batch_w);
+            let res = (|| -> Result<(), DeviceError> {
+                for row in 0..n {
+                    let lat_in = batch
+                        .moe_latent_in
+                        .view(row * moe.latent_dim, moe.latent_dim)?;
+                    let mut lat_acc = batch
+                        .moe_latent_acc
+                        .view(row * moe.latent_dim, moe.latent_dim)?;
+                    let row_idx = &batch_idx[row * moe.top_k..(row + 1) * moe.top_k];
+                    let row_w = &batch_w[row * moe.top_k..(row + 1) * moe.top_k];
+                    eval_latent_experts_token(
+                        cuda,
+                        blas,
+                        mode,
+                        &moe.experts,
+                        row_idx,
+                        row_w,
+                        moe.num_experts,
+                        moe.top_k,
+                        moe.latent_dim,
+                        clamp_scale,
+                        &lat_in,
+                        &mut lat_acc,
+                        &mut batch.moe_latent_ex,
+                        &mut batch.moe_expert_act,
+                        scratch,
+                        m5h,
+                    )?;
+                }
+                Ok(())
+            })();
+            m5h.batch_idx = batch_idx;
+            m5h.batch_w = batch_w;
+            res?;
+
             if let Some(ln) = &moe.latent_norm {
-                rmsnorm_rows(
-                    cuda,
-                    &mut batch.moe_latent_in,
-                    &batch.moe_latent_acc,
-                    ln,
-                    eps,
-                    moe.latent_dim,
-                    n,
-                )?;
+                {
+                    let _span = span!(
+                        cuda,
+                        Op::RmsNorm,
+                        Cost::traffic(n * moe.latent_dim * 12),
+                        "L{index} m5_moe_latent_norm_batch"
+                    );
+                    rmsnorm_rows(
+                        cuda,
+                        &mut batch.moe_latent_in,
+                        &batch.moe_latent_acc,
+                        ln,
+                        eps,
+                        moe.latent_dim,
+                        n,
+                    )?;
+                }
                 gemm.project(
                     Op::Down,
                     &mut batch.gemm,
@@ -4492,24 +4913,40 @@ fn run_mistral5_layer_batch(
 
             match &moe.shared {
                 Some(DeviceLatentShared::Device(sh_norm, sh_w1, sh_w2, sh_w)) => {
-                    wide_residual_read(
-                        cuda,
-                        &mut batch.read_buf,
-                        &batch.streams,
-                        &ffn_conn.read_logit,
-                        n,
-                        n_streams,
-                        hidden,
-                    )?;
-                    rmsnorm_rows(
-                        cuda,
-                        &mut batch.norm_buf,
-                        &batch.read_buf,
-                        sh_norm,
-                        eps,
-                        hidden,
-                        n,
-                    )?;
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::StreamMix,
+                            Cost::traffic(n * (n_streams + 1) * hidden * 4),
+                            "L{index} m5_shared_read_batch"
+                        );
+                        wide_residual_read(
+                            cuda,
+                            &mut batch.read_buf,
+                            &batch.streams,
+                            &ffn_conn.read_logit,
+                            n,
+                            n_streams,
+                            hidden,
+                        )?;
+                    }
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::RmsNorm,
+                            Cost::traffic(n * hidden * 12),
+                            "L{index} m5_shared_norm_batch"
+                        );
+                        rmsnorm_rows(
+                            cuda,
+                            &mut batch.norm_buf,
+                            &batch.read_buf,
+                            sh_norm,
+                            eps,
+                            hidden,
+                            n,
+                        )?;
+                    }
                     gemm.project(
                         Op::GateUp,
                         &mut batch.gemm,
@@ -4518,7 +4955,15 @@ fn run_mistral5_layer_batch(
                         &mut batch.ffn_act,
                         n,
                     )?;
-                    clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *sh_w, clamp_scale)?;
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::Activation,
+                            Cost::traffic(n * *sh_w * 8),
+                            "L{index} m5_shared_act_batch"
+                        );
+                        clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *sh_w, clamp_scale)?;
+                    }
                     gemm.project(
                         Op::Down,
                         &mut batch.gemm,
@@ -4527,39 +4972,78 @@ fn run_mistral5_layer_batch(
                         &mut batch.mixer_out,
                         n,
                     )?;
-                    add_vectors_n(cuda, &mut batch.ffn_out, &batch.mixer_out, n * hidden)?;
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::Residual,
+                            Cost::traffic(n * hidden * 12),
+                            "L{index} m5_shared_add_batch"
+                        );
+                        add_vectors_n(cuda, &mut batch.ffn_out, &batch.mixer_out, n * hidden)?;
+                    }
                 }
                 Some(DeviceLatentShared::Host(host)) => {
-                    wide_residual_read(
-                        cuda,
-                        &mut batch.read_buf,
-                        &batch.streams,
-                        &ffn_conn.read_logit,
-                        n,
-                        n_streams,
-                        hidden,
-                    )?;
-                    let mut inputs = vec![0.0f32; n * hidden];
-                    let mut out = vec![0.0f32; n * hidden];
-                    batch.read_buf.download_f32_prefix(cuda, &mut inputs)?;
-                    batch.ffn_out.download_f32_prefix(cuda, &mut out)?;
-                    host.run_batch_add(&inputs, n, hidden, &mut out, eps, clamp_scale)?;
-                    batch.ffn_out.upload_f32_at(cuda, 0, &out)?;
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::StreamMix,
+                            Cost::traffic(n * (n_streams + 1) * hidden * 4),
+                            "L{index} m5_shared_read_batch"
+                        );
+                        wide_residual_read(
+                            cuda,
+                            &mut batch.read_buf,
+                            &batch.streams,
+                            &ffn_conn.read_logit,
+                            n,
+                            n_streams,
+                            hidden,
+                        )?;
+                    }
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::GateUp,
+                            Cost::traffic(0),
+                            "L{index} m5_host_shared_batch"
+                        );
+                        let elems = n * hidden;
+                        if m5h.batch_in.len() < elems {
+                            m5h.batch_in.resize(elems, 0.0);
+                        }
+                        if m5h.batch_out.len() < elems {
+                            m5h.batch_out.resize(elems, 0.0);
+                        }
+                        let inputs = &mut m5h.batch_in[..elems];
+                        let out = &mut m5h.batch_out[..elems];
+                        batch.read_buf.download_f32_prefix(cuda, inputs)?;
+                        batch.ffn_out.download_f32_prefix(cuda, out)?;
+                        host.run_batch_add(inputs, n, hidden, out, eps, clamp_scale)?;
+                        batch.ffn_out.upload_f32_at(cuda, 0, out)?;
+                    }
                 }
                 None => {}
             }
 
-            wide_residual_write(
-                cuda,
-                &mut batch.streams,
-                &batch.ffn_out,
-                &ffn_conn.write_logit,
-                &ffn_conn.retention_logit,
-                max_forget,
-                n,
-                n_streams,
-                hidden,
-            )?;
+            {
+                let _span = span!(
+                    cuda,
+                    Op::StreamMix,
+                    Cost::traffic(n * (2 * n_streams + 1) * hidden * 4),
+                    "L{index} m5_ffn_write_batch"
+                );
+                wide_residual_write(
+                    cuda,
+                    &mut batch.streams,
+                    &batch.ffn_out,
+                    &ffn_conn.write_logit,
+                    &ffn_conn.retention_logit,
+                    max_forget,
+                    n,
+                    n_streams,
+                    hidden,
+                )?;
+            }
             Ok(())
         }
     }
@@ -4621,6 +5105,12 @@ fn run_full_attn_batch(
 
     match target {
         Mistral5BatchTarget::Prefill { start_pos } => {
+            let _attn_span = span!(
+                cuda,
+                Op::Attention,
+                Cost::traffic(0),
+                "L{index} m5_attn_prefill"
+            );
             let start_pos = *start_pos;
             let end_pos = start_pos + n;
 
@@ -4988,6 +5478,12 @@ fn run_full_attn_batch(
             }
         }
         Mistral5BatchTarget::Decode { seqs } => {
+            let _attn_span = span!(
+                cuda,
+                Op::Attention,
+                Cost::traffic(0),
+                "L{index} m5_attn_batch_decode"
+            );
             // Project batched DSA indexer inputs if this layer is `"F"`.
             let dsa_meta = {
                 let DeviceMixer::FullAttn(attn) = &m5.layers[index].mixer else {

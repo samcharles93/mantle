@@ -133,6 +133,7 @@ pub(crate) struct Request {
     pub gamma_bounds: Option<String>,
     pub stop_strings: Vec<String>,
     pub show_progress: bool,
+    pub profile: bool,
 }
 
 impl Default for Request {
@@ -149,6 +150,7 @@ impl Default for Request {
             gamma_bounds: None,
             stop_strings: Vec::new(),
             show_progress: true,
+            profile: false,
         }
     }
 }
@@ -167,6 +169,7 @@ impl Request {
             gamma_bounds: cli.gamma_bounds.clone(),
             stop_strings: cli.stop_string.clone(),
             show_progress: true,
+            profile: false,
         };
         request.validate()?;
         Ok(request)
@@ -188,6 +191,7 @@ impl Request {
             gamma_bounds: args.gamma_bounds.clone(),
             stop_strings: Vec::new(),
             show_progress,
+            profile: false,
         };
         request.validate()?;
         Ok(request)
@@ -421,10 +425,10 @@ pub(crate) struct PreparedSigma {
 #[cfg(feature = "cuda")]
 fn load_cuda_sigma(
     path: &Path,
+    request: &Request,
     cache_type: &str,
     max_context: Option<usize>,
     no_swa: bool,
-    profile: bool,
 ) -> Result<mantle_cuda::DeviceSigma, mantle_cuda::DeviceError> {
     use mantle_cuda::{Cuda, DeviceError, DeviceOptions, DeviceSigma, MmaTerms};
     let cuda = Cuda::new().map_err(DeviceError::Cuda)?;
@@ -439,7 +443,7 @@ fn load_cuda_sigma(
             .is_none()
             .then_some(crate::fit::MIN_FITTED_CONTEXT),
         mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
-        profile,
+        profile: request.profile,
         ..DeviceOptions::default()
     };
     DeviceSigma::load(cuda, path, &options)
@@ -485,11 +489,11 @@ fn auto_cpu_fallback_notice(cache_type: &str, err_text: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn load_backend(
     path: &Path,
+    request: &Request,
     backend: &str,
     cache_type: &str,
     max_context: Option<usize>,
     no_swa: bool,
-    profile: bool,
     show_plan: bool,
 ) -> Result<(LoadedSigmaBackend, &'static str, Option<ProfileReport>), Box<dyn std::error::Error>> {
     let backend_norm = validate_device_request(backend, cache_type)?;
@@ -502,7 +506,7 @@ fn load_backend(
     #[cfg(feature = "cuda")]
     {
         use mantle_cuda::{DeviceError, DeviceKvType};
-        match load_cuda_sigma(path, cache_type, max_context, no_swa, profile) {
+        match load_cuda_sigma(path, request, cache_type, max_context, no_swa) {
             Ok(dev) => {
                 let report = dev.residency();
                 if let Some(requested) = report.requested_context {
@@ -555,7 +559,7 @@ fn load_backend(
 
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (no_swa, profile, show_plan);
+        let _ = (request, no_swa, show_plan);
         if backend_norm == "cuda" {
             return Err("this binary was built without CUDA (cargo build --features cuda)".into());
         }
@@ -653,13 +657,21 @@ pub(crate) fn load_prepared(
         chat_template,
     );
 
+    let effective_request = if profile && !request.profile {
+        Request {
+            profile: true,
+            ..request.clone()
+        }
+    } else {
+        request.clone()
+    };
     let (loaded_backend, kv_label, profile_report) = load_backend(
         path,
+        &effective_request,
         backend,
         cache_type,
         max_context,
         no_swa,
-        profile,
         show_plan,
     )?;
     let (sample, mut spec) = resolve_configs(request, &sigma_cfg, &sigma_gen);
