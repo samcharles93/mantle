@@ -3750,6 +3750,7 @@ pub(crate) mod tests {
             backend: "cpu",
             stop_tokens: stop,
             specache: None,
+            residency: None,
             d1: None,
         };
         let vocab_table = turn::build_vocab_table(&loaded.tokenizer, &loaded.stop_tokens);

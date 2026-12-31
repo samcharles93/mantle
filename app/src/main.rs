@@ -1845,6 +1845,8 @@ fn once(
     {
         chat::save(&path, &loaded.name, &messages)?;
     }
+    #[cfg(not(test))]
+    loaded.leak_for_process_exit();
     Ok(())
 }
 

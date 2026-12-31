@@ -99,6 +99,22 @@ pub(crate) fn cpu_plan(
     )
 }
 
+/// Compact one-line residency summary for the interactive chat startup banner.
+#[cfg(feature = "vulkan")]
+pub(crate) fn vulkan_banner_residency(report: &mantle_vulkan::VulkanResidencyReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let used = report
+        .weights_bytes
+        .saturating_add(report.kv_bytes)
+        .saturating_add(report.scratch_bytes);
+    format!(
+        "all gpu ({}) · vram {} · {} free",
+        report.device_name,
+        bytes(used),
+        bytes(report.free_vram_bytes),
+    )
+}
+
 /// A Vulkan run's placement, for `--show-plan`.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_plan(report: &mantle_vulkan::VulkanResidencyReport) -> String {
@@ -117,6 +133,66 @@ pub(crate) fn vulkan_plan(report: &mantle_vulkan::VulkanResidencyReport) -> Stri
         crate::human::count(report.context),
         bytes(report.scratch_bytes),
         bytes(report.free_vram_bytes),
+    )
+}
+
+/// Compact one-line residency summary for the interactive chat startup banner.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_banner_residency(
+    report: &mantle_cuda::ResidencyReport,
+    sidecar_bytes: usize,
+) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let used_vram = report
+        .weight_bytes
+        .saturating_add(report.kv_bytes)
+        .saturating_add(sidecar_bytes);
+    let placement = if report.device_expert_layers + report.host_expert_layers > 0 {
+        if report.host_expert_layers == 0 {
+            format!("moe {} gpu", report.device_expert_layers)
+        } else {
+            let mut host_notes = Vec::new();
+            if report.host_expert_pool_layers > 0 {
+                host_notes.push(format!("{} pooled", report.host_expert_pool_layers));
+            }
+            if report.pinned_host_expert_layers > 0 {
+                host_notes.push(format!("{} pinned", bytes(report.pinned_host_expert_bytes)));
+            } else if report.host_weight_bytes > 0 {
+                host_notes.push(format!("{} ram", bytes(report.host_weight_bytes)));
+            }
+            if host_notes.is_empty() {
+                format!(
+                    "moe {} gpu / {} cpu",
+                    report.device_expert_layers, report.host_expert_layers
+                )
+            } else {
+                format!(
+                    "moe {} gpu / {} cpu ({})",
+                    report.device_expert_layers,
+                    report.host_expert_layers,
+                    host_notes.join(", ")
+                )
+            }
+        }
+    } else if report.host_dense_ffn_layers > 0 {
+        format!(
+            "dense {} gpu / {} cpu ({} ram)",
+            report.device_dense_ffn_layers,
+            report.host_dense_ffn_layers,
+            bytes(report.host_weight_bytes)
+        )
+    } else {
+        "all gpu".to_string()
+    };
+    let draft = if sidecar_bytes > 0 {
+        format!(" (+{} draft)", bytes(sidecar_bytes))
+    } else {
+        String::new()
+    };
+    format!(
+        "{placement} · vram {}{draft} · {} free",
+        bytes(used_vram),
+        bytes(report.free_after),
     )
 }
 

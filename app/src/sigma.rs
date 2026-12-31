@@ -751,6 +751,7 @@ pub(crate) fn try_load(
         backend: backend_name,
         stop_tokens: prepared.stop_tokens,
         specache: None,
+        residency: None,
         d1: None,
     }))
 }

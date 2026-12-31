@@ -1511,6 +1511,7 @@ pub(crate) mod tests {
             backend: "cpu",
             stop_tokens: Vec::new(),
             specache: None,
+            residency: None,
             d1: None,
         };
         (loaded, log)

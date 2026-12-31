@@ -702,8 +702,22 @@ pub(crate) struct Loaded {
     pub stop_tokens: Vec<i32>,
     /// Active SpeCache configuration, if enabled for this loaded model.
     pub specache: Option<crate::SpecacheCliOpts>,
+    /// Compact GPU/CPU residency line displayed in the interactive chat banner.
+    pub residency: Option<String>,
     /// Present when the loaded container declares a D1 System One decision model.
     pub d1: Option<mantle_engine::d1::prompt::D1Config>,
+}
+
+impl Loaded {
+    /// Skips host-pinned CUDA buffer teardown on final process exit when the
+    /// OS is about to reclaim the process address space immediately. Never call
+    /// on `/model` switches, multi-model loops, `serve`, or tests.
+    #[cfg(not(test))]
+    pub fn leak_for_process_exit(self) {
+        if self.backend == "cuda" {
+            std::mem::forget(self.turns);
+        }
+    }
 }
 
 /// Adapts [`Tokenizer`] to [`mantle_engine::d1::prompt::DecisionTokenizer`].
@@ -1056,7 +1070,8 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
     let live = |turns: Box<dyn Turns>,
                 profile: Option<ProfileReport>,
                 backend,
-                specache: Option<crate::SpecacheCliOpts>| Loaded {
+                specache: Option<crate::SpecacheCliOpts>,
+                residency: Option<String>| Loaded {
         turns,
         profile,
         tokenizer: Arc::clone(&tokenizer),
@@ -1069,9 +1084,14 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         backend,
         stop_tokens: stop_tokens.clone(),
         specache,
+        residency,
         d1: d1.clone(),
     };
-    let (turns, active_specache): (Box<dyn Turns>, Option<crate::SpecacheCliOpts>) = match engine {
+    let (turns, active_specache, residency): (
+        Box<dyn Turns>,
+        Option<crate::SpecacheCliOpts>,
+        Option<String>,
+    ) = match engine {
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => {
             let report = device.residency();
@@ -1093,6 +1113,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             }
             configure_engine_profile(opts.profile, false);
             let sidecar_bytes = device.sidecar_residency_bytes();
+            let residency = Some(fit::cuda_banner_residency(report, sidecar_bytes));
             let profile = device.profile_handle().map(|handle| {
                 let residency_header = format_residency_header(&report.summary(), sidecar_bytes);
                 Box::new(move || format!("{residency_header}\n{}", handle.report()))
@@ -1106,6 +1127,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 profile,
                 "cuda",
                 active_specache,
+                residency,
             ));
         }
         #[cfg(feature = "vulkan")]
@@ -1120,6 +1142,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             if opts.show_plan {
                 style::notice(&fit::vulkan_plan(report));
             }
+            let residency = Some(fit::vulkan_banner_residency(report));
             let profile = device.profiler_handle().map(|handle| {
                 Box::new(move || handle.lock().map(|g| g.clone()).unwrap_or_default())
                     as ProfileReport
@@ -1127,7 +1150,13 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             let mut session = Session::new(*device, sampler, codec, stop);
             session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
             session.set_lookup_index(lookup_index);
-            return Ok(live(boxed(session, &tokenizer), profile, "vulkan", None));
+            return Ok(live(
+                boxed(session, &tokenizer),
+                profile,
+                "vulkan",
+                None,
+                residency,
+            ));
         }
         Engine::Cpu(mut instance) => {
             configure_engine_profile(opts.profile, true);
@@ -1161,7 +1190,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                         style::notice(&sc.banner_label());
                     }
                 };
-            match &opts.draft_model {
+            let (turns, active_specache) = match &opts.draft_model {
                 Some(draft) => {
                     crate::inspect_draft_model_kind(draft)?.check_backend("cpu", "load")?;
                     if opts.specache.is_some() {
@@ -1264,10 +1293,13 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                     session.set_lookup_index(lookup_index);
                     (boxed(session, &tokenizer), active_specache)
                 }
-            }
+            };
+            let residency = (model_bytes > 0)
+                .then(|| format!("cpu ram · {} mapped", crate::human::bytes(model_bytes)));
+            (turns, active_specache, residency)
         }
     };
-    Ok(live(turns, None, "cpu", active_specache))
+    Ok(live(turns, None, "cpu", active_specache, residency))
 }
 
 /// Appends the attached sidecar drafter's VRAM footprint to a CUDA residency

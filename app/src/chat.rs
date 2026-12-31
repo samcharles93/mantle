@@ -473,21 +473,25 @@ fn active_tool_summary(agent: &AgentConfig) -> Option<String> {
     Some(tool_summary)
 }
 
-/// The one-line plain banner: model, backend, context, optional SpeCache/tools, and help hint.
+/// The one-line plain banner: model, backend, context, optional residency/SpeCache/tools, and help hint.
 fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
+    let residency = loaded
+        .residency
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" · {r}"));
     let specache = loaded
         .specache
         .map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
     match active_tool_summary(agent) {
         Some(tool_summary) => format!(
-            "{} · {} · ctx {}{specache} · tools: {} · /help for commands",
+            "{} · {} · ctx {}{residency}{specache} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
             tool_summary
         ),
         None => format!(
-            "{} · {} · ctx {}{specache} · /help for commands",
+            "{} · {} · ctx {}{residency}{specache} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit()
@@ -519,6 +523,10 @@ fn render_banner(
         "\x1b[2m╭─ \x1b[0m\x1b[1m{name}\x1b[0m  {backend_pill}  \x1b[2mctx {}{elapsed}\x1b[0m",
         loaded.turns.context_limit()
     );
+    let residency_line = loaded.residency.as_deref().map(|r| {
+        let clean = crate::text::sanitize_terminal(r, false);
+        format!("\x1b[2m│  {clean}\x1b[0m")
+    });
     let mut extras = Vec::new();
     if let Some(sc) = loaded.specache {
         extras.push(format!("\x1b[36m{}\x1b[0m", sc.banner_label()));
@@ -528,7 +536,10 @@ fn render_banner(
     }
     extras.push("\x1b[2m/model switch · /help commands\x1b[0m".to_string());
     let line2 = format!("\x1b[2m╰─ \x1b[0m{}", extras.join("\x1b[2m · \x1b[0m"));
-    format!("{line1}\n{line2}")
+    match residency_line {
+        Some(mid) => format!("{line1}\n{mid}\n{line2}"),
+        None => format!("{line1}\n{line2}"),
+    }
 }
 
 /// A conversation with `model` until `/exit`, Ctrl-D or Ctrl-C twice.
@@ -1072,6 +1083,10 @@ fn converse_loaded_timed(
         messages.truncate(checkpoint);
         messages.extend(displaced);
     }
+    #[cfg(not(test))]
+    if let Some(active) = loaded.take() {
+        active.leak_for_process_exit();
+    }
     Ok(())
 }
 
@@ -1405,7 +1420,7 @@ mod tests {
 
     #[test]
     fn styled_banner_and_prompt_header_format_context_thresholds() {
-        let (loaded, _) = crate::agent::tests::mock_loaded_steps(vec![]);
+        let (mut loaded, _) = crate::agent::tests::mock_loaded_steps(vec![]);
         let agent = AgentConfig {
             tools: ToolSet::none(),
             workdir: std::env::temp_dir(),
@@ -1429,6 +1444,13 @@ mod tests {
         assert!(styled.contains("╭─"), "{styled}");
         assert!(styled.contains("╰─"), "{styled}");
         assert!(styled.contains("loaded in 2s"), "{styled}");
+
+        loaded.residency =
+            Some("moe 1 gpu / 23 cpu (12.28GiB pinned) · vram 2.98GiB · 278.3MiB free".into());
+        let plain_res = render_banner(&loaded, &agent, None, false);
+        assert!(plain_res.contains("moe 1 gpu / 23 cpu"), "{plain_res}");
+        let styled_res = render_banner(&loaded, &agent, None, true);
+        assert!(styled_res.contains("│  moe 1 gpu / 23 cpu"), "{styled_res}");
 
         let mut last = LastReply {
             prompt_tps: 100.0,
