@@ -675,6 +675,11 @@ __global__ void stream_mix_down_inject_table_dp4a_kernel(
     int gshift,
     int streams,
     int inj_blocks) {
+    // Load the 2 KiB trellis pair LUT before any early return so the
+    // barrier inside `tc_load_smem_lut` is reached by every thread.
+    __shared__ TableLutStorage<Format> s_lut;
+    const auto lut = s_lut.init();
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -693,7 +698,7 @@ __global__ void stream_mix_down_inject_table_dp4a_kernel(
         if (row >= max_rows) return;
         MANTLE_PDL_WAIT();
         const float partial = qd_table_row_dot<Format>(
-            seg, row, normed_xq, normed_xs, down_bpr, width, lane, warp, WARPS_PER_ROW);
+            seg, row, normed_xq, normed_xs, down_bpr, width, lane, warp, WARPS_PER_ROW, lut);
         __shared__ float smem[WARPS_PER_ROW];
         const float wsum = qd_warp_reduce_sum(partial);
         if (lane == 0) smem[warp] = wsum;
@@ -715,7 +720,7 @@ __global__ void stream_mix_down_inject_table_dp4a_kernel(
         if (row >= (is_inj ? streams : rank)) return;
         MANTLE_PDL_WAIT();
         const float partial = qd_table_row_dot<Format>(
-            seg, row, normed_xq, normed_xs, down_bpr, width, lane, 0, 1);
+            seg, row, normed_xq, normed_xs, down_bpr, width, lane, 0, 1, lut);
         const float total = qd_warp_reduce_sum(partial);
         if (lane == 0) {
             const float v = total / static_cast<float>(streams);
@@ -770,6 +775,8 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_
     int up_gpr,
     int up_gshift,
     int streams) {
+    __shared__ TableLutStorage<Format> s_lut;
+    const auto lut = s_lut.init();
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
     __shared__ float s_out[32];
@@ -791,6 +798,7 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_
     const float xsc = s_low_s[b];
     const size_t row_bytes = Format::row_bytes(8);
     const int tc2_next = (lane & ~3) | ((lane + 1) & 3);
+    const int base_lane = lane & ~15;
 
     const int c = warp * 2 + pair;
     const int col = col_base + c;
@@ -804,9 +812,31 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_
         if constexpr (Format::kIsTc2) {
             const uint32_t lo = __ldg(reinterpret_cast<const uint32_t*>(wrow) + sub_lane);
             const uint32_t hi = __shfl_sync(0xffffffffu, lo, tc2_next);
-            w = tc2_weights16_pair(lo, hi);
+            w = tc2_weights16_pair(lo, hi, lut);
+        } else if constexpr (Format::kWantsRht64) {
+            // Coalesced half-warp load for 4 x 24-byte tc3 blocks (24 uint32 words).
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(wrow);
+            const uint32_t w0 = __ldg(p32 + sub_lane);
+            const uint32_t w1 = (sub_lane < 8) ? __ldg(p32 + 16 + sub_lane) : 0u;
+            const int g = sub_lane >> 2;
+            const int q = sub_lane & 3;
+            const int idx0 = g * 6 + ((q * 3) >> 1);
+            const int idx1 = idx0 + 1;
+            const int idx2 = g * 6 + ((q == 1) ? 3 : 0);
+            const uint32_t u0_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx0 & 15));
+            const uint32_t u0_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx0 & 15));
+            const uint32_t u0 = (idx0 < 16) ? u0_a : u0_b;
+            const uint32_t u1_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx1 & 15));
+            const uint32_t u1_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx1 & 15));
+            const uint32_t u1 = (idx1 < 16) ? u1_a : u1_b;
+            const uint32_t u2_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx2 & 15));
+            const uint32_t u2_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx2 & 15));
+            const uint32_t u2 = (idx2 < 16) ? u2_a : u2_b;
+            const uint32_t lo = (q & 1) ? __funnelshift_r(u0, u1, 16) : u0;
+            const uint32_t hi = (q & 1) ? __funnelshift_r(u1, u2, 16) : u1;
+            w = tc3_weights16_pair(lo, hi, lut);
         } else {
-            w = Format::half16(wrow, b, half);
+            w = Format::half16(wrow, b, half, lut);
         }
         const float wsc = Format::scale_f32(__ldg(up_s + row * up_gpr + (b >> up_gshift)));
         float p = (wsc * xsc) * static_cast<float>(qd_dot16(w, xq4));
@@ -849,6 +879,9 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
     int up_gpr,
     int up_gshift,
     int streams) {
+    __shared__ TableLutStorage<Format> s_lut;
+    const auto lut = s_lut.init();
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -877,7 +910,7 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
                 const int half = lane & 1;
                 const uint4 x = *reinterpret_cast<const uint4*>(s_low_q + lane * 16);
                 const float xsc = s_low_s[blk];
-                const uint4 w = Format::half16(wrow, blk, half);
+                const uint4 w = Format::half16(wrow, blk, half, lut);
                 const float wsc = Format::scale_f32(
                     __ldg(up_s + row * up_gpr + (blk >> up_gshift)));
                 sum = (wsc * xsc) * static_cast<float>(qd_dot16(w, x));

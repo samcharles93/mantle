@@ -251,17 +251,25 @@ pub(super) fn run_delta_net(
     } else {
         1
     };
-    let o_ready = (mode == Int8Decode::Fast
+    let out_cols_match =
+        mode == Int8Decode::Fast && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols;
+    let out_rht64 = (out_cols_match && dn.head_key_dim == 128 && dn.head_value_dim == 128)
+        .then(|| dn.out_proj.raw_table())
+        .flatten()
+        .filter(|(_, _, bpr, format)| {
+            format.wants_rht64() && *bpr == dn.out_proj.cols.div_ceil(32)
+        });
+    let o_ready = (out_cols_match
         && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
-        && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols
-        && quantised_width(&dn.out_proj) == Some(dn.out_proj.cols))
+        && (quantised_width(&dn.out_proj) == Some(dn.out_proj.cols) || out_rht64.is_some()))
     .then_some(dn.out_proj.cols);
 
     let sigmoid_gate = dn.output_gate == GateActivation::Sigmoid;
     if dn.head_key_dim == 128 && dn.head_value_dim == 128 {
         // One launch for the recurrence, the per-head gated norm and the
-        // `out_proj` activation quantise, instead of a 512-CTA recurrence
-        // that rereads Q and K per column tile followed by a separate norm.
+        // `out_proj` activation quantise (including block-64 RHT for tc2/tc3),
+        // instead of a 512-CTA recurrence that rereads Q and K per column tile
+        // followed by a separate norm.
         deltanet_step_gated_quant(
             cuda,
             &mut dn.recurrent_state,
@@ -287,6 +295,7 @@ pub(super) fn run_delta_net(
             group_size,
             true,
             sigmoid_gate,
+            out_rht64.is_some(),
         )?;
     } else {
         deltanet_prefill_batch(
@@ -327,18 +336,35 @@ pub(super) fn run_delta_net(
         )?;
     }
 
-    matvec_selected_ready(
-        cuda,
-        blas,
-        mode,
-        &dn.out_proj,
-        proj,
-        &delta.v,
-        bf16_act,
-        x_quant,
-        x_scale,
-        o_ready,
-    )?;
+    if let Some((q, scales, bpr, format)) = out_rht64 {
+        quant_decode_table_dp4a_multi(
+            cuda,
+            &mut [QuantTableSegment {
+                q,
+                scales,
+                format,
+                y: proj,
+                rows: dn.out_proj.rows,
+            }],
+            x_quant,
+            x_scale,
+            dn.out_proj.cols,
+            bpr,
+        )?;
+    } else {
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &dn.out_proj,
+            proj,
+            &delta.v,
+            bf16_act,
+            x_quant,
+            x_scale,
+            o_ready,
+        )?;
+    }
     Ok(())
 }
 

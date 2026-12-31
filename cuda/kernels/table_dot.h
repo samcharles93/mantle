@@ -270,43 +270,51 @@ template <int kBits> struct TcFormat {
         acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
       }
     } else {
-      uint32_t w0v[kRows];
-      uint32_t w1v[kRows];
+      // Zero-SHFL direct L1 loads: each 24-byte block is three 8-byte-aligned
+      // `uint2` words, so every lane reads its quarter with one `uint2` load
+      // plus one predicated `uint32_t` load. Removing the 6 warp shuffles
+      // takes pressure off the MIO pipe shared with `LDS.U16` LUT lookups
+      // and drops register usage from 48 to 40 on `sm_86`.
+      const int g = lane >> 2;
+      const int q = lane & 3;
+      const int u2_idx = g * 3 + ((q == 0) ? 0 : ((q == 3) ? 2 : 1));
+      const int ex_idx = g * 6 + ((q == 1) ? 1 : ((q == 2) ? 4 : 0));
+      uint2 pv[kRows];
+      uint32_t ev[kRows];
       uint16_t sv[kRows];
 #pragma unroll
       for (int r = 0; r < kRows; r++) {
         if (row0 + r < rows) {
-          const uint32_t *p32 = reinterpret_cast<const uint32_t *>(
-              wbase + static_cast<size_t>(r) * row_bytes + blk_off);
-          w0v[r] = __ldg(p32 + lane);
-          w1v[r] = (lane < 16) ? __ldg(p32 + 32 + lane) : 0u;
+          const uint8_t *bp =
+              wbase + static_cast<size_t>(r) * row_bytes + blk_off;
+          pv[r] = __ldg(reinterpret_cast<const uint2 *>(bp) + u2_idx);
+          ev[r] =
+              q ? __ldg(reinterpret_cast<const uint32_t *>(bp) + ex_idx) : 0u;
           sv[r] = __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
         } else {
-          w0v[r] = 0u;
-          w1v[r] = 0u;
+          pv[r] = make_uint2(0u, 0u);
+          ev[r] = 0u;
           sv[r] = 0u;
         }
       }
-      const int g = lane >> 2;
-      const int q = lane & 3;
-      const int idx0 = g * 6 + ((q * 3) >> 1);
-      const int idx1 = idx0 + 1;
-      const int idx2 = g * 6 + ((q == 1) ? 3 : 0);
 #pragma unroll
       for (int r = 0; r < kRows; r++) {
         if (row0 + r >= rows)
           break;
-        const uint32_t u0_a = __shfl_sync(0xffffffffu, w0v[r], idx0 & 31);
-        const uint32_t u0_b = __shfl_sync(0xffffffffu, w1v[r], idx0 & 31);
-        const uint32_t u0 = (idx0 < 32) ? u0_a : u0_b;
-        const uint32_t u1_a = __shfl_sync(0xffffffffu, w0v[r], idx1 & 31);
-        const uint32_t u1_b = __shfl_sync(0xffffffffu, w1v[r], idx1 & 31);
-        const uint32_t u1 = (idx1 < 32) ? u1_a : u1_b;
-        const uint32_t u2_a = __shfl_sync(0xffffffffu, w0v[r], idx2 & 31);
-        const uint32_t u2_b = __shfl_sync(0xffffffffu, w1v[r], idx2 & 31);
-        const uint32_t u2 = (idx2 < 32) ? u2_a : u2_b;
-        const uint32_t lo = (q & 1) ? __funnelshift_r(u0, u1, 16) : u0;
-        const uint32_t hi = (q & 1) ? __funnelshift_r(u1, u2, 16) : u1;
+        uint32_t lo, hi;
+        if (q == 0) {
+          lo = pv[r].x;
+          hi = pv[r].y;
+        } else if (q == 1) {
+          lo = __funnelshift_r(ev[r], pv[r].x, 16);
+          hi = __funnelshift_r(pv[r].x, pv[r].y, 16);
+        } else if (q == 2) {
+          lo = pv[r].y;
+          hi = ev[r];
+        } else {
+          lo = __funnelshift_r(pv[r].x, pv[r].y, 16);
+          hi = __funnelshift_r(pv[r].y, ev[r], 16);
+        }
         const uint4 w = tc3_weights16_pair(lo, hi, lut);
         const float sc = table_bf16_to_f32(sv[r]) * xs_val;
         acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);

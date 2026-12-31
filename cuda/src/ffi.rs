@@ -2749,6 +2749,7 @@ unsafe extern "C" {
         group_size: i32,
         norm_before_gate: i32,
         sigmoid_gate: i32,
+        rht64: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -2823,6 +2824,7 @@ unsafe extern "C" {
         group_size: i32,
         norm_before_gate: i32,
         sigmoid_gate: i32,
+        rht64: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

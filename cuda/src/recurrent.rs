@@ -1597,6 +1597,7 @@ pub fn deltanet_step_gated_quant(
     group_size: usize,
     norm_before_gate: bool,
     sigmoid_gate: bool,
+    rht64: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDeltaNetStepGatedQuantF32";
     if head_key_dim != 128 || head_value_dim != 128 {
@@ -1684,6 +1685,7 @@ pub fn deltanet_step_gated_quant(
                 group_cuda,
                 i32::from(norm_before_gate),
                 i32::from(sigmoid_gate),
+                i32::from(rht64),
                 cuda.stream,
             )
         },
@@ -1966,6 +1968,7 @@ pub(crate) unsafe fn deltanet_step_gated_quant_batch_ptrs(
                 group_cuda,
                 i32::from(norm_before_gate),
                 i32::from(sigmoid_gate),
+                0,
                 cuda.stream,
             )
         },
@@ -3251,6 +3254,7 @@ mod tests {
                 group_size,
                 norm_before_gate,
                 sigmoid_gate,
+                false,
             )
             .expect("fus step");
 
@@ -3336,6 +3340,7 @@ mod tests {
             group_size,
             true,
             true,
+            false,
         )
         .expect("quant-only step");
         let mut h_qo_xs = vec![0.0f32; blocks];
@@ -3814,6 +3819,7 @@ mod tests {
                     group_size,
                     true,
                     sigmoid_gate,
+                    false,
                 )
                 .expect("ref fused");
                 d_o.download(&cuda, &mut ref_out[r * value_dim..(r + 1) * value_dim])

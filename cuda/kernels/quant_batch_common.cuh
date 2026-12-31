@@ -462,37 +462,58 @@ __device__ __forceinline__ QbRawBlock qb_raw_load(const TcRawWeights<kBits>& W, 
     return r;
 }
 
+template <typename WType>
+struct QbTcLutStorage {
+    __device__ __forceinline__ TcGlobalLut init() { return TcGlobalLut{}; }
+};
+
 template <int kBits>
-__device__ __forceinline__ bool qb_raw_finish(const TcRawWeights<kBits>&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+struct __align__(16) QbTcLutStorage<TcRawWeights<kBits>> {
+    uint16_t lut[1024];
+    __device__ __forceinline__ TcSmemLut init() {
+        const uint4* src = reinterpret_cast<const uint4*>(TC_PAIR_LUT_I8);
+        uint4* dst = reinterpret_cast<uint4*>(lut);
+        const int ltid = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);
+        const int ldim = static_cast<int>(blockDim.x * blockDim.y);
+        for (int i = ltid; i < 128; i += ldim) {
+            dst[i] = __ldg(src + i);
+        }
+        __syncthreads();
+        return TcSmemLut{lut};
+    }
+};
+
+template <int kBits, typename Lut = TcGlobalLut>
+__device__ __forceinline__ bool qb_raw_finish(const TcRawWeights<kBits>&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi, Lut lut = {}) {
     if ((r.meta & TC_RAW_INVALID_META) != 0) return false;
     scale = table_bf16_to_f32((uint16_t)r.meta);
     const bool odd = ((r.meta >> 16) & 1u) != 0;
     if constexpr (kBits == 2) {
         if (odd) {
-            lo = tc2_weights16_pair(r.a.z, r.a.w);
-            hi = tc2_weights16_pair(r.a.w, r.a.x);
+            lo = tc2_weights16_pair(r.a.z, r.a.w, lut);
+            hi = tc2_weights16_pair(r.a.w, r.a.x, lut);
         } else {
-            lo = tc2_weights16_pair(r.a.x, r.a.y);
-            hi = tc2_weights16_pair(r.a.y, r.a.z);
+            lo = tc2_weights16_pair(r.a.x, r.a.y, lut);
+            hi = tc2_weights16_pair(r.a.y, r.a.z, lut);
         }
     } else {
         if (odd) {
-            lo = tc3_weights16_pair(r.a.w, r.b.x);
+            lo = tc3_weights16_pair(r.a.w, r.b.x, lut);
             hi = tc3_weights16_pair(__funnelshift_r(r.b.x, r.b.y, 16),
-                                    __funnelshift_r(r.b.y, r.a.x, 16));
+                                    __funnelshift_r(r.b.y, r.a.x, 16), lut);
         } else {
-            lo = tc3_weights16_pair(r.a.x, r.a.y);
+            lo = tc3_weights16_pair(r.a.x, r.a.y, lut);
             hi = tc3_weights16_pair(__funnelshift_r(r.a.y, r.a.z, 16),
-                                    __funnelshift_r(r.a.z, r.a.w, 16));
+                                    __funnelshift_r(r.a.z, r.a.w, 16), lut);
         }
     }
     return true;
 }
 
-template <int kBits>
-__device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+template <int kBits, typename Lut = TcGlobalLut>
+__device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi, Lut lut = {}) {
     const QbRawBlock r = qb_raw_load(W, row, gb, blocksPerRow);
-    return qb_raw_finish(W, r, scale, lo, hi);
+    return qb_raw_finish(W, r, scale, lo, hi, lut);
 }
 
 __device__ __forceinline__ QbRawBlock qb_raw_load(const Aq4RawWeights& W, int row, int gb, int blocksPerRow) {
@@ -521,9 +542,10 @@ __device__ __forceinline__ bool qb_raw_finish(const Aq4RawWeights&, const QbRawB
     return true;
 }
 
+template <typename Lut = TcGlobalLut>
 __device__ __forceinline__ bool qb_fetch_block_affine(
     const Aq4RawWeights& W, int row, int gb, int blocksPerRow,
-    float& scale, float& bias, uint4& lo, uint4& hi
+    float& scale, float& bias, uint4& lo, uint4& hi, Lut = {}
 ) {
     const QbRawBlock r = qb_raw_load(W, row, gb, blocksPerRow);
     qb_raw_finish(W, r, scale, lo, hi);
@@ -531,16 +553,21 @@ __device__ __forceinline__ bool qb_fetch_block_affine(
     return (scale != 0.0f) || (bias != 0.0f);
 }
 
-template <typename WType>
+template <typename WType, typename Lut = TcGlobalLut>
 __device__ __forceinline__ bool qb_fetch_block_affine(
     const WType& W, int row, int gb, int blocksPerRow,
-    float& scale, float& bias, uint4& lo, uint4& hi
+    float& scale, float& bias, uint4& lo, uint4& hi, Lut lut = {}
 ) {
     bias = 0.0f;
-    return qb_fetch_block(W, row, gb, blocksPerRow, scale, lo, hi);
+    if constexpr (kWantsRht64<WType>) {
+        return qb_fetch_block(W, row, gb, blocksPerRow, scale, lo, hi, lut);
+    } else {
+        (void)lut;
+        return qb_fetch_block(W, row, gb, blocksPerRow, scale, lo, hi);
+    }
 }
 
-template <typename RawW, typename = std::enable_if_t<kRawPacked<RawW>>>
+template <typename RawW, typename Lut = TcGlobalLut, typename = std::enable_if_t<kRawPacked<RawW>>>
 __device__ __forceinline__ void load_w_tile(
     const RawW& W,
     int8_t wsh[TILE_R][CHUNK + 16],
@@ -550,7 +577,8 @@ __device__ __forceinline__ void load_w_tile(
     int cBase,
     int cLen,
     int rows,
-    int blocksPerRow
+    int blocksPerRow,
+    Lut lut = {}
 ) {
     const int kb0 = cBase >> 5;
     for (int idx = tid; idx < TILE_R * CHUNKS_PER_BLOCK; idx += blockDim.x) {
@@ -562,7 +590,12 @@ __device__ __forceinline__ void load_w_tile(
         uint4 hi = make_uint4(0, 0, 0, 0);
         float scale = 0.0f;
         if (rr < rows && gb < blocksPerRow && b * 32 < cLen) {
-            if (!qb_fetch_block(W, rr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
+            if constexpr (kWantsRht64<RawW>) {
+                if (!qb_fetch_block(W, rr, gb, blocksPerRow, scale, lo, hi, lut)) scale = 0.0f;
+            } else {
+                (void)lut;
+                if (!qb_fetch_block(W, rr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
+            }
         }
         wsc[lrl][b] = scale;
         *reinterpret_cast<uint4*>(&wsh[lrl][b * 32]) = lo;
@@ -583,6 +616,8 @@ __global__ void quant_matvec_batch_f32_kernel(
     __shared__ __align__(16) int8_t wsh[TILE_R][CHUNK + 16];
     __shared__ float wsc[TILE_R][CHUNKS_PER_BLOCK + 1];
     __shared__ float xsh[TILE_N][CHUNK + 4];
+    __shared__ QbTcLutStorage<WType> s_lut;
+    const auto lut = s_lut.init();
 
     const int tid = threadIdx.x;
     const int r = blockIdx.x * TILE_R + (tid / TILE_N);
@@ -597,7 +632,11 @@ __global__ void quant_matvec_batch_f32_kernel(
         const int cBase = ch * CHUNK;
         const int cLen = min(CHUNK, cols - cBase);
         if (cLen <= 0) break;
-        load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow);
+        if constexpr (kRawPacked<WType>) {
+            load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow, lut);
+        } else {
+            load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow);
+        }
         for (int idx = tid; idx < TILE_N * cLen; idx += blockDim.x) {
             int lnl = idx / cLen;
             int c = idx % cLen;
@@ -772,6 +811,8 @@ __global__ void quant_matvec_batch_dp4a_kernel(
     __shared__ float wsc[TILE_R][CHUNKS_PER_BLOCK + 1];
     __shared__ int8_t xsh[TILE_N][CHUNK + 4];
     __shared__ float xscsh[TILE_N][CHUNKS_PER_BLOCK + 1];
+    __shared__ QbTcLutStorage<WType> s_lut;
+    const auto lut = s_lut.init();
 
     const int tid = threadIdx.x;
     const int r = blockIdx.x * TILE_R + (tid / TILE_N);
@@ -786,7 +827,11 @@ __global__ void quant_matvec_batch_dp4a_kernel(
         const int cBase = ch * CHUNK;
         const int cLen = min(CHUNK, cols - cBase);
         if (cLen <= 0) break;
-        load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow);
+        if constexpr (kRawPacked<WType>) {
+            load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow, lut);
+        } else {
+            load_w_tile(W, wsh, wsc, tid, blockIdx.x * TILE_R, cBase, cLen, rows, blocksPerRow);
+        }
         for (int idx = tid; idx < TILE_N * cLen; idx += blockDim.x) {
             int lnl = idx / cLen;
             int c = idx % cLen;
@@ -880,7 +925,7 @@ __device__ __forceinline__ void load_mma_w_stage(
 }
 
 template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false, typename RawW,
-          typename = std::enable_if_t<kRawPacked<RawW>>>
+          typename Lut = TcGlobalLut, typename = std::enable_if_t<kRawPacked<RawW>>>
 __device__ __forceinline__ void load_mma_w_stage(
     const RawW& W,
     int8_t ws[BM][LDS],
@@ -890,7 +935,8 @@ __device__ __forceinline__ void load_mma_w_stage(
     int kb0,
     int rows,
     int cols,
-    int blocksPerRow
+    int blocksPerRow,
+    Lut lut = {}
 ) {
     (void)cols;
     for (int c = tid; c < BM * KB; c += THREADS) {
@@ -904,7 +950,12 @@ __device__ __forceinline__ void load_mma_w_stage(
         uint4 hi = make_uint4(0, 0, 0, 0);
         float scale = 0.0f;
         if (gr < rows && gb < blocksPerRow) {
-            if (!qb_fetch_block(W, gr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
+            if constexpr (kWantsRht64<RawW>) {
+                if (!qb_fetch_block(W, gr, gb, blocksPerRow, scale, lo, hi, lut)) scale = 0.0f;
+            } else {
+                (void)lut;
+                if (!qb_fetch_block(W, gr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
+            }
         }
         wsc[r][j] = scale;
         *reinterpret_cast<uint4*>(&ws[r][off0]) = lo;
@@ -929,6 +980,8 @@ __global__ void __launch_bounds__(MMA_THREADS) quant_matmul_mma_kernel(
     __shared__ __align__(16) int8_t xs[2][MMA_BN][MMA_LDS];
     __shared__ float wsc[2][MMA_BM][MMA_KB];
     __shared__ float xss[2][MMA_BN][MMA_KB];
+    __shared__ QbTcLutStorage<WType> s_lut;
+    const auto lut = s_lut.init();
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -944,8 +997,13 @@ __global__ void __launch_bounds__(MMA_THREADS) quant_matmul_mma_kernel(
     auto loadStage = [&](int stage, int kt) {
         const int kb0 = kt * MMA_KB;
         const int kByte = kb0 * 32;
-        load_mma_w_stage<MMA_BM, MMA_BK, MMA_KB, MMA_LDS, MMA_THREADS>(
-            W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow);
+        if constexpr (kRawPacked<WType>) {
+            load_mma_w_stage<MMA_BM, MMA_BK, MMA_KB, MMA_LDS, MMA_THREADS>(
+                W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow, lut);
+        } else {
+            load_mma_w_stage<MMA_BM, MMA_BK, MMA_KB, MMA_LDS, MMA_THREADS>(
+                W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow);
+        }
         for (int c = tid; c < MMA_BN * (MMA_BK / 16); c += MMA_THREADS) {
             const int r = c >> 3;
             const int off = (c & 7) * 16;
@@ -1123,6 +1181,8 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
     __shared__ __align__(16) float wbi[HAS_BIAS ? 2 : 1][HAS_BIAS ? MMA_HL_BM : 1][MMA_HL_KB];
     __shared__ __align__(16) float xss[2][TILE_BN / 2][MMA_HL_KB][2];
     __shared__ __align__(16) float xss2[2][Lo ? TILE_BN / 2 : 1][MMA_HL_KB][2];
+    __shared__ QbTcLutStorage<WType> s_lut;
+    const auto lut = s_lut.init();
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1272,7 +1332,11 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 float scale = 0.0f;
                 uint4 lo = make_uint4(0, 0, 0, 0);
                 uint4 hi = make_uint4(0, 0, 0, 0);
-                if (!qb_raw_finish(W, wpf[i], scale, lo, hi)) scale = 0.0f;
+                if constexpr (kWantsRht64<WType>) {
+                    if (!qb_raw_finish(W, wpf[i], scale, lo, hi, lut)) scale = 0.0f;
+                } else {
+                    if (!qb_raw_finish(W, wpf[i], scale, lo, hi)) scale = 0.0f;
+                }
                 wsc[stage][r][j] = scale;
                 if constexpr (HAS_BIAS) {
                     wbi[stage][r][j] = qb_raw_bias(W, wpf[i], scale);
@@ -2770,6 +2834,9 @@ __global__ void quant_matvec_small_batch_dp4a_kernel(
     int n,
     int blocksPerRow
 ) {
+    __shared__ QbTcLutStorage<WType> s_lut;
+    const auto lut = s_lut.init();
+
     const int lane = threadIdx.x;
     const int row = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.y) + threadIdx.y;
     if (row >= rows) return;
@@ -2790,12 +2857,12 @@ __global__ void quant_matvec_small_batch_dp4a_kernel(
     for (int gb = lane; gb < blocksPerRow; gb += 32) {
         float wsc = 0.0f, wbi = 0.0f;
         uint4 wlo, whi;
-        const bool hasG = qb_fetch_block_affine(W, row, gb, blocksPerRow, wsc, wbi, wlo, whi);
+        const bool hasG = qb_fetch_block_affine(W, row, gb, blocksPerRow, wsc, wbi, wlo, whi, lut);
         float wscU = 0.0f, wbiU = 0.0f;
         uint4 wloU, whiU;
         bool hasU = false;
         if constexpr (FusedAct != 0) {
-            hasU = qb_fetch_block_affine(W_up, row, gb, blocksPerRow, wscU, wbiU, wloU, whiU);
+            hasU = qb_fetch_block_affine(W_up, row, gb, blocksPerRow, wscU, wbiU, wloU, whiU, lut);
         }
         if (!hasG && !hasU) continue;
 #pragma unroll

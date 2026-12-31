@@ -916,6 +916,7 @@ struct MoeMmaRawBlock {
   uint4 a;
   uint4 b;
   uint16_t s;
+  uint16_t odd;
 };
 
 template <typename Format>
@@ -926,6 +927,7 @@ moe_mma_load_block(const uint8_t *__restrict__ wrow,
   r.a = Format::half16(wrow, gb, 0);
   r.b = Format::half16(wrow, gb, 1);
   r.s = __ldg(srow + (gb >> gshift));
+  r.odd = 0;
   return r;
 }
 
@@ -939,27 +941,79 @@ moe_mma_load_block<Nq4Format>(const uint8_t *__restrict__ wrow,
       reinterpret_cast<const uint4 *>(wrow + static_cast<size_t>(gb) * 16));
   r.b = make_uint4(0, 0, 0, 0);
   r.s = __ldg(srow + (gb >> gshift));
+  r.odd = 0;
   return r;
 }
 
-template <typename Format>
-__device__ __forceinline__ void
-moe_mma_unpack_block(const MoeMmaRawBlock &r, float &scale, uint4 &lo,
-                     uint4 &hi) {
-  scale = Format::scale_f32(r.s);
-  lo = r.a;
-  hi = r.b;
+template <>
+__device__ __forceinline__ MoeMmaRawBlock
+moe_mma_load_block<TcFormat<2>>(const uint8_t *__restrict__ wrow,
+                                const uint16_t *__restrict__ srow, int gb,
+                                int gshift) {
+  MoeMmaRawBlock r;
+  const uint8_t *blk = wrow + static_cast<size_t>(gb >> 1) * TC2_BLOCK_BYTES;
+  r.a = __ldg(reinterpret_cast<const uint4 *>(blk));
+  r.b = make_uint4(0, 0, 0, 0);
+  r.s = __ldg(srow + (gb >> gshift));
+  r.odd = static_cast<uint16_t>(gb & 1);
+  return r;
 }
 
 template <>
+__device__ __forceinline__ MoeMmaRawBlock
+moe_mma_load_block<TcFormat<3>>(const uint8_t *__restrict__ wrow,
+                                const uint16_t *__restrict__ srow, int gb,
+                                int gshift) {
+  MoeMmaRawBlock r;
+  const uint8_t *blk = wrow + static_cast<size_t>(gb >> 1) * TC3_BLOCK_BYTES;
+  const uint2 *p = reinterpret_cast<const uint2 *>(blk);
+  const uint2 a = __ldg(p);
+  const uint2 b = __ldg(p + 1);
+  const uint2 c = __ldg(p + 2);
+  r.a = make_uint4(a.x, a.y, b.x, b.y);
+  r.b = make_uint4(c.x, c.y, 0, 0);
+  r.s = __ldg(srow + (gb >> gshift));
+  r.odd = static_cast<uint16_t>(gb & 1);
+  return r;
+}
+
+template <typename Format, typename Lut = TcGlobalLut>
 __device__ __forceinline__ void
-moe_mma_unpack_block<Nq4Format>(const MoeMmaRawBlock &r, float &scale,
-                                uint4 &lo, uint4 &hi) {
-  scale = table_bf16_to_f32(r.s);
-  nq4_levels8(r.a.x, lo.x, lo.y);
-  nq4_levels8(r.a.y, lo.z, lo.w);
-  nq4_levels8(r.a.z, hi.x, hi.y);
-  nq4_levels8(r.a.w, hi.z, hi.w);
+moe_mma_unpack_block(const MoeMmaRawBlock &r, float &scale, uint4 &lo,
+                     uint4 &hi, Lut lut = {}) {
+  if constexpr (std::is_same_v<Format, Nq4Format>) {
+    (void)lut;
+    scale = table_bf16_to_f32(r.s);
+    nq4_levels8(r.a.x, lo.x, lo.y);
+    nq4_levels8(r.a.y, lo.z, lo.w);
+    nq4_levels8(r.a.z, hi.x, hi.y);
+    nq4_levels8(r.a.w, hi.z, hi.w);
+  } else if constexpr (std::is_same_v<Format, TcFormat<2>>) {
+    scale = table_bf16_to_f32(r.s);
+    if (r.odd) {
+      lo = tc2_weights16_pair(r.a.z, r.a.w, lut);
+      hi = tc2_weights16_pair(r.a.w, r.a.x, lut);
+    } else {
+      lo = tc2_weights16_pair(r.a.x, r.a.y, lut);
+      hi = tc2_weights16_pair(r.a.y, r.a.z, lut);
+    }
+  } else if constexpr (std::is_same_v<Format, TcFormat<3>>) {
+    scale = table_bf16_to_f32(r.s);
+    if (r.odd) {
+      lo = tc3_weights16_pair(r.a.w, r.b.x, lut);
+      hi = tc3_weights16_pair(__funnelshift_r(r.b.x, r.b.y, 16),
+                              __funnelshift_r(r.b.y, r.a.x, 16), lut);
+    } else {
+      lo = tc3_weights16_pair(r.a.x, r.a.y, lut);
+      hi = tc3_weights16_pair(__funnelshift_r(r.a.y, r.a.z, 16),
+                              __funnelshift_r(r.a.z, r.a.w, 16), lut);
+    }
+  } else {
+    (void)lut;
+    scale = Format::scale_f32(r.s);
+    lo = r.a;
+    hi = r.b;
+  }
 }
 
 // INT8 Tensor Core (sm_80+ m16n8k32) expert-grouped level-table matmul.
@@ -980,6 +1034,8 @@ __global__ void __launch_bounds__(QD_MOE_MMA_THREADS)
         const float *__restrict__ xsScale, float *__restrict__ y, int rows,
         int numTiles, int numExperts, int cols, int blocksPerRow) {
 #if __CUDA_ARCH__ >= 800
+  __shared__ TableLutStorage<Format> s_lut;
+  const auto lut = s_lut.init();
   __shared__ size_t sXqOff[QD_MOE_MMA_BN];
   __shared__ size_t sXsOff[QD_MOE_MMA_BN];
   __shared__ int sOutRow[QD_MOE_MMA_BN];
@@ -1065,6 +1121,7 @@ __global__ void __launch_bounds__(QD_MOE_MMA_THREADS)
       dst.a = make_uint4(0, 0, 0, 0);
       dst.b = make_uint4(0, 0, 0, 0);
       dst.s = 0;
+      dst.odd = 0;
     }
   };
 
@@ -1074,7 +1131,7 @@ __global__ void __launch_bounds__(QD_MOE_MMA_THREADS)
     uint4 lo = make_uint4(0, 0, 0, 0);
     uint4 hi = make_uint4(0, 0, 0, 0);
     if (rowValid && gb < blocksPerRow) {
-      moe_mma_unpack_block<Format>(src, sc, lo, hi);
+      moe_mma_unpack_block<Format>(src, sc, lo, hi, lut);
     }
     wsc[stage][wr][wj] = sc;
     *reinterpret_cast<uint4 *>(&ws[stage][wr][wSwzLo]) = lo;
@@ -1365,10 +1422,22 @@ inline int launch_moe_table_down_accum_dp4a_typed(
     int nTokens, int topK, int numExperts, cudaStream_t stream) {
   if (topK >= 8 && rows >= 256) {
     constexpr int kRows = 4;
-    constexpr int kSlotWarps = 8;
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
+    if constexpr (FmtMode == TABLE_FMT_TC2 || FmtMode == TABLE_FMT_TC3) {
+      if (blocksPerRow <= 16) {
+        // Amortise the 2 KiB SMEM LUT load across 4+ slots per warp on short
+        // rows instead of running 8 warps for a single 16-block step each.
+        constexpr int kSlotWarps = 2;
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, kSlotWarps * QD_WARP, 0,
+            moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>,
+            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
+            out, accumulate, rows, cols, blocksPerRow, topK, numExperts));
+      }
+    }
+    constexpr int kSlotWarps = 8;
     return static_cast<int>(mantle_launch_pdl(
         stream, grid, kSlotWarps * QD_WARP, 0,
         moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>,

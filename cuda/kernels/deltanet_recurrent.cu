@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "quant_act.h"
+#include "table_format.h"
 
 __device__ __forceinline__ void deltanet_decay_beta(
     float a,
@@ -931,7 +932,8 @@ __device__ __forceinline__ void deltanet_step_gated_quant_128_impl(
     int n_key_heads,
     int group_size,
     int norm_before_gate,
-    int sigmoid_gate
+    int sigmoid_gate,
+    int rht64
 ) {
     static_assert(HKD == 128 && HVD == 128 && WARPS == 8, "specialized for 128x128 with 8 warps");
     constexpr int K_ROWS_PER_WARP = HKD / WARPS; // 16
@@ -1099,26 +1101,42 @@ __device__ __forceinline__ void deltanet_step_gated_quant_128_impl(
             reinterpret_cast<float4*>(out_f32 + (size_t)hv * HVD)[lane] = fin4;
         }
         if (xq != nullptr) {
-            float amax = fmaxf(
-                fmaxf(fabsf(fin4.x), fabsf(fin4.y)),
-                fmaxf(fabsf(fin4.z), fabsf(fin4.w))
-            );
-            #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-            }
-            const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
-            uint32_t packed = 0u;
-            if (d > 0.0f) {
-                const float inv_d = 1.0f / d;
-                packed = deltanet_pack_q8_elem(fin4.x, inv_d)
-                    | (deltanet_pack_q8_elem(fin4.y, inv_d) << 8)
-                    | (deltanet_pack_q8_elem(fin4.z, inv_d) << 16)
-                    | (deltanet_pack_q8_elem(fin4.w, inv_d) << 24);
-            }
-            reinterpret_cast<uint32_t*>(xq)[(size_t)hv * 32 + (size_t)lane] = packed;
-            if ((lane & 7) == 0) {
-                xs[(size_t)hv * 4 + (size_t)(lane >> 3)] = d;
+            if (rht64) {
+                // `q_sh` is dead after the recurrence loop; reuse it to
+                // transpose the warp's interleaved float4 results into two
+                // contiguous 64-element blocks for RHT-64.
+                reinterpret_cast<float4*>(q_sh)[lane] = fin4;
+                __syncwarp();
+                #pragma unroll
+                for (int b64 = 0; b64 < 2; ++b64) {
+                    float v0 = q_sh[b64 * 64 + lane];
+                    float v1 = q_sh[b64 * 64 + 32 + lane];
+                    rht64_warp_forward(v0, v1, lane);
+                    mantle_quantize_block_32(v0, 1, lane, xq, xs, hv * 4 + b64 * 2);
+                    mantle_quantize_block_32(v1, 1, lane, xq, xs, hv * 4 + b64 * 2 + 1);
+                }
+            } else {
+                float amax = fmaxf(
+                    fmaxf(fabsf(fin4.x), fabsf(fin4.y)),
+                    fmaxf(fabsf(fin4.z), fabsf(fin4.w))
+                );
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                }
+                const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                uint32_t packed = 0u;
+                if (d > 0.0f) {
+                    const float inv_d = 1.0f / d;
+                    packed = deltanet_pack_q8_elem(fin4.x, inv_d)
+                        | (deltanet_pack_q8_elem(fin4.y, inv_d) << 8)
+                        | (deltanet_pack_q8_elem(fin4.z, inv_d) << 16)
+                        | (deltanet_pack_q8_elem(fin4.w, inv_d) << 24);
+                }
+                reinterpret_cast<uint32_t*>(xq)[(size_t)hv * 32 + (size_t)lane] = packed;
+                if ((lane & 7) == 0) {
+                    xs[(size_t)hv * 4 + (size_t)(lane >> 3)] = d;
+                }
             }
         }
     }
@@ -1143,14 +1161,15 @@ __global__ void deltanet_step_gated_quant_128_kernel(
     int n_key_heads,
     int group_size,
     int norm_before_gate,
-    int sigmoid_gate
+    int sigmoid_gate,
+    int rht64
 ) {
     const int hv = blockIdx.x;
     if (hv >= n_value_heads) return;
     deltanet_step_gated_quant_128_impl<HKD, HVD, WARPS>(
         state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight,
         out_f32, xq, xs, scale, eps, hv, n_key_heads, group_size,
-        norm_before_gate, sigmoid_gate);
+        norm_before_gate, sigmoid_gate, rht64);
 }
 
 // Batched single-step fused DeltaNet recurrence + per-head RMSNorm-gated +
@@ -1175,7 +1194,8 @@ __global__ void deltanet_step_gated_quant_128_batch_kernel(
     int n_key_heads,
     int group_size,
     int norm_before_gate,
-    int sigmoid_gate
+    int sigmoid_gate,
+    int rht64
 ) {
     const int hv = (int)blockIdx.x;
     const int r = (int)blockIdx.y;
@@ -1196,7 +1216,7 @@ __global__ void deltanet_step_gated_quant_128_batch_kernel(
         xq ? (xq + (size_t)r * value_dim) : nullptr,
         xs ? (xs + (size_t)r * (value_dim >> 5)) : nullptr,
         scale, eps, hv, n_key_heads, group_size,
-        norm_before_gate, sigmoid_gate);
+        norm_before_gate, sigmoid_gate, rht64);
 }
 
 template <bool WRITE_SNAPS>
@@ -1459,6 +1479,7 @@ int mantleCudaDeltaNetStepGatedQuantF32(
     int group_size,
     int norm_before_gate,
     int sigmoid_gate,
+    int rht64,
     cudaStream_t stream
 ) {
     if (!state || !conv_out || !a_log || !delta_a || !delta_b || !dt_bias || !z || !norm_weight) {
@@ -1476,7 +1497,7 @@ int mantleCudaDeltaNetStepGatedQuantF32(
     }
     deltanet_step_gated_quant_128_kernel<128, 128, 8><<<n_value_heads, 256, 0, stream>>>(
         state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight, out_f32, xq, xs,
-        scale, eps, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate);
+        scale, eps, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate, rht64);
     return cudaGetLastError();
 }
 
@@ -1559,6 +1580,7 @@ int mantleCudaDeltaNetStepGatedQuantBatchF32(
     int group_size,
     int norm_before_gate,
     int sigmoid_gate,
+    int rht64,
     cudaStream_t stream
 ) {
     if (!state_ptrs || !conv_out || !a_log || !delta_a || !delta_b || !dt_bias || !z
@@ -1574,7 +1596,8 @@ int mantleCudaDeltaNetStepGatedQuantBatchF32(
     dim3 grid((unsigned)n_value_heads, (unsigned)n_seqs);
     deltanet_step_gated_quant_128_batch_kernel<128, 128, 8><<<grid, 256, 0, stream>>>(
         state_ptrs, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight, out_f32, xq, xs,
-        scale, eps, n_seqs, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate);
+        scale, eps, n_seqs, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate,
+        rht64);
     return cudaGetLastError();
 }
 
