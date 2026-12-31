@@ -3175,7 +3175,7 @@ pub(crate) mod tests {
     fn stub_opts() -> ServeLoadOpts {
         ServeLoadOpts {
             backend: "cpu".to_string(),
-            cache_type: "f32".to_string(),
+            cache_type: "q8".to_string(),
             max_context: Some(2048),
             loops: None,
             verify: "off".to_string(),

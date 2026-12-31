@@ -953,10 +953,11 @@ fn read_cache_head(
         return;
     }
     if let Some((qs, scales)) = if is_key { cache.k_q8() } else { cache.v_q8() } {
-        let block_base = base / 32;
+        let row_scales = mantle_ops::attn::q8_row_scales(kv_stride);
+        let scale_row = slot * row_scales;
         for d in 0..head_dim {
-            let s = scales[block_base + d / 32];
-            dst[d] = qs[base + d] as f32 * s;
+            let s = scales[scale_row + (h_off + d) / mantle_ops::attn::KV_Q8_BLOCK];
+            dst[d] = f32::from(qs[base + d]) * s;
         }
         return;
     }

@@ -27,7 +27,7 @@ use crate::generate::{
     self, Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
     accept_block,
 };
-use crate::kv::{AttnCache, KvDtype};
+use crate::kv::AttnCache;
 use crate::prefill::project_batch;
 use crate::profile::{self, Phase};
 use crate::runtime::{DepthwiseConv, Instance, Layer, LoadedVec, TapDrafterWeights, Weight};
@@ -137,6 +137,9 @@ struct PlanScratch {
     moe_gate: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
+    /// Reusable f32 dequantisation buffers for non-F32 KV caches (empty for F32).
+    k_f32_tmp: Vec<f32>,
+    v_f32_tmp: Vec<f32>,
 }
 
 /// Per-generation state: one cache and conv set per layer and visit, plus the
@@ -167,7 +170,7 @@ impl ExecutionPlan {
                 (0..visits)
                     .map(|_| VisitState {
                         cache: AttnCache::new(
-                            KvDtype::F32,
+                            instance.config.cache_type,
                             layer.kv_stride(),
                             instance.max_context,
                         ),
@@ -366,6 +369,8 @@ impl ExecutionPlan {
             moe_gate: vec![0.0; moe_intermediate],
             quant_q16: vec![0; quant_blocks * 32],
             quant_scales: vec![0.0; quant_blocks],
+            k_f32_tmp: Vec::new(),
+            v_f32_tmp: Vec::new(),
         };
         Ok(Self { states, scratch })
     }
@@ -373,7 +378,11 @@ impl ExecutionPlan {
     fn reset(&mut self, instance: &Instance) {
         for (layer, visits) in instance.layers.iter().zip(&mut self.states) {
             for state in visits {
-                state.cache = AttnCache::new(KvDtype::F32, layer.kv_stride(), instance.max_context);
+                state.cache = AttnCache::new(
+                    instance.config.cache_type,
+                    layer.kv_stride(),
+                    instance.max_context,
+                );
                 for (slot, len) in [
                     (
                         0,
@@ -1192,16 +1201,12 @@ impl InklingModel {
         } else {
             Some(state.valid_pos.as_slice())
         };
-        let k_all = state
-            .cache
-            .k_f32()
-            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
-        let v_all = state
-            .cache
-            .v_f32()
-            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
         let stride = state.cache.kv_stride();
         let key_count = position + 1;
+        let (k_all, v_all) =
+            state
+                .cache
+                .materialize_f32(key_count, &mut ss.k_f32_tmp, &mut ss.v_f32_tmp);
         let attn_timer = profile::scope(Phase::AttnHeads);
         cached_attention_pooled(
             &mut ss.attn_out[..q_dim],
@@ -2401,14 +2406,10 @@ impl InklingModel {
         // 4. One attention call for the whole chunk.
         let key_count = position0 + n;
         let stride = state.cache.kv_stride();
-        let k_cache = state
-            .cache
-            .k_f32()
-            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
-        let v_cache = state
-            .cache
-            .v_f32()
-            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
+        let (k_cache, v_cache) =
+            state
+                .cache
+                .materialize_f32(key_count, &mut ss.k_f32_tmp, &mut ss.v_f32_tmp);
         let mask = if full {
             AttentionMask::Causal
         } else if layer.attn_window > 0 {
@@ -3028,11 +3029,7 @@ impl InklingModel {
         let loop_start = self.instance.config.loop_layer_start.min(layers);
         let loop_end = self.instance.config.loop_layer_end.min(layers);
         let src_v = executed_passes.saturating_sub(1);
-        for (offset, layer_states) in self.plan.states[loop_start..loop_end]
-            .iter_mut()
-            .enumerate()
-        {
-            let index = loop_start + offset;
+        for layer_states in &mut self.plan.states[loop_start..loop_end] {
             let visits = layer_states.len();
             for dst_v in executed_passes..visits {
                 match policy {
@@ -3040,22 +3037,7 @@ impl InklingModel {
                         let (left, right) = layer_states.split_at_mut(dst_v);
                         let src = &left[src_v];
                         let dst = &mut right[0];
-                        let stride = src.cache.kv_stride();
-                        let off = position * stride;
-                        let src_k = src
-                            .cache
-                            .k_f32()
-                            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
-                        let src_v_buf = src
-                            .cache
-                            .v_f32()
-                            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
-                        dst.cache.ensure_pos(position);
-                        dst.cache.store(
-                            position,
-                            &src_k[off..off + stride],
-                            &src_v_buf[off..off + stride],
-                        );
+                        dst.cache.copy_row_from(position, &src.cache, position);
                         if !dst.valid_pos.is_empty() {
                             if dst.valid_pos.len() <= position {
                                 dst.valid_pos.resize(position + 1, false);

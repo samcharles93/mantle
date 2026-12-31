@@ -20,6 +20,9 @@ impl fmt::Display for VulkanKvType {
 #[derive(Clone, Debug)]
 pub struct VulkanDeviceOptions {
     pub max_context: usize,
+    /// KV cache dtype. The CLI and app default to Q8 and pass it explicitly
+    /// (app/src/main.rs `load_vulkan`); the library `Default` stays F16 so the
+    /// oracle parity tests in vulkan/tests/ keep their F16 baselines.
     pub kv_type: VulkanKvType,
     pub disable_swa: bool,
     pub fit_context: Option<usize>,

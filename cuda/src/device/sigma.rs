@@ -231,7 +231,10 @@ impl DeviceSigma {
         let mat_opts = LoadOptions {
             build_quant_cache: false,
             cache_q8: false,
-            cache_type: mantle_engine::kv::KvDtype::F16,
+            cache_type: match options.kv_type {
+                DeviceKvType::F16 => mantle_engine::kv::KvDtype::F16,
+                DeviceKvType::Q8 | DeviceKvType::Fp4 => mantle_engine::kv::KvDtype::Q8,
+            },
             disable_swa: options.disable_swa,
             load_mtp: false,
         };

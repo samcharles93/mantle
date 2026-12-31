@@ -80,11 +80,11 @@ pub struct TraceArgs {
     )]
     backend: String,
 
-    /// KV cache precision (also `-ct`)
+    /// KV cache precision (also `-ct`; defaults to q8)
     #[arg(
         long = "cache-type",
         value_name = "TYPE",
-        default_value = "f32",
+        default_value = "q8",
         value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = "Model"
     )]

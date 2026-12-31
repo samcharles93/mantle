@@ -499,10 +499,10 @@ struct RunArgs {
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"], help_heading = ADVANCED)]
     backend: String,
 
-    /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
+    /// KV cache precision, default q8 (CUDA treats f32 as f16; also `-ct`)
     #[arg(
         long = "cache-type",
-        default_value = "f32",
+        default_value = "q8",
         value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = ADVANCED
     )]
@@ -2329,7 +2329,7 @@ fn load_vulkan(
         KvDtype::Q8 => VulkanKvType::Q8,
         KvDtype::F16 | KvDtype::F32 => VulkanKvType::F16,
     };
-    let options = VulkanDeviceOptions {
+    let mut options = VulkanDeviceOptions {
         max_context: match req.max_context {
             None | Some(0) => usize::MAX,
             Some(context) => context,
@@ -2344,7 +2344,17 @@ fn load_vulkan(
         ..VulkanDeviceOptions::default()
     };
     let label = req.model.display().to_string();
-    match VulkanModel::load_from_set(container, &label, &options) {
+    let mut loaded = VulkanModel::load_from_set(container, &label, &options);
+    if matches!(
+        &loaded,
+        Err(VulkanError::Unsupported(reason))
+            if options.kv_type == VulkanKvType::Q8 && reason.contains("Q8")
+    ) {
+        eprintln!("mantle: model geometry is not 32-aligned for Q8 KV; using F16 KV on Vulkan");
+        options.kv_type = VulkanKvType::F16;
+        loaded = VulkanModel::load_from_set(container, &label, &options);
+    }
+    match loaded {
         Ok(device) => Ok(Engine::Vulkan(Box::new(device))),
         Err(VulkanError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
         Err(VulkanError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
@@ -2366,9 +2376,10 @@ fn load_vulkan(
 /// The `--cache-type` spellings, shared by `run` and `trace`.
 fn kv_dtype(name: &str) -> KvDtype {
     match name {
+        "f32" => KvDtype::F32,
         "f16" => KvDtype::F16,
         "q8" => KvDtype::Q8,
-        _ => KvDtype::F32,
+        _ => KvDtype::Q8,
     }
 }
 
@@ -2408,7 +2419,9 @@ fn load_cuda(
     container: &ContainerSet,
     load_opts: &LoadOptions,
 ) -> Result<Engine, CudaLoadError> {
-    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms, MoePlacement};
+    use mantle_cuda::{
+        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MmaTerms, MoePlacement,
+    };
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
     let draft_kind = req
         .draft_model
@@ -2438,7 +2451,7 @@ fn load_cuda(
         Some(DraftModelKind::Sidecar(arch)) => Some(arch),
         _ => None,
     };
-    let options = DeviceOptions {
+    let mut options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
         max_context: match req.max_context {
             None | Some(0) => usize::MAX,
@@ -2468,7 +2481,30 @@ fn load_cuda(
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
-    match DeviceModel::load_from_set(cuda, container, &label, &options) {
+    let mut loaded = DeviceModel::load_from_set(cuda, container, &label, &options);
+    if matches!(
+        &loaded,
+        Err(DeviceError::Unsupported(reason))
+            if options.kv_type == DeviceKvType::Q8 && reason.contains("Q8 KV cache requires")
+    ) {
+        eprintln!("mantle: model geometry is not 32-aligned for Q8 KV; using F16 KV on CUDA");
+        let retry_cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+        options.kv_type = DeviceKvType::F16;
+        loaded = DeviceModel::load_from_set(retry_cuda, container, &label, &options);
+    }
+    let retry_host_only = matches!(
+        &loaded,
+        Err(err) if is_cuda_oom(err) && options.moe_placement != Some(MoePlacement::HostOnly)
+    );
+    if retry_host_only {
+        eprintln!(
+            "mantle: CUDA out of memory while loading; retrying with MoE experts on host memory"
+        );
+        let retry_cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+        options.moe_placement = Some(MoePlacement::HostOnly);
+        loaded = DeviceModel::load_from_set(retry_cuda, container, &label, &options);
+    }
+    match loaded {
         Ok(mut device) => {
             if let Some(cfg) = req.loop_exit {
                 device
@@ -2526,7 +2562,28 @@ fn load_cuda(
         }
         Err(DeviceError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
         Err(DeviceError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
+        Err(err) if is_cuda_oom(&err) => Err(CudaLoadError::Failed(Box::new(
+            std::io::Error::other(format!(
+                "{err}\n  hint: retry with --cache-type fp4 (-ct fp4), a smaller context (-c <smaller context>), or --backend cpu"
+            )),
+        ))),
         Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
+    }
+}
+
+/// True when a device load failed because CUDA could not allocate memory
+/// (cudaErrorMemoryAllocation, code 2, or an equivalent out-of-memory message).
+#[cfg(feature = "cuda")]
+fn is_cuda_oom(err: &mantle_cuda::DeviceError) -> bool {
+    match err {
+        mantle_cuda::DeviceError::Cuda(error) => {
+            error.code() == 2
+                || error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("out of memory")
+        }
+        _ => false,
     }
 }
 
@@ -3771,7 +3828,7 @@ mod tests {
         assert_eq!(combined.cache_type, "q8");
 
         let sep = parse_run(&["m.mcf", "--", "-ct"]);
-        assert_eq!(sep.cache_type, "f32");
+        assert_eq!(sep.cache_type, "q8");
         assert_eq!(sep.prompt_pos.as_deref(), Some("-ct"));
 
         let serve_matches = Cli::command()

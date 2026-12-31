@@ -461,18 +461,21 @@ fn validate_device_request(backend: &str, cache_type: &str) -> Result<String, pa
     Ok(backend_norm)
 }
 
+/// CPU KV cache dtype for the diffusion path. `q8` is the default, matching
+/// the `--cache-type` CLI default and `crate::kv_dtype`: empty and unknown
+/// spellings fall back to it, and only explicit `f32`/`f16` override it.
 fn parse_cpu_sigma_kv(cache_type: &str) -> (mantle_engine::kv::KvDtype, &'static str) {
     match cache_type.trim().to_ascii_lowercase().as_str() {
+        "f32" => (mantle_engine::kv::KvDtype::F32, "f32"),
         "f16" => (mantle_engine::kv::KvDtype::F16, "f16"),
-        "q8" => (mantle_engine::kv::KvDtype::Q8, "q8"),
-        _ => (mantle_engine::kv::KvDtype::F32, "f32"),
+        _ => (mantle_engine::kv::KvDtype::Q8, "q8"),
     }
 }
 
 #[cfg(any(feature = "cuda", test))]
 fn auto_cpu_fallback_notice(cache_type: &str, err_text: &str) -> String {
-    if cache_type != "f32" {
-        let (_, kv_label) = parse_cpu_sigma_kv(cache_type);
+    let (_, kv_label) = parse_cpu_sigma_kv(cache_type);
+    if kv_label != "q8" {
         format!("backend auto: using CPU with {kv_label} KV ({err_text})")
     } else {
         format!("backend auto: using CPU ({err_text})")
@@ -1497,22 +1500,41 @@ mod tests {
     }
 
     #[test]
+    fn cpu_sigma_kv_parse_defaults_to_q8() {
+        use mantle_engine::kv::KvDtype;
+        assert_eq!(parse_cpu_sigma_kv("f32"), (KvDtype::F32, "f32"));
+        assert_eq!(parse_cpu_sigma_kv("f16"), (KvDtype::F16, "f16"));
+        assert_eq!(parse_cpu_sigma_kv("q8"), (KvDtype::Q8, "q8"));
+        // Empty, unknown and differently-cased spellings fall back to q8.
+        assert_eq!(parse_cpu_sigma_kv(""), (KvDtype::Q8, "q8"));
+        assert_eq!(parse_cpu_sigma_kv("fp4"), (KvDtype::Q8, "q8"));
+        assert_eq!(parse_cpu_sigma_kv(" Q8 "), (KvDtype::Q8, "q8"));
+    }
+
+    #[test]
     fn auto_cpu_fallback_notice_reports_actual_kv_dtype() {
+        // q8 is the default, so it and anything parsing to it stay silent.
+        assert_eq!(
+            auto_cpu_fallback_notice("q8", "no driver"),
+            "backend auto: using CPU (no driver)"
+        );
+        assert_eq!(
+            auto_cpu_fallback_notice("", "no driver"),
+            "backend auto: using CPU (no driver)"
+        );
+        // Explicit non-default dtypes are called out.
         assert_eq!(
             auto_cpu_fallback_notice("f32", "no driver"),
-            "backend auto: using CPU (no driver)"
+            "backend auto: using CPU with f32 KV (no driver)"
         );
         assert_eq!(
             auto_cpu_fallback_notice("f16", "no driver"),
             "backend auto: using CPU with f16 KV (no driver)"
         );
-        assert_eq!(
-            auto_cpu_fallback_notice("q8", "no driver"),
-            "backend auto: using CPU with q8 KV (no driver)"
-        );
+        // fp4 has no CPU path; the fallback lands on the q8 default.
         assert_eq!(
             auto_cpu_fallback_notice("fp4", "no driver"),
-            "backend auto: using CPU with f32 KV (no driver)"
+            "backend auto: using CPU (no driver)"
         );
     }
 }

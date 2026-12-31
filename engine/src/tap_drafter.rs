@@ -70,12 +70,23 @@ pub struct TapDrafter {
     f_rnn_ring: Vec<Vec<f32>>,
     max_context: usize,
     position: usize,
+    cache_type: KvDtype,
+    k_f32_tmp: Vec<f32>,
+    v_f32_tmp: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
 }
 
 impl TapDrafter {
     pub fn new(weights: TapDrafterWeights, max_context: usize) -> Result<Self, String> {
+        Self::new_with_kv(weights, max_context, KvDtype::F32)
+    }
+
+    pub fn new_with_kv(
+        weights: TapDrafterWeights,
+        max_context: usize,
+        cache_type: KvDtype,
+    ) -> Result<Self, String> {
         let cfg = &weights.config;
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.kv_dim();
@@ -94,7 +105,7 @@ impl TapDrafter {
                 } else {
                     max_context.max(block_size)
                 };
-                AttnCache::new(KvDtype::F32, kv_dim, len)
+                AttnCache::new(cache_type, kv_dim, len)
             })
             .collect();
 
@@ -132,6 +143,9 @@ impl TapDrafter {
             f_rnn_ring,
             max_context,
             position: 0,
+            cache_type,
+            k_f32_tmp: Vec::new(),
+            v_f32_tmp: Vec::new(),
             quant_q16: vec![0; quant_blocks * 32],
             quant_scales: vec![0.0; quant_blocks],
         })
@@ -155,7 +169,7 @@ impl TapDrafter {
             } else {
                 self.max_context.max(block_size)
             };
-            *cache = AttnCache::new(KvDtype::F32, kv_dim, len);
+            *cache = AttnCache::new(self.cache_type, kv_dim, len);
         }
         for row in &mut self.f_rnn_ring {
             row.fill(0.0);
@@ -490,8 +504,8 @@ impl TapDrafter {
 
             let cache = &self.caches[layer_idx];
             let cache_len = cache.cache_len();
-            let k_cache = cache.k_f32().ok_or("tap drafter: cache is not f32")?;
-            let v_cache = cache.v_f32().ok_or("tap drafter: cache is not f32")?;
+            let (k_cache, v_cache) =
+                cache.materialize_f32(cache_len, &mut self.k_f32_tmp, &mut self.v_f32_tmp);
 
             attn_out.fill(0.0);
             for s in 0..b {

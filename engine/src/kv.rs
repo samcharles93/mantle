@@ -440,6 +440,109 @@ impl AttnCache {
         Ok(())
     }
 
+    /// Copy a single stored row (`src_pos`) from `src` into `dst_pos` of `self`
+    /// without dequantising or reallocating. Both caches must share `kv_stride`
+    /// and storage dtype.
+    pub fn copy_row_from(&mut self, dst_pos: usize, src: &Self, src_pos: usize) {
+        debug_assert_eq!(self.kv_stride, src.kv_stride);
+        debug_assert!(src_pos < src.cap);
+        self.ensure_pos(dst_pos);
+        let stride = self.kv_stride;
+        let src_off = src_pos * stride;
+        let dst_off = dst_pos * stride;
+        match (&mut self.storage, &src.storage) {
+            (KvStorage::F32 { k: dk, v: dv }, KvStorage::F32 { k: sk, v: sv }) => {
+                dk[dst_off..dst_off + stride].copy_from_slice(&sk[src_off..src_off + stride]);
+                dv[dst_off..dst_off + stride].copy_from_slice(&sv[src_off..src_off + stride]);
+            }
+            (KvStorage::F16 { k: dk, v: dv }, KvStorage::F16 { k: sk, v: sv }) => {
+                dk[dst_off..dst_off + stride].copy_from_slice(&sk[src_off..src_off + stride]);
+                dv[dst_off..dst_off + stride].copy_from_slice(&sv[src_off..src_off + stride]);
+            }
+            (
+                KvStorage::Q8 {
+                    k: dk,
+                    v: dv,
+                    k_scales: dks,
+                    v_scales: dvs,
+                },
+                KvStorage::Q8 {
+                    k: sk,
+                    v: sv,
+                    k_scales: sks,
+                    v_scales: svs,
+                },
+            ) => {
+                dk[dst_off..dst_off + stride].copy_from_slice(&sk[src_off..src_off + stride]);
+                dv[dst_off..dst_off + stride].copy_from_slice(&sv[src_off..src_off + stride]);
+                let blocks = q8_row_scales(stride);
+                let src_s = src_pos * blocks;
+                let dst_s = dst_pos * blocks;
+                dks[dst_s..dst_s + blocks].copy_from_slice(&sks[src_s..src_s + blocks]);
+                dvs[dst_s..dst_s + blocks].copy_from_slice(&svs[src_s..src_s + blocks]);
+            }
+            _ => unreachable!("AttnCache::copy_row_from requires matching dtypes"),
+        }
+    }
+
+    /// Materialise the first `rows` cache rows (capped at `self.cap`) as f32
+    /// key and value slices for attention kernels that only read f32.
+    ///
+    /// F32 storage returns a zero-copy view of the backing vectors. F16 and Q8
+    /// decode into `k_buf` and `v_buf`, which the caller should reuse across
+    /// layers to avoid reallocating. Q8 dequantization walks the per-block
+    /// scales so a row width that isn't a multiple of `KV_Q8_BLOCK` still
+    /// decodes cleanly without out-of-bounds access.
+    pub fn materialize_f32<'a>(
+        &'a self,
+        rows: usize,
+        k_buf: &'a mut Vec<f32>,
+        v_buf: &'a mut Vec<f32>,
+    ) -> (&'a [f32], &'a [f32]) {
+        let stride = self.kv_stride;
+        let n_rows = rows.min(self.cap);
+        let elems = n_rows * stride;
+        match &self.storage {
+            KvStorage::F32 { k, v } => (&k[..elems], &v[..elems]),
+            KvStorage::F16 { k, v } => {
+                k_buf.resize(elems, 0.0);
+                v_buf.resize(elems, 0.0);
+                for (dst, &h) in k_buf[..elems].iter_mut().zip(&k[..elems]) {
+                    *dst = f16_to_f32(h);
+                }
+                for (dst, &h) in v_buf[..elems].iter_mut().zip(&v[..elems]) {
+                    *dst = f16_to_f32(h);
+                }
+                (&k_buf[..elems], &v_buf[..elems])
+            }
+            KvStorage::Q8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                let blocks = q8_row_scales(stride);
+                k_buf.resize(elems, 0.0);
+                v_buf.resize(elems, 0.0);
+                for row in 0..n_rows {
+                    let off = row * stride;
+                    let slot = row * blocks;
+                    for b in 0..blocks {
+                        let lo = b * KV_Q8_BLOCK;
+                        let hi = (lo + KV_Q8_BLOCK).min(stride);
+                        let ks = k_scales[slot + b];
+                        let vs = v_scales[slot + b];
+                        for j in lo..hi {
+                            k_buf[off + j] = f32::from(k[off + j]) * ks;
+                            v_buf[off + j] = f32::from(v[off + j]) * vs;
+                        }
+                    }
+                }
+                (&k_buf[..elems], &v_buf[..elems])
+            }
+        }
+    }
+
     pub fn k_f32(&self) -> Option<&[f32]> {
         match &self.storage {
             KvStorage::F32 { k, .. } => Some(k),

@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// Returns whether every attention layer (and any `nextn_mtp` layer) has
+/// 32-aligned `head_dim` and `kv_stride` required by CUDA Q8 KV kernels.
+#[allow(dead_code)]
+pub(super) fn supports_q8_kv_geometry(instance: &Instance) -> bool {
+    let layers_ok = instance.layers.iter().enumerate().all(|(index, layer)| {
+        let Some((head_dim, _)) = attention_shape(layer) else {
+            return true;
+        };
+        let kv_heads = layer_kv_heads(instance, index);
+        let Some(kv_stride) = kv_heads.checked_mul(head_dim) else {
+            return false;
+        };
+        head_dim.is_multiple_of(32) && kv_stride.is_multiple_of(32)
+    });
+    let nextn_ok = instance.nextn_mtp.as_deref().is_none_or(|nextn| {
+        let layer = &nextn.layer;
+        let Some((head_dim, kv_heads)) = attention_shape(layer) else {
+            return true;
+        };
+        let Some(kv_stride) = kv_heads.checked_mul(head_dim) else {
+            return false;
+        };
+        head_dim.is_multiple_of(32) && kv_stride.is_multiple_of(32)
+    });
+    layers_ok && nextn_ok
+}
+
 fn device_load_options(options: &DeviceOptions) -> Result<LoadOptions, DeviceError> {
     if options.max_context == 0 {
         return Err(unsupported("max_context must be greater than zero"));

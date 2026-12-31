@@ -430,6 +430,20 @@ impl NextnMtpStatic {
         context: usize,
         kv_type: DeviceKvType,
     ) -> Result<DeviceNextnMtp, DeviceError> {
+        // The prediction layer bypasses `validate_supported_with`, which
+        // checks Q8 KV geometry for trunk layers. The mixed-cache kernels
+        // index Q8 scale strips by `head_dim / 32` per head and
+        // `kv_stride / 32` per row, so reject unaligned geometry before
+        // allocating anything.
+        if kv_type == DeviceKvType::Q8 {
+            let head_dim = layer_spec.head_dim;
+            let kv_stride = layer_spec.kv_stride();
+            if !head_dim.is_multiple_of(32) || !kv_stride.is_multiple_of(32) {
+                return Err(unsupported(format!(
+                    "nextn_mtp Q8 KV cache requires head_dim ({head_dim}) and kv_stride ({kv_stride}) to be multiples of 32"
+                )));
+            }
+        }
         let kv = vec![allocate_kv(cuda, layer_spec, context, kv_type, false, 0)?];
         Ok(DeviceNextnMtp {
             draft_tokens: self.draft_tokens,

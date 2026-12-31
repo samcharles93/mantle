@@ -1538,7 +1538,7 @@ pub(crate) mod tests {
     fn load_for_serve_propagates_invalid_draft_model_error() {
         let opts = ServeLoadOpts {
             backend: "auto".into(),
-            cache_type: "f32".into(),
+            cache_type: "q8".into(),
             max_context: Some(64),
             loops: None,
             verify: "off".into(),

@@ -44,6 +44,7 @@ pub struct ModelProfile {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// KV cache precision: `f32`, `f16`, `q8` (default), or `fp4`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1324,7 +1325,7 @@ models:
     fn resolve_serve_load_opts_switches_speculative_modes_and_specache() {
         let base = crate::turn::ServeLoadOpts {
             backend: "cuda".into(),
-            cache_type: "f32".into(),
+            cache_type: "q8".into(),
             max_context: Some(2048),
             loops: Some(2),
             verify: "off".into(),
@@ -1352,7 +1353,7 @@ models:
         let p_draft = ModelProfile {
             draft_model: Some("draft.mcf".into()),
             draft_verify_rollback: Some("snapshot".into()),
-            cache_type: Some("q8".into()),
+            cache_type: Some("f16".into()),
             specache: Some(SpecacheProfile::Enabled(false)),
             ..Default::default()
         };
@@ -1364,8 +1365,17 @@ models:
             resolved.draft_verify_rollback,
             DraftVerifyRollbackArg::Snapshot
         );
-        assert_eq!(resolved.cache_type, "q8");
+        assert_eq!(resolved.cache_type, "f16");
         assert_eq!(resolved.specache, None);
+
+        // A profile f32 cache type also overrides the q8 default and normalises case.
+        let p_f32 = ModelProfile {
+            cache_type: Some("F32".into()),
+            ..Default::default()
+        };
+        let resolved_f32 =
+            resolve_serve_load_opts(&base, &p_f32, Some(dir), None).expect("resolve f32");
+        assert_eq!(resolved_f32.cache_type, "f32");
 
         // Specache `true` activates default SpecacheCliOpts when base had None.
         let mut base_no_sc = base.clone();
@@ -1384,6 +1394,58 @@ models:
                 bits: SpecacheCliOpts::DEFAULT_BITS,
             })
         );
+    }
+
+    #[test]
+    fn profile_cache_type_overrides_q8_default_unless_cli_sets_it() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["mantle", "run", "--model", "m.mcf"];
+            full.extend_from_slice(argv);
+            let matches = crate::Cli::command()
+                .try_get_matches_from(full)
+                .expect("parse run");
+            let run_matches = matches.subcommand_matches("run").expect("run matches");
+            let args = match crate::Commands::from_arg_matches(&matches).expect("args") {
+                crate::Commands::Run(args) => *args,
+                other => panic!("expected run, got {other:?}"),
+            };
+            let set: Vec<String> = ["cache_type"]
+                .into_iter()
+                .filter(|id| was_set(run_matches, id))
+                .map(str::to_string)
+                .collect();
+            (args, set)
+        };
+
+        for cache_type in ["f16", "f32"] {
+            let (mut cli, set) = parse(&[]);
+            assert_eq!(cli.cache_type, "q8");
+            assert!(set.is_empty());
+            let profile = ModelProfile {
+                cache_type: Some(cache_type.into()),
+                ..Default::default()
+            };
+            apply_model_profile_to_run(&mut cli, &profile, None, None, |id| {
+                set.iter().any(|s| s == id)
+            })
+            .expect("apply profile");
+            assert_eq!(cli.cache_type, cache_type);
+        }
+
+        let (mut cli, set) = parse(&["--cache-type", "f32"]);
+        assert_eq!(cli.cache_type, "f32");
+        assert!(set.iter().any(|s| s == "cache_type"));
+        let profile = ModelProfile {
+            cache_type: Some("f16".into()),
+            ..Default::default()
+        };
+        apply_model_profile_to_run(&mut cli, &profile, None, None, |id| {
+            set.iter().any(|s| s == id)
+        })
+        .expect("apply profile");
+        assert_eq!(cli.cache_type, "f32");
     }
 
     #[test]

@@ -65,11 +65,11 @@ pub struct BenchmarkArgs {
     )]
     pub backend: String,
 
-    /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
+    /// KV cache precision, default q8 (CUDA treats f32 as f16; also `-ct`)
     #[arg(
         long = "cache-type",
         value_name = "TYPE",
-        default_value = "f32",
+        default_value = "q8",
         value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = "Model"
     )]

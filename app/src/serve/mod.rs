@@ -142,7 +142,7 @@ pub(crate) struct ServeArgs {
     )]
     pub backend: String,
 
-    /// KV cache precision (defaults to f16 on CUDA, f32 on CPU; also `-ct`)
+    /// KV cache precision (defaults to q8; also `-ct`)
     #[arg(
         long = "cache-type",
         value_name = "TYPE",
@@ -723,8 +723,8 @@ pub(crate) fn run(
         None => None,
     };
 
-    // Unset `--cache-type` uses `"f32"`, which maps to f16 on CUDA and f32 on CPU.
-    let cache_type = args.cache_type.unwrap_or_else(|| "f32".to_string());
+    // Unset `--cache-type` defaults to q8.
+    let cache_type = args.cache_type.unwrap_or_else(|| "q8".to_string());
     let sigma = crate::sigma::Request::from_sigma_args(&args.sigma, false)?;
     let main_opts = ServeLoadOpts {
         backend: args.backend,
@@ -1014,7 +1014,7 @@ mod tests {
             let catalog = Arc::new(ModelCatalog::new(Some(dir.clone())));
             let opts = ServeLoadOpts {
                 backend: "cpu".to_string(),
-                cache_type: "f32".to_string(),
+                cache_type: "q8".to_string(),
                 max_context: Some(2048),
                 loops: None,
                 verify: "off".to_string(),
