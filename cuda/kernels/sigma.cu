@@ -592,6 +592,7 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
     int block_len,
     int prefix_len,
     const int* __restrict__ prefix_len_dev,
+    int causal_in_block,
     int kv_stride,
     int n_head,
     int group,
@@ -650,6 +651,19 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
 
     const int eff_prefix_len = prefix_len_dev ? max(0, *prefix_len_dev) : prefix_len;
     const int total_keys = eff_prefix_len + block_len;
+    const int max_cta_row = min(block_len - 1, (flat0 + BQ - 1) / group);
+    const int cta_keys = causal_in_block != 0
+                             ? min(total_keys, eff_prefix_len + max_cta_row + 1)
+                             : total_keys;
+    const int row_key_limit[2] = {
+        causal_in_block != 0
+            ? min(total_keys, eff_prefix_len + ((flat0 + warp_row * 16 + g) / group) + 1)
+            : total_keys,
+        causal_in_block != 0
+            ? min(total_keys, eff_prefix_len + ((flat0 + warp_row * 16 + g + 8) / group) + 1)
+            : total_keys,
+    };
+    const int unmasked_limit = causal_in_block != 0 ? eff_prefix_len : total_keys;
     constexpr float LOG2E = 1.4426950408889634f;
     const float scale_log2 = scale * LOG2E;
     const bool no_softcap = (softcap == 0.0f);
@@ -665,17 +679,17 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
         }
     }
 
-    if (total_keys > 0) {
+    if (cta_keys > 0) {
         if (sigma_stage_kv_tile<true, HD, BK, THREADS>(
-                ks, k_blk, reader, 0, eff_prefix_len, total_keys, kv_stride, kv_off, tid)) {
+                ks, k_blk, reader, 0, eff_prefix_len, cta_keys, kv_stride, kv_off, tid)) {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         }
         __syncthreads();
     }
 
-    for (int t0 = 0; t0 < total_keys; t0 += BK) {
+    for (int t0 = 0; t0 < cta_keys; t0 += BK) {
         const bool v_async = sigma_stage_kv_tile<false, HD, BK, THREADS>(
-            vs, v_blk, reader, t0, eff_prefix_len, total_keys, kv_stride, kv_off, tid);
+            vs, v_blk, reader, t0, eff_prefix_len, cta_keys, kv_stride, kv_off, tid);
 
         float s[NT_S][4];
 #pragma unroll
@@ -701,7 +715,7 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
 
         float alpha[2];
         unsigned p_frag[BK / 16][4];
-        if (no_softcap && (t0 + BK <= total_keys)) {
+        if (no_softcap && (t0 + BK <= unmasked_limit)) {
             float tmax_raw[2] = {-INFINITY, -INFINITY};
 #pragma unroll
             for (int nt = 0; nt < NT_S; ++nt) {
@@ -744,7 +758,7 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
                 for (int e = 0; e < 4; ++e) {
                     const int i = e >> 1;
                     const int key = t0 + nt * 8 + t4 * 2 + (e & 1);
-                    const bool valid = key < total_keys;
+                    const bool valid = key < row_key_limit[i];
                     float sc = s[nt][e] * scale;
                     if (!no_softcap) {
                         sc = softcap * tanhf(sc / softcap);
@@ -797,11 +811,11 @@ __global__ void __launch_bounds__(WARPS * 32) sigma_block_attn_mma_kernel(
         }
         __syncthreads();
 
-        const bool has_next = (t0 + BK < total_keys);
+        const bool has_next = (t0 + BK < cta_keys);
         bool next_k_async = false;
         if (has_next) {
             next_k_async = sigma_stage_kv_tile<true, HD, BK, THREADS>(
-                ks, k_blk, reader, t0 + BK, eff_prefix_len, total_keys, kv_stride, kv_off, tid);
+                ks, k_blk, reader, t0 + BK, eff_prefix_len, cta_keys, kv_stride, kv_off, tid);
         }
 
 #pragma unroll
@@ -879,6 +893,7 @@ static inline int launch_sigma_block_attn_mma(
     int block_len,
     int prefix_len,
     const int* prefix_len_dev,
+    int causal_in_block,
     int kv_stride,
     int n_head,
     int kv_heads,
@@ -893,7 +908,7 @@ static inline int launch_sigma_block_attn_mma(
     sigma_block_attn_mma_kernel<HD, WARPS, WARP_ROWS, BK, PrefixReader>
         <<<grid, WARPS * 32, smem_bytes, stream>>>(
             q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
-            kv_stride, n_head, group, scale, softcap);
+            causal_in_block, kv_stride, n_head, group, scale, softcap);
     return cudaGetLastError();
 }
 
@@ -944,18 +959,18 @@ __host__ int launch_sigma_block_attn(
 
     const int group = n_head / kv_heads;
     if (sigma_device_sm_major() >= 8 && (head_dim == 64 || head_dim == 128) &&
-        block_len >= 8 && (prefix_len > 0 || prefix_len_dev != nullptr) &&
-        guided == 0 && causal_in_block == 0 && ring != 0 && window == 0 &&
+        block_len * group >= 16 && (prefix_len > 0 || prefix_len_dev != nullptr) &&
+        guided == 0 && ring != 0 && window == 0 &&
         sink_logits == nullptr && sparse_indices == nullptr &&
         min_prefix_pos == 0 && min_prefix_pos_dev == nullptr && (kv_stride & 7) == 0) {
         if (head_dim == 64) {
             return launch_sigma_block_attn_mma<64, 4, 2, 64>(
                 q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
-                kv_stride, n_head, kv_heads, group, scale, softcap, stream);
+                causal_in_block, kv_stride, n_head, kv_heads, group, scale, softcap, stream);
         }
         return launch_sigma_block_attn_mma<128, 4, 2, 64>(
             q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
-            kv_stride, n_head, kv_heads, group, scale, softcap, stream);
+            causal_in_block, kv_stride, n_head, kv_heads, group, scale, softcap, stream);
     }
 
     const int blocks_per_half =

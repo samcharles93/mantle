@@ -1292,7 +1292,19 @@ impl DeviceSigma {
                     DeviceKvStorage::F16 { .. } | DeviceKvStorage::Q8 { .. }
                 )
             });
+            // Sigma denoise steps run 32/64 rows per pass and are compute-bound
+            // once MMA block attention is active; direct launches avoid graph
+            // instantiation and dev-pos overhead (~30% faster on 256-tok
+            // diffusion), so keep Sigma graph replay opt-in.
+            let sigma_graphs_opt_in =
+                std::env::var("MANTLE_CUDA_SIGMA_GRAPHS")
+                    .ok()
+                    .is_some_and(|v| {
+                        let v = v.trim();
+                        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+                    });
             let graph_eligible = self.model.graphs.enabled
+                && sigma_graphs_opt_in
                 && !self.capture
                 && self.model.cuda.profile_handle().is_none()
                 && all_layers_graphable

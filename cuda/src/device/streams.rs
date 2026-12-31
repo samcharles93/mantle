@@ -23,8 +23,9 @@ use crate::{
     rmsnorm_grouped_rows_quant_inject, scale_f32_in_place, stream_inject_weights_rows,
     stream_mix_activation_rows, stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
     stream_mix_down_batch_mma_prefused, stream_mix_down_inject_batch_mma,
-    stream_mix_down_inject_dp4a, stream_mix_down_inject_table_dp4a, stream_mix_reduce_rows,
-    stream_mix_reduce_rows_quant, stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    stream_mix_down_inject_bf16, stream_mix_down_inject_dp4a, stream_mix_down_inject_table_dp4a,
+    stream_mix_reduce_rows, stream_mix_reduce_rows_quant, stream_mix_up_reduce_batch_mma,
+    stream_mix_up_reduce_quant_bf16, stream_mix_up_reduce_quant_dp4a,
     stream_mix_up_reduce_quant_table_dp4a, stream_rmsnorm_grouped_rows_quant_rht64,
     stream_write_back_rmsnorm_grouped_rows_quant,
     stream_write_back_rmsnorm_grouped_rows_quant_inject, stream_write_back_rows,
@@ -678,6 +679,81 @@ pub(super) fn mix_read_maybe_wb(
         return Ok(out_ready);
     }
 
+    if hidden.is_multiple_of(32)
+        && mixer.rank <= 512
+        && mixer.rank.is_multiple_of(32)
+        && streams <= 8
+        && let Some((down_bf16, down_rows, down_cols)) = mixer.down.bf16_matrix()
+        && down_rows == mixer.rank
+        && down_cols == normed_width
+        && let Some((up_bf16, up_rows, up_cols)) = mixer.up.bf16_matrix()
+        && up_rows == normed_width
+        && up_cols == mixer.rank
+        && let Some(inject_bf16) = match &mixer.inject {
+            None => Some(None),
+            Some(inj) => inj
+                .bf16_matrix()
+                .filter(|&(_, rows, cols)| rows == streams && cols == normed_width)
+                .map(|(buf, _, _)| Some(buf)),
+        }
+    {
+        if let Some(wb) = wb_out {
+            stream_write_back_rmsnorm_grouped_rows_quant(
+                cuda,
+                &mut ss.normed,
+                &mut ss.state,
+                wb,
+                &ss.inject,
+                &mixer.norm,
+                eps,
+                hidden,
+                streams,
+                1,
+                None,
+            )?;
+        } else {
+            rmsnorm_grouped_rows_quant(
+                cuda,
+                &mut ss.normed,
+                &ss.state,
+                &mixer.norm,
+                eps,
+                hidden,
+                streams,
+                1,
+                None,
+            )?;
+        }
+        stream_mix_down_inject_bf16(
+            cuda,
+            &mut ss.low,
+            inject_bf16.map(|buf| (buf, &mut ss.inject)),
+            down_bf16,
+            &ss.normed,
+            mixer.rank,
+            hidden,
+            streams,
+        )?;
+        let out_ready =
+            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        stream_mix_up_reduce_quant_bf16(
+            cuda,
+            out,
+            &ss.low,
+            &ss.normed,
+            up_bf16,
+            hidden,
+            mixer.rank,
+            streams,
+            out_ready.map(|cols| QuantTarget {
+                xq: x_quant,
+                xs: x_scale,
+                cols,
+            }),
+        )?;
+        return Ok(out_ready);
+    }
+
     let normed_ready = (mode == Int8Decode::Fast
         && (streams == 1 || hidden.is_multiple_of(32))
         && (quantised_width(&mixer.down) == Some(normed_width)
@@ -1019,10 +1095,12 @@ pub(super) fn mix_read_batch_maybe_wb(
         return Ok(());
     }
 
+    // These projections are stream-mix matmuls, not RMSNorms; labelling them
+    // `Op::RmsNorm` reported a DenseBf16 mixer as four times the norm work.
     if can_fuse_norm_quant {
         gemm_scratch.reuse.held = Some((ss.normed.address(), n, width, down_rht64));
         gemm.project_again(
-            Op::RmsNorm,
+            Op::StreamMix,
             gemm_scratch,
             &mixer.down,
             &ss.normed,
@@ -1031,7 +1109,7 @@ pub(super) fn mix_read_batch_maybe_wb(
         )?;
     } else {
         gemm.project(
-            Op::RmsNorm,
+            Op::StreamMix,
             gemm_scratch,
             &mixer.down,
             &ss.normed,
@@ -1041,7 +1119,7 @@ pub(super) fn mix_read_batch_maybe_wb(
     }
     if let Some(inject_w) = &mixer.inject {
         gemm.project_again(
-            Op::RmsNorm,
+            Op::StreamMix,
             gemm_scratch,
             inject_w,
             &ss.normed,
@@ -1071,10 +1149,24 @@ pub(super) fn mix_read_batch_maybe_wb(
             }),
         )?;
         gemm_scratch.reuse.held = Some((ss.low.address(), n, mixer.rank, false));
-        gemm.project_again(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+        gemm.project_again(
+            Op::StreamMix,
+            gemm_scratch,
+            &mixer.up,
+            &ss.low,
+            &mut ss.up,
+            n,
+        )?;
     } else {
         stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, n)?;
-        gemm.project(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+        gemm.project(
+            Op::StreamMix,
+            gemm_scratch,
+            &mixer.up,
+            &ss.low,
+            &mut ss.up,
+            n,
+        )?;
     }
     stream_mix_reduce_rows(cuda, out, &ss.up, &ss.normed, hidden, streams, n)?;
     Ok(())

@@ -1,15 +1,17 @@
 //! Native NVFP4 and MXFP8 grouped batch and single-token routed FFN.
 
 use super::{
-    BatchChunkIo, HostGroupScratch, MOE_BATCH_BUDGET_BYTES, MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M,
-    NATIVE_MMA_BK, NATIVE_MMA_BUDGET_BYTES, NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N,
-    NativeExpertWeights, RoutedActivation, RoutedScratch, SMALL_BATCH_DIRECT_MAX,
-    TableGateUpLayout, activate, build_expert_groups_tiled, check_router_buffer,
-    native_mma_supported, plan_ptrs, project_router_row, route_batch, run_batch_chunks, score_mode,
-    validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
+    BatchChunkIo, DEFAULT_NATIVE_STAGE_BYTES, HostGroupScratch, MOE_BATCH_BUDGET_BYTES,
+    MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M, NATIVE_MMA_BK, NATIVE_MMA_BUDGET_BYTES,
+    NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N, NativeExpertStage, NativeExpertWeights,
+    RoutedActivation, RoutedScratch, SMALL_BATCH_DIRECT_MAX, TableGateUpLayout, activate,
+    build_expert_groups_tiled, check_router_buffer, native_mma_supported,
+    native_single_expert_bytes, plan_ptrs, project_router_row, route_batch, run_batch_chunks,
+    score_mode, validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
 };
 use crate::{Blas, Cuda, CudaError, DType, DeviceBuffer, convert_f32_to_bf16_n, moe_router};
 use mantle_engine::RouterScore;
+use mantle_engine::model::NativeExpertMat;
 
 pub(crate) struct NativeBatchBufs {
     pub(super) cap_tokens: usize,
@@ -154,9 +156,42 @@ impl BatchChunkIo for NativeBatchBufs {
 pub struct NativeRoutedBatchScratch {
     pub(super) bufs: Option<NativeBatchBufs>,
     pub(super) host: HostGroupScratch,
+    pub(super) stage: Option<NativeExpertStage>,
 }
 
 impl NativeRoutedBatchScratch {
+    /// Ensures the shared wave-staging bank exists for host-resident native
+    /// (`NVFP4` / `MXFP8`) prefill streaming, halving capacity down to `1` on
+    /// OOM before returning an error.
+    pub fn ensure_stage(
+        &mut self,
+        cuda: &Cuda,
+        gu_mat: &NativeExpertMat,
+        dn_mat: &NativeExpertMat,
+        experts: usize,
+    ) -> Result<usize, CudaError> {
+        let single_bytes = native_single_expert_bytes(&gu_mat.layout, &dn_mat.layout);
+        let target = (DEFAULT_NATIVE_STAGE_BYTES / single_bytes.max(1)).clamp(1, experts.max(1));
+        if let Some(st) = self.stage.as_ref()
+            && st.matches(&gu_mat.layout, &dn_mat.layout, target)
+        {
+            return Ok(st.cap());
+        }
+        self.stage = None;
+        let mut cap = target;
+        loop {
+            match NativeExpertStage::new(cuda, &gu_mat.layout, &dn_mat.layout, cap) {
+                Ok(st) => {
+                    let actual = st.cap();
+                    self.stage = Some(st);
+                    return Ok(actual);
+                }
+                Err(_) if cap > 1 => cap = (cap / 2).max(1),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     pub(crate) fn ensure(
         &mut self,
         cuda: &Cuda,
@@ -307,6 +342,11 @@ pub(super) fn routed_native_chunk(
 
     if grouped.num_tiles > 0 {
         bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        if use_mma {
+            prepare_native_mma_inputs(cuda, router, x, n, hidden, slots, width, bufs)?;
+        } else {
+            bufs.ensure_f32_intermediates(cuda, slots, width)?;
+        }
         let ptrs = plan_ptrs(
             &bufs.plan,
             grouped,
@@ -316,103 +356,304 @@ pub(super) fn routed_native_chunk(
             grouped.total_active,
             OP,
         )?;
-        if use_mma {
-            let need_x_bf16 = n * hidden;
-            if router.dtype() != DType::BF16 {
-                let reuse = bufs.x_bf16.as_ref().is_some_and(|b| b.len() >= need_x_bf16);
-                if !reuse {
-                    bufs.x_bf16 = Some(cuda.alloc_bf16(need_x_bf16)?);
-                }
-                convert_f32_to_bf16_n(
-                    cuda,
-                    bufs.x_bf16.as_mut().expect("x_bf16 allocated"),
-                    x,
-                    need_x_bf16,
-                )?;
-            }
-            bufs.ensure_bf16_act(cuda, slots, width)?;
-            let x_bf16 = bufs.x_bf16.as_ref().expect("x_bf16 populated");
-            let act_bf16 = bufs.act_bf16.as_mut().expect("act_bf16 allocated");
-            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
-            // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
-            // `act_bf16`.
-            unsafe {
-                gate_up.grouped_gate_up_act_mma_bf16(
-                    cuda,
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    grouped.num_tiles,
-                    Some(ptrs.sorted_tokens),
-                    None,
-                    x_bf16,
-                    width,
-                    layout,
-                    activation,
-                    act_bf16,
-                )?;
-            }
-            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
-            // `0..total_active` rows of `act_bf16` and writing `sorted_slots` in
-            // `0..n * top_k` into `bufs.expert_out`.
-            unsafe {
-                down.grouped_mma_bf16(
-                    cuda,
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    grouped.num_tiles,
-                    None,
-                    Some(ptrs.sorted_slots),
-                    act_bf16,
-                    &mut bufs.expert_out,
-                )?;
-            }
-        } else {
-            bufs.ensure_f32_intermediates(cuda, slots, width)?;
-            let gate_up_buf = bufs.gate_up.as_mut().expect("gate_up allocated");
-            let act_buf = bufs.act.as_mut().expect("act allocated");
-            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
-            // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
-            // `gate_up_buf`.
-            unsafe {
-                gate_up.grouped_matvec(
-                    cuda,
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    grouped.num_tiles,
-                    Some(ptrs.sorted_tokens),
-                    None,
-                    x,
-                    gate_up_buf,
-                )?;
-            }
-            activate(
+        run_grouped_native_pair(
+            cuda,
+            gate_up,
+            down,
+            &ptrs,
+            grouped.num_tiles,
+            0,
+            grouped.total_active,
+            x,
+            width,
+            layout,
+            activation,
+            use_mma,
+            bufs,
+        )?;
+    }
+
+    weighted_reduce_batch(
+        cuda,
+        out,
+        &bufs.expert_out,
+        Some(&bufs.indices),
+        &bufs.weights,
+        n,
+        top_k,
+        experts,
+        hidden,
+        accumulate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_native_mma_inputs(
+    cuda: &Cuda,
+    router: &DeviceBuffer,
+    x: &DeviceBuffer,
+    n: usize,
+    hidden: usize,
+    slots: usize,
+    width: usize,
+    bufs: &mut NativeBatchBufs,
+) -> Result<(), CudaError> {
+    let need_x_bf16 = n * hidden;
+    if router.dtype() != DType::BF16 {
+        let reuse = bufs.x_bf16.as_ref().is_some_and(|b| b.len() >= need_x_bf16);
+        if !reuse {
+            bufs.x_bf16 = Some(cuda.alloc_bf16(need_x_bf16)?);
+        }
+        convert_f32_to_bf16_n(
+            cuda,
+            bufs.x_bf16.as_mut().expect("x_bf16 allocated"),
+            x,
+            need_x_bf16,
+        )?;
+    }
+    bufs.ensure_bf16_act(cuda, slots, width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grouped_native_pair(
+    cuda: &Cuda,
+    gate_up: &NativeExpertWeights,
+    down: &NativeExpertWeights,
+    ptrs: &super::PlanPtrs,
+    num_tiles: usize,
+    act_offset: usize,
+    act_count: usize,
+    x: &DeviceBuffer,
+    width: usize,
+    layout: TableGateUpLayout,
+    activation: RoutedActivation,
+    use_mma: bool,
+    bufs: &mut NativeBatchBufs,
+) -> Result<(), CudaError> {
+    if use_mma {
+        let x_bf16 = bufs.x_bf16.as_ref().expect("x_bf16 populated");
+        let act_bf16 = bufs.act_bf16.as_mut().expect("act_bf16 allocated");
+        // SAFETY: `ptrs` hold `num_tiles` tiles whose `sorted_tokens` stay in
+        // `0..n` and whose outputs fit in `act_bf16`.
+        unsafe {
+            gate_up.grouped_gate_up_act_mma_bf16(
                 cuda,
-                gate_up_buf,
-                act_buf,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                num_tiles,
+                Some(ptrs.sorted_tokens),
+                None,
+                x_bf16,
                 width,
-                grouped.total_active,
                 layout,
                 activation,
+                act_bf16,
             )?;
-            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
-            // `0..total_active` rows of `act_buf` and writing `sorted_slots` in
-            // `0..n * top_k` into `bufs.expert_out`.
-            unsafe {
-                down.grouped_matvec(
-                    cuda,
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    grouped.num_tiles,
-                    None,
-                    Some(ptrs.sorted_slots),
-                    act_buf,
-                    &mut bufs.expert_out,
-                )?;
+        }
+        // SAFETY: `ptrs` hold `num_tiles` tiles reading `act_bf16` and writing
+        // `sorted_slots` into `bufs.expert_out`.
+        unsafe {
+            down.grouped_mma_bf16(
+                cuda,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                num_tiles,
+                None,
+                Some(ptrs.sorted_slots),
+                act_bf16,
+                &mut bufs.expert_out,
+            )?;
+        }
+    } else {
+        let gate_up_buf = bufs.gate_up.as_mut().expect("gate_up allocated");
+        let act_buf = bufs.act.as_mut().expect("act allocated");
+        // SAFETY: `ptrs` hold `num_tiles` tiles whose `sorted_tokens` stay in
+        // `0..n` and whose outputs fit in `gate_up_buf`.
+        unsafe {
+            gate_up.grouped_matvec(
+                cuda,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                num_tiles,
+                Some(ptrs.sorted_tokens),
+                None,
+                x,
+                gate_up_buf,
+            )?;
+        }
+        let gu_view = gate_up_buf.view(act_offset * 2 * width, act_count * 2 * width)?;
+        let mut act_view = act_buf.view(act_offset * width, act_count * width)?;
+        activate(
+            cuda,
+            &gu_view,
+            &mut act_view,
+            width,
+            act_count,
+            layout,
+            activation,
+        )?;
+        // SAFETY: `ptrs` hold `num_tiles` tiles reading `act_buf` and writing
+        // `sorted_slots` into `bufs.expert_out`.
+        unsafe {
+            down.grouped_matvec(
+                cuda,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                num_tiles,
+                None,
+                Some(ptrs.sorted_slots),
+                act_buf,
+                &mut bufs.expert_out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_native_host_chunk(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    gu_mat: &NativeExpertMat,
+    dn_mat: &NativeExpertMat,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    layout: TableGateUpLayout,
+    activation: RoutedActivation,
+    bufs: &mut NativeBatchBufs,
+    host: &mut HostGroupScratch,
+    stage: &NativeExpertStage,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_native_host_batch_streamed";
+    let hidden = dn_mat.layout.rows;
+    let experts = gu_mat.layout.experts;
+    let width = dn_mat.layout.cols;
+
+    route_batch(
+        cuda,
+        blas,
+        router,
+        bias,
+        bias_len,
+        x,
+        n,
+        experts,
+        hidden,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        &mut bufs.logits,
+        &mut bufs.x_bf16,
+        &mut bufs.indices,
+        &mut bufs.weights,
+    )?;
+
+    let slots = n * top_k;
+    let use_mma = native_mma_supported()
+        && hidden.is_multiple_of(NATIVE_MMA_BK)
+        && width.is_multiple_of(NATIVE_MMA_BK)
+        && gu_mat.layout.format == dn_mat.layout.format
+        && x.address().is_multiple_of(16);
+
+    host.indices.resize(slots, 0);
+    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+    let tile_m = if use_mma {
+        NATIVE_MMA_TILE_N
+    } else {
+        MOE_BATCH_TILE_M
+    };
+    let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
+
+    if grouped.num_tiles > 0 {
+        let bank_cap = stage.cap();
+        let num_tiles = grouped.num_tiles;
+        // `build_expert_groups_tiled` emits tiles sorted by ascending global
+        // expert id, so each wave owns a contiguous tile range and row range.
+        struct NativeWave {
+            expert_ids: Vec<usize>,
+            tile_begin: usize,
+            tile_count: usize,
+            row_begin: usize,
+            row_count: usize,
+        }
+        let mut waves: Vec<NativeWave> = Vec::new();
+        let mut t = 0usize;
+        while t < num_tiles {
+            let tile_begin = t;
+            let row_begin = host.plan[num_tiles + t] as usize;
+            let mut expert_ids = Vec::with_capacity(bank_cap);
+            while t < num_tiles {
+                let global_e = host.plan[t] as usize;
+                let local_idx = if expert_ids.last().copied() == Some(global_e) {
+                    expert_ids.len() - 1
+                } else if expert_ids.len() < bank_cap {
+                    expert_ids.push(global_e);
+                    expert_ids.len() - 1
+                } else {
+                    break;
+                };
+                host.plan[t] = local_idx as i32;
+                t += 1;
             }
+            let last_tile = t - 1;
+            let row_end = host.plan[num_tiles + last_tile] as usize
+                + host.plan[2 * num_tiles + last_tile] as usize;
+            waves.push(NativeWave {
+                expert_ids,
+                tile_begin,
+                tile_count: t - tile_begin,
+                row_begin,
+                row_count: row_end - row_begin,
+            });
+        }
+
+        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        if use_mma {
+            prepare_native_mma_inputs(cuda, router, x, n, hidden, slots, width, bufs)?;
+        } else {
+            bufs.ensure_f32_intermediates(cuda, slots, width)?;
+        }
+
+        for wave in waves {
+            stage.stage_experts(cuda, gu_mat, dn_mat, &wave.expert_ids)?;
+            let ptrs = plan_ptrs(
+                &bufs.plan,
+                grouped,
+                wave.tile_begin,
+                wave.tile_count,
+                0,
+                grouped.total_active,
+                OP,
+            )?;
+            run_grouped_native_pair(
+                cuda,
+                &stage.gate_up,
+                &stage.down,
+                &ptrs,
+                wave.tile_count,
+                wave.row_begin,
+                wave.row_count,
+                x,
+                width,
+                layout,
+                activation,
+                use_mma,
+                bufs,
+            )?;
         }
     }
 
@@ -427,6 +668,128 @@ pub(super) fn routed_native_chunk(
         experts,
         hidden,
         accumulate,
+    )
+}
+
+/// Runs `n` tokens through a host-resident native (`NVFP4` / `MXFP8`) stacked
+/// MoE block by streaming unique active experts in waves through a bounded
+/// device staging bank and executing the existing grouped MMA/matvec kernels.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_native_host_batch_streamed(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    gu_mat: &NativeExpertMat,
+    dn_mat: &NativeExpertMat,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    layout: TableGateUpLayout,
+    activation: RoutedActivation,
+    scratch: &mut NativeRoutedBatchScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_native_host_batch_streamed";
+    if n == 0 {
+        return Ok(());
+    }
+    let hidden = dn_mat.layout.rows;
+    let experts = gu_mat.layout.experts;
+    let width = dn_mat.layout.cols;
+    validate_routed_shape(OP, hidden, top_k, experts)?;
+    if gu_mat.layout.rows != 2 * width || gu_mat.layout.cols != hidden {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "gate/up must be [{}, {hidden}], got [{}, {}]",
+                2 * width,
+                gu_mat.layout.rows,
+                gu_mat.layout.cols
+            ),
+        ));
+    }
+    if dn_mat.layout.experts != experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "down must have {experts} experts, got {}",
+                dn_mat.layout.experts
+            ),
+        ));
+    }
+    validate_routed_batch_io(OP, x, out, router, bias_len, n, hidden, experts)?;
+
+    scratch.ensure_stage(cuda, gu_mat, dn_mat, experts)?;
+    let cap = scratch
+        .ensure(cuda, n, experts, top_k, width, hidden)?
+        .cap_tokens;
+    let bufs = scratch.bufs.as_mut().expect("native batch bufs allocated");
+    let host = &mut scratch.host;
+    let stage = scratch.stage.as_ref().expect("native stage allocated");
+    if n <= cap {
+        return routed_native_host_chunk(
+            cuda,
+            blas,
+            x,
+            router,
+            bias,
+            bias_len,
+            gu_mat,
+            dn_mat,
+            top_k,
+            route_scale,
+            norm_eps,
+            router_score,
+            layout,
+            activation,
+            bufs,
+            host,
+            stage,
+            out,
+            n,
+            accumulate,
+        );
+    }
+
+    run_batch_chunks(
+        cuda,
+        bufs,
+        x,
+        out,
+        n,
+        cap,
+        hidden,
+        accumulate,
+        |bufs, chunk_in, chunk_out, cur| {
+            routed_native_host_chunk(
+                cuda,
+                blas,
+                chunk_in,
+                router,
+                bias,
+                bias_len,
+                gu_mat,
+                dn_mat,
+                top_k,
+                route_scale,
+                norm_eps,
+                router_score,
+                layout,
+                activation,
+                bufs,
+                host,
+                stage,
+                chunk_out,
+                cur,
+                accumulate,
+            )
+        },
     )
 }
 

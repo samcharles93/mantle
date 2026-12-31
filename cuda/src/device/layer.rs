@@ -9,9 +9,9 @@ const MAX_HOST_DENSE_DECODE_STRIDE: usize = 8;
 /// Default number of prefetched layers sampled before locking in the stride.
 const HOST_DENSE_CALIB_SAMPLES: usize = 2;
 /// Free VRAM cushion reserved during single-token hybrid decode prefetch.
-/// Decode needs no prefill scratch, so 32 MiB keeps tight-VRAM models active
-/// while guarding against allocator fragmentation.
-const DECODE_PREFETCH_HEADROOM: usize = 32 * 1024 * 1024;
+/// Keeps enough headroom for CUDA token-graph instantiation and driver
+/// scratch so tight-VRAM models never OOM when staging host dense layers.
+const DECODE_PREFETCH_HEADROOM: usize = 192 * 1024 * 1024;
 
 fn desired_decode_slots(free_bytes: usize, max_device_bytes: usize) -> usize {
     if free_bytes

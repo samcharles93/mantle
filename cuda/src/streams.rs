@@ -653,6 +653,153 @@ pub fn stream_mix_up_reduce_quant_dp4a(
     )
 }
 
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaStreamMixDownInjectBf16F32(
+        down_out: *mut f32,
+        inject_out: *mut f32,
+        down_bf16: *const u16,
+        inject_bf16: *const u16,
+        normed: *const f32,
+        rank: i32,
+        width: i32,
+        streams: i32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaStreamMixUpReduceQuantBf16F32(
+        mixed: *mut f32,
+        out_xq: *mut i8,
+        out_xs: *mut f32,
+        low: *const f32,
+        normed: *const f32,
+        up_bf16: *const u16,
+        hidden: i32,
+        rank: i32,
+        streams: i32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+}
+
+/// Fused decode step for DenseBf16 `mixer.down` (`silu(v/streams)`) and
+/// optional DenseBf16 `mixer.inject` (`2 * sigmoid(v/streams)`), reading the
+/// f32 `normed` row once with no f32->bf16 staging or cuBLAS matvec.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_down_inject_bf16(
+    cuda: &Cuda,
+    down_out: &mut DeviceBuffer,
+    inject: Option<(&DeviceBuffer, &mut DeviceBuffer)>,
+    down_bf16: &DeviceBuffer,
+    normed: &DeviceBuffer,
+    rank: usize,
+    hidden: usize,
+    streams: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixDownInjectBf16F32";
+    let width = hidden
+        .checked_mul(streams)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * streams overflows"))?;
+    let down_elems = rank
+        .checked_mul(width)
+        .ok_or_else(|| CudaError::invalid(OP, "rank * width overflows"))?;
+    down_out.require_len(rank, OP)?;
+    down_bf16.require_len(down_elems, OP)?;
+    normed.require_len(width, OP)?;
+    let (inj_bf16_ptr, inj_out_ptr) = if let Some((w, out)) = inject {
+        let inj_elems = streams
+            .checked_mul(width)
+            .ok_or_else(|| CudaError::invalid(OP, "streams * width overflows"))?;
+        w.require_len(inj_elems, OP)?;
+        out.require_len(streams, OP)?;
+        (w.u16_const(OP)?, out.f32_ptr(OP)?)
+    } else {
+        (std::ptr::null(), std::ptr::null_mut())
+    };
+    let rank_c = dim(OP, "rank", rank)?;
+    let width_c = dim(OP, "width", width)?;
+    let streams_c = dim(OP, "streams", streams)?;
+    // SAFETY: every weight, activation and output buffer matches the checked
+    // `rank`, `width` and `streams` extents above.
+    check(
+        unsafe {
+            mantleCudaStreamMixDownInjectBf16F32(
+                down_out.f32_ptr(OP)?,
+                inj_out_ptr,
+                down_bf16.u16_const(OP)?,
+                inj_bf16_ptr,
+                normed.f32_const(OP)?,
+                rank_c,
+                width_c,
+                streams_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused decode step for DenseBf16 `mixer.up`: `up_bf16 @ low` against the
+/// f32 `low` row, `mean_s(sigmoid(up_s) * normed_s) -> mixed`, and optional
+/// int8 quantisation of `mixed`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_up_reduce_quant_bf16(
+    cuda: &Cuda,
+    mixed: &mut DeviceBuffer,
+    low: &DeviceBuffer,
+    normed: &DeviceBuffer,
+    up_bf16: &DeviceBuffer,
+    hidden: usize,
+    rank: usize,
+    streams: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixUpReduceQuantBf16F32";
+    if !hidden.is_multiple_of(32)
+        || rank == 0
+        || rank > 512
+        || !rank.is_multiple_of(32)
+        || streams > 8
+    {
+        return Err(CudaError::invalid(
+            OP,
+            format!("unsupported dimensions hidden={hidden} rank={rank} streams={streams}"),
+        ));
+    }
+    let width = hidden
+        .checked_mul(streams)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * streams overflows"))?;
+    let up_elems = width
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "width * rank overflows"))?;
+    mixed.require_len(hidden, OP)?;
+    low.require_len(rank, OP)?;
+    normed.require_len(width, OP)?;
+    up_bf16.require_len(up_elems, OP)?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    let streams_c = dim(OP, "streams", streams)?;
+    // SAFETY: buffers match the checked `hidden`, `rank`, `streams` extents, and
+    // the optional quant target was bounds-checked by `quant_target_ptrs`.
+    check(
+        unsafe {
+            mantleCudaStreamMixUpReduceQuantBf16F32(
+                mixed.f32_ptr(OP)?,
+                xq_ptr,
+                xs_ptr,
+                low.f32_const(OP)?,
+                normed.f32_const(OP)?,
+                up_bf16.u16_const(OP)?,
+                hidden_c,
+                rank_c,
+                streams_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 pub(crate) fn stream_mix_down_batch_k_split(rank: usize, n: usize, down_bpr: usize) -> usize {
     let m_tiles = rank.div_ceil(32);
     let n_tiles = n.div_ceil(64);

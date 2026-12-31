@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::moe::{
-    ArenaSource, DEFAULT_ARENA_BANK_BYTES, HostExpertSplit, PinnedStackedExperts,
-    SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool, TableGateUpLayout, TableRoutedScratch,
+    ArenaSource, DEFAULT_ARENA_BANK_BYTES, DEFAULT_NATIVE_DECODE_STAGE_BYTES, HostExpertSplit,
+    NativeExpertStage, PinnedStackedExperts, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool,
+    TableGateUpLayout, TableRoutedScratch, native_single_expert_bytes,
     route_host_batch_into_pinned, route_single_token, route_table_batch_into_pinned,
-    routed_table_ffn_batch_arena, routed_table_ffn_batch_masked, routed_table_ffn_prerouted,
-    should_prefer_host_only_batch, table_mat_regions,
+    routed_native_host_batch_streamed, routed_table_ffn_batch_arena, routed_table_ffn_batch_masked,
+    routed_table_ffn_prerouted, should_prefer_host_only_batch, table_mat_regions,
 };
 use mantle_engine::forward::moe_routed_rows_supported;
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
@@ -707,6 +708,155 @@ fn try_run_cold_stage_stacked(
     Ok(true)
 }
 
+fn native_cold_stage_env_enabled() -> bool {
+    std::env::var("MANTLE_CUDA_NATIVE_COLD_STAGE")
+        .ok()
+        .is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        })
+}
+
+/// Extracted stacked native (`NVFP4` / `MXFP8`) expert matrices eligible for
+/// wave-staged GPU execution.
+struct PoolNativeMats<'a> {
+    gate_up: &'a mantle_engine::model::NativeExpertMat,
+    down: &'a mantle_engine::model::NativeExpertMat,
+    experts: usize,
+    width: usize,
+    layout: TableGateUpLayout,
+}
+
+/// Pulls stacked native expert matrices supported by the GPU routed/grouped
+/// kernels (`NVFP4` and `MXFP8`), rejecting unsupported formats (such as
+/// `MXFP4`) so callers fall back cleanly to CPU.
+fn pool_native_mats(moe: &MoELayer, hidden: usize) -> Result<PoolNativeMats<'_>, DeviceError> {
+    if hidden == 0 {
+        return Err(shape("native expert pool", "empty hidden dimension"));
+    }
+    let MoEExperts::Stacked(stacked) = &moe.experts else {
+        return Err(shape(
+            "native expert pool",
+            "requires stacked native experts",
+        ));
+    };
+    let (StackedMat::Native(gate_up), StackedMat::Native(down)) = (&stacked.gate_up, &stacked.down)
+    else {
+        return Err(shape(
+            "native expert pool",
+            "requires native stacked experts",
+        ));
+    };
+    let format = gate_up.layout.format;
+    if format != down.layout.format {
+        return Err(shape(
+            "native expert pool",
+            "gate_up and down format mismatch",
+        ));
+    }
+    if !matches!(format, mcf::ExpertFormat::NvFp4 | mcf::ExpertFormat::MxFp8) {
+        return Err(shape(
+            "native expert pool",
+            "format not supported by GPU routed native kernels",
+        ));
+    }
+    let experts = stacked.experts;
+    let width = stacked.intermediate;
+    if experts == 0
+        || width == 0
+        || gate_up.layout.experts != experts
+        || down.layout.experts != experts
+        || gate_up.layout.rows != 2 * width
+        || gate_up.layout.cols != hidden
+        || down.layout.rows != hidden
+        || down.layout.cols != width
+    {
+        return Err(shape(
+            "native expert pool",
+            "unexpected native expert shape",
+        ));
+    }
+    let layout = match stacked.rows {
+        StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+        StackedRows::Halves => TableGateUpLayout::Halves,
+    };
+    Ok(PoolNativeMats {
+        gate_up,
+        down,
+        experts,
+        width,
+        layout,
+    })
+}
+
+/// Attempts to stage and execute non-zero stacked native (`NVFP4` / `MXFP8`)
+/// routed experts on the GPU during single-token decode.
+#[allow(clippy::too_many_arguments)]
+fn try_run_native_cold_stage_decode(
+    cuda: &Cuda,
+    block: &MoELayer,
+    hidden: usize,
+    top_k: usize,
+    indices: &[usize],
+    weights: &[f32],
+    norm: &DeviceBuffer,
+    proj: &mut DeviceBuffer,
+    accumulate: bool,
+    enabled: bool,
+    failed: &mut bool,
+    stage: &mut Option<NativeExpertStage>,
+) -> Result<bool, DeviceError> {
+    if !enabled || *failed {
+        return Ok(false);
+    }
+    let Ok(mats) = pool_native_mats(block, hidden) else {
+        return Ok(false);
+    };
+    let mut cold_ids = [0usize; MAX_ROUTED_TOP_K];
+    let mut cold_ws = [0.0f32; MAX_ROUTED_TOP_K];
+    let mut cold_len = 0usize;
+    for s in 0..top_k {
+        if weights[s] != 0.0 && cold_len < MAX_ROUTED_TOP_K {
+            cold_ids[cold_len] = indices[s];
+            cold_ws[cold_len] = weights[s];
+            cold_len += 1;
+        }
+    }
+    if cold_len == 0 || top_k > mats.experts {
+        return Ok(false);
+    }
+    let single_bytes = native_single_expert_bytes(&mats.gate_up.layout, &mats.down.layout);
+    let cap = (DEFAULT_NATIVE_DECODE_STAGE_BYTES / single_bytes.max(1)).clamp(1, top_k);
+    let need_new = stage
+        .as_ref()
+        .is_none_or(|st| !st.matches(&mats.gate_up.layout, &mats.down.layout, cap));
+    if need_new {
+        match NativeExpertStage::new(cuda, &mats.gate_up.layout, &mats.down.layout, cap) {
+            Ok(st) => *stage = Some(st),
+            Err(_) => {
+                *failed = true;
+                *stage = None;
+                return Ok(false);
+            }
+        }
+    }
+    let st = stage.as_mut().expect("native cold stage allocated");
+    st.run_cold_decode(
+        cuda,
+        mats.gate_up,
+        mats.down,
+        &cold_ids[..cold_len],
+        &cold_ws[..cold_len],
+        norm,
+        mats.width,
+        mats.layout,
+        routed_activation(block.activation),
+        proj,
+        accumulate,
+    )?;
+    Ok(true)
+}
+
 /// Whether a host-routed layer can stream its experts through a device pool.
 /// Layers with a shared expert are eligible once the shared expert is resident
 /// on the device so the GPU stream can accumulate routed outputs onto it.
@@ -806,6 +956,11 @@ pub(super) struct HostRoutedFfn {
     /// Lazily allocated scratch for running stacked cold experts on the GPU
     /// when `pool` is absent (unpooled host-routed layers).
     pub(super) cold_scratch: Option<TableRoutedScratch>,
+    /// Lazily allocated wave staging bank for single-token native (`NVFP4` /
+    /// `MXFP8`) cold-expert GPU execution.
+    pub(super) native_cold_stage: Option<NativeExpertStage>,
+    pub(super) native_cold_stage_enabled: bool,
+    pub(super) native_cold_stage_failed: bool,
     pub(super) pinned_experts: Option<PinnedStackedExperts>,
     /// Rates a streamed batch splits its experts between the CPU and the
     /// shared arena when experts are unpinned.
@@ -905,6 +1060,9 @@ impl HostRoutedFfn {
             gpu_shared,
             pool,
             cold_scratch: None,
+            native_cold_stage: None,
+            native_cold_stage_enabled: native_cold_stage_env_enabled(),
+            native_cold_stage_failed: false,
             pinned_experts,
             split_rates: SplitRates::for_current_host(),
             pinned_split_rates: SplitRates::for_current_host_pinned(),
@@ -1015,6 +1173,10 @@ impl HostRoutedFfn {
                 .cold_scratch
                 .as_ref()
                 .map_or(0, TableRoutedScratch::byte_len)
+            + self
+                .native_cold_stage
+                .as_ref()
+                .map_or(0, NativeExpertStage::byte_len)
             + self.routed_out.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
@@ -1124,7 +1286,7 @@ impl HostRoutedFfn {
         }
         let ran_cold_on_gpu = if self.q8_capture.is_none() && routed_on_gpu {
             let top_k = self.block.top_k;
-            try_run_cold_stage_stacked(
+            let ran_table = try_run_cold_stage_stacked(
                 cuda,
                 &self.block,
                 self.hidden,
@@ -1138,7 +1300,25 @@ impl HostRoutedFfn {
                 cold_stage,
                 None,
                 Some(&mut self.cold_scratch),
-            )?
+            )?;
+            if ran_table {
+                true
+            } else {
+                try_run_native_cold_stage_decode(
+                    cuda,
+                    &self.block,
+                    self.hidden,
+                    top_k,
+                    &self.indices,
+                    &self.weights,
+                    norm,
+                    proj,
+                    has_gpu_shared,
+                    self.native_cold_stage_enabled,
+                    &mut self.native_cold_stage_failed,
+                    &mut self.native_cold_stage,
+                )?
+            }
         } else {
             false
         };
@@ -1791,8 +1971,9 @@ impl HostRoutedFfn {
         Ok(())
     }
 
-    /// Runs the routed block across `n` rows, overlapping the batched GPU
-    /// shared expert with CPU `moe_block_seq` when resident.
+    /// Runs the routed block across `n` rows, streaming native (`NVFP4` /
+    /// `MXFP8`) stacked experts in waves on the GPU when available, otherwise
+    /// overlapping the batched GPU shared expert with CPU `moe_block_seq`.
     pub(super) fn run_batch_with_shared(
         &mut self,
         gemm: &prefill::Gemm,
@@ -1802,6 +1983,54 @@ impl HostRoutedFfn {
         n: usize,
     ) -> Result<(), DeviceError> {
         if n == 0 {
+            return Ok(());
+        }
+        if n > 1
+            && self.q8_capture.is_none()
+            && self.block.shared.is_none()
+            && self
+                .gpu_router
+                .as_ref()
+                .is_some_and(|r| r.can_run(Some(gemm.blas)))
+            && let Ok(mats) = pool_native_mats(&self.block, self.hidden)
+            && moe_scratch
+                .native
+                .ensure_stage(gemm.cuda, mats.gate_up, mats.down, mats.experts)
+                .is_ok()
+        {
+            let _span = span!(
+                gemm.cuda,
+                Op::MoeStream,
+                Cost::traffic(0),
+                "moe_native_stream_batch"
+            );
+            let accumulate = if let Some(shared) = &mut self.gpu_shared {
+                shared.run_batch(gemm, &mut moe_scratch.shared, norm, proj, n)?;
+                true
+            } else {
+                false
+            };
+            let router = self.gpu_router.as_ref().expect("gpu_router checked above");
+            routed_native_host_batch_streamed(
+                gemm.cuda,
+                gemm.blas,
+                norm,
+                &router.router,
+                router.bias.as_ref(),
+                router.bias_len,
+                mats.gate_up,
+                mats.down,
+                self.block.top_k,
+                self.block.route_scale,
+                self.block.norm_eps,
+                self.block.router_score,
+                mats.layout,
+                routed_activation(self.block.activation),
+                &mut moe_scratch.native,
+                proj,
+                n,
+                accumulate,
+            )?;
             return Ok(());
         }
         let _span = span!(

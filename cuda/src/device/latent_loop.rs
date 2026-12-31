@@ -45,13 +45,17 @@ use crate::{
     group_rmsnorm_gated, group_rmsnorm_gated_in_place, hadamard_heads, logit_softcap_n,
     loop_state_update_exit, mul_broadcast, relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film,
     rmsnorm_film_quant, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
-    small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
-    store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
+    small_bf16_matmul2_f32, small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows,
+    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
 };
 
 /// Maximum rows per chunked batched prefill pass for a latent-looped model.
 const LATENT_LOOP_PREFILL_CHUNK: usize = 256;
+
+/// Cutoff below which fused `small_bf16_matmul2_f32` beats two cuBLAS BF16
+/// GEMMs and an `f32 -> bf16` activation conversion for GDP `a_proj` + `b_proj`.
+const SMALL_AB_MATMUL_MAX_ROWS: usize = 16;
 
 /// Sinusoidal frequency base for scalar `(progress, budget)` loop conditioning.
 const LOOP_CONDITIONER_BASE: f32 = 100.0;
@@ -2482,13 +2486,22 @@ fn run_gdp_decode(
             (&gdp.k_proj, &mut lls.gdp_k),
             (&gdp.q_proj, &mut lls.gdp_q),
         ];
-        // Split into contiguous same-tag runs (fast path for Nq4.. + Q8..).
+        // Partition matching layout tags into contiguous runs so interleaved
+        // layouts (e.g. [Nq4, Q8, Nq4, Q8]) still fuse into one DP4A launch
+        // per tag.
         let mut i = 0usize;
         while i < zvkq.len() {
             let tag = zvkq[i].0.layout.tag();
             let mut j = i + 1;
-            while j < zvkq.len() && zvkq[j].0.layout.tag() == tag {
-                j += 1;
+            let mut scan = j;
+            while scan < zvkq.len() {
+                if zvkq[scan].0.layout.tag() == tag {
+                    if scan != j {
+                        zvkq.swap(j, scan);
+                    }
+                    j += 1;
+                }
+                scan += 1;
             }
             if j - i >= 2
                 && try_dp4a_group(
@@ -3589,22 +3602,52 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_q,
                 n,
             )?;
-            gemm.project_again(
-                Op::RecurrentProj,
-                &mut batch.gemm,
-                &gdp.a_proj,
-                &batch.y,
-                &mut batch.gdp_a,
-                n,
-            )?;
-            gemm.project_again(
-                Op::RecurrentProj,
-                &mut batch.gemm,
-                &gdp.b_proj,
-                &batch.y,
-                &mut batch.gdp_b,
-                n,
-            )?;
+            if n <= SMALL_AB_MATMUL_MAX_ROWS
+                && gdp.a_proj.layout == ResidentLayout::DenseBf16
+                && gdp.b_proj.layout == ResidentLayout::DenseBf16
+                && gdp.a_proj.cols == gdp.b_proj.cols
+                && gdp.a_proj.stride == gdp.a_proj.cols
+                && gdp.b_proj.stride == gdp.b_proj.cols
+            {
+                let _r = span!(
+                    cuda,
+                    Op::RecurrentProj,
+                    Cost::traffic(0),
+                    "gdp.ab_proj [{n}x{}->{}+{}]",
+                    gdp.a_proj.cols,
+                    gdp.a_proj.rows,
+                    gdp.b_proj.rows
+                );
+                small_bf16_matmul2_f32(
+                    cuda,
+                    &gdp.a_proj.buffers.primary,
+                    &mut batch.gdp_a,
+                    gdp.a_proj.rows,
+                    &gdp.b_proj.buffers.primary,
+                    &mut batch.gdp_b,
+                    gdp.b_proj.rows,
+                    &batch.y,
+                    n,
+                    gdp.a_proj.cols,
+                )?;
+            } else {
+                gemm.project_again(
+                    Op::RecurrentProj,
+                    &mut batch.gemm,
+                    &gdp.a_proj,
+                    &batch.y,
+                    &mut batch.gdp_a,
+                    n,
+                )?;
+                gemm.project_again(
+                    Op::RecurrentProj,
+                    &mut batch.gemm,
+                    &gdp.b_proj,
+                    &batch.y,
+                    &mut batch.gdp_b,
+                    n,
+                )?;
+            }
 
             concat_gdp_channels(
                 cuda,

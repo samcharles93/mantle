@@ -4,6 +4,7 @@ use super::{RoutedActivation, TableGateUpLayout};
 use crate::ffi;
 use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
 
+use mantle_engine::model::NativeExpertMat;
 use mcf::{ExpertFormat, NativeExpertLayout};
 
 /// One stacked expert tensor resident on the device: `[experts, rows, cols]`
@@ -985,4 +986,329 @@ impl NativeExpertWeights {
 pub fn native_mma_supported() -> bool {
     // SAFETY: queries cached compute capability attribute with no pointer args.
     unsafe { ffi::mantleCudaNativeMmaSupported() != 0 }
+}
+
+/// Default VRAM budget for the shared wave staging bank during native
+/// (`NVFP4` / `MXFP8`) host-MoE prefill streaming.
+pub const DEFAULT_NATIVE_STAGE_BYTES: usize = 24 * 1024 * 1024;
+
+/// Default per-layer VRAM budget for native (`NVFP4` / `MXFP8`) single-token
+/// cold-expert decode staging.
+pub const DEFAULT_NATIVE_DECODE_STAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Device bytes occupied by a single expert across `gate_up` and `down`.
+pub fn native_single_expert_bytes(
+    gu_layout: &NativeExpertLayout,
+    dn_layout: &NativeExpertLayout,
+) -> usize {
+    let per_mat = |l: &NativeExpertLayout| {
+        l.rows * l.packed_cols()
+            + l.rows * l.scale_cols()
+            + if l.factors_off.is_some() { 4 } else { 0 }
+    };
+    per_mat(gu_layout) + per_mat(dn_layout)
+}
+
+/// Allocates a device staging [`NativeExpertWeights`] sized for `cap` experts
+/// matching `src_layout`.
+pub(super) fn alloc_native_staging(
+    cuda: &Cuda,
+    src_layout: &NativeExpertLayout,
+    cap: usize,
+) -> Result<NativeExpertWeights, CudaError> {
+    const OP: &str = "alloc_native_staging";
+    if cap == 0 || src_layout.rows == 0 || src_layout.cols == 0 {
+        return Err(CudaError::invalid(OP, "empty native staging shape"));
+    }
+    let mut layout = *src_layout;
+    layout.experts = cap;
+    let codes_bytes = cap
+        .checked_mul(layout.rows * layout.packed_cols())
+        .ok_or_else(|| CudaError::invalid(OP, "codes size overflows usize"))?;
+    let scales_bytes = cap
+        .checked_mul(layout.rows * layout.scale_cols())
+        .ok_or_else(|| CudaError::invalid(OP, "scales size overflows usize"))?;
+    layout.codes_off = 0;
+    layout.codes_len = codes_bytes as u64;
+    layout.scales_off = layout.codes_len;
+    layout.scales_len = scales_bytes as u64;
+    let factors_dev = if layout.factors_off.is_some() {
+        layout.factors_len = (cap * 4) as u64;
+        layout.factors_off = Some(layout.scales_off + layout.scales_len);
+        Some(cuda.alloc_f32(cap)?)
+    } else {
+        layout.factors_len = 0;
+        None
+    };
+    layout.total_bytes = layout.codes_len + layout.scales_len + layout.factors_len;
+    Ok(NativeExpertWeights {
+        codes: cuda.alloc_u8(codes_bytes)?,
+        scales: cuda.alloc_u8(scales_bytes)?,
+        factors: Vec::new(),
+        factors_dev,
+        layout,
+    })
+}
+
+impl NativeExpertWeights {
+    /// Copies codes, scales, and optional per-expert factors for `expert_ids`
+    /// from host `mat` into slots `0..expert_ids.len()` of this staging buffer.
+    pub(super) fn stage_from_mat(
+        &self,
+        cuda: &Cuda,
+        mat: &NativeExpertMat,
+        expert_ids: &[usize],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "NativeExpertWeights::stage_from_mat";
+        if expert_ids.len() > self.experts() {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "staging {} experts exceeds capacity {}",
+                    expert_ids.len(),
+                    self.experts()
+                ),
+            ));
+        }
+        let src = &mat.layout;
+        if src.format != self.layout.format
+            || src.rows != self.layout.rows
+            || src.cols != self.layout.cols
+            || src.factors_off.is_some() != self.factors_dev.is_some()
+        {
+            return Err(CudaError::invalid(
+                OP,
+                "source NativeExpertMat layout does not match staging buffer",
+            ));
+        }
+        let raw = mat.raw();
+        let codes_per = self.codes_per_expert();
+        let scales_per = self.scales_per_expert();
+        let codes_base = usize::try_from(src.codes_off)
+            .map_err(|_| CudaError::invalid(OP, "codes_off overflows usize"))?;
+        let scales_base = usize::try_from(src.scales_off)
+            .map_err(|_| CudaError::invalid(OP, "scales_off overflows usize"))?;
+        let factors_base = match src.factors_off {
+            Some(off) => Some(
+                usize::try_from(off)
+                    .map_err(|_| CudaError::invalid(OP, "factors_off overflows usize"))?,
+            ),
+            None => None,
+        };
+        for (slot, &expert) in expert_ids.iter().enumerate() {
+            if expert >= src.experts {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("expert {expert} outside {}", src.experts),
+                ));
+            }
+            let c_src = codes_base + expert * codes_per;
+            let c_bytes = raw
+                .get(c_src..c_src + codes_per)
+                .ok_or_else(|| CudaError::invalid(OP, "expert codes outside payload"))?;
+            self.codes
+                .upload_bytes_at(cuda, slot * codes_per, c_bytes)?;
+
+            let s_src = scales_base + expert * scales_per;
+            let s_bytes = raw
+                .get(s_src..s_src + scales_per)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scales outside payload"))?;
+            self.scales
+                .upload_bytes_at(cuda, slot * scales_per, s_bytes)?;
+
+            if let (Some(f_base), Some(f_dev)) = (factors_base, &self.factors_dev) {
+                let f_src = f_base + expert * 4;
+                let f_bytes = raw
+                    .get(f_src..f_src + 4)
+                    .ok_or_else(|| CudaError::invalid(OP, "expert factor outside payload"))?;
+                f_dev.upload_bytes_at(cuda, slot, f_bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bounded device staging bank for host-resident native (`NVFP4` / `MXFP8`)
+/// stacked MoE experts.
+///
+/// Single-token decode stages active experts in chunks of up to `cap` using
+/// `routed_gate_up_act` and `routed_down_accum`. Prefill streams unique active
+/// experts in waves fitting within [`DEFAULT_NATIVE_STAGE_BYTES`].
+pub struct NativeExpertStage {
+    pub(super) gate_up: NativeExpertWeights,
+    pub(super) down: NativeExpertWeights,
+    cap: usize,
+    decode_indices: Option<DeviceBuffer>,
+    decode_weights: Option<DeviceBuffer>,
+    decode_act: Option<DeviceBuffer>,
+}
+
+impl NativeExpertStage {
+    /// Allocates a staging bank for `cap` experts matching `gu_layout` and
+    /// `dn_layout`.
+    pub fn new(
+        cuda: &Cuda,
+        gu_layout: &NativeExpertLayout,
+        dn_layout: &NativeExpertLayout,
+        cap: usize,
+    ) -> Result<Self, CudaError> {
+        let gate_up = alloc_native_staging(cuda, gu_layout, cap)?;
+        let down = alloc_native_staging(cuda, dn_layout, cap)?;
+        Ok(Self {
+            gate_up,
+            down,
+            cap,
+            decode_indices: None,
+            decode_weights: None,
+            decode_act: None,
+        })
+    }
+
+    /// Maximum experts staged simultaneously in one wave.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// True when this staging bank matches the shape and format of both
+    /// matrices and holds at least `min_cap` experts.
+    pub fn matches(
+        &self,
+        gu_layout: &NativeExpertLayout,
+        dn_layout: &NativeExpertLayout,
+        min_cap: usize,
+    ) -> bool {
+        let same = |a: &NativeExpertLayout, b: &NativeExpertLayout| {
+            a.format == b.format
+                && a.rows == b.rows
+                && a.cols == b.cols
+                && a.factors_off.is_some() == b.factors_off.is_some()
+        };
+        self.cap >= min_cap
+            && same(&self.gate_up.layout, gu_layout)
+            && same(&self.down.layout, dn_layout)
+    }
+
+    /// Resident device bytes held by the staging weights and any lazily
+    /// allocated decode scratch.
+    pub fn byte_len(&self) -> usize {
+        self.gate_up.byte_len()
+            + self.down.byte_len()
+            + self
+                .decode_indices
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self
+                .decode_weights
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.decode_act.as_ref().map_or(0, DeviceBuffer::byte_len)
+    }
+
+    /// Stages `expert_ids` from host `gu_mat` and `dn_mat` into slots
+    /// `0..expert_ids.len()` of this staging bank.
+    pub fn stage_experts(
+        &self,
+        cuda: &Cuda,
+        gu_mat: &NativeExpertMat,
+        dn_mat: &NativeExpertMat,
+        expert_ids: &[usize],
+    ) -> Result<(), CudaError> {
+        self.gate_up.stage_from_mat(cuda, gu_mat, expert_ids)?;
+        self.down.stage_from_mat(cuda, dn_mat, expert_ids)
+    }
+
+    /// Executes single-token cold routed experts on the device by staging
+    /// `expert_ids` in waves of up to `self.cap`, running fused
+    /// `routed_gate_up_act` and `routed_down_accum`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cold_decode(
+        &mut self,
+        cuda: &Cuda,
+        gu_mat: &NativeExpertMat,
+        dn_mat: &NativeExpertMat,
+        expert_ids: &[usize],
+        weights: &[f32],
+        x: &DeviceBuffer,
+        width: usize,
+        layout: TableGateUpLayout,
+        activation: RoutedActivation,
+        out: &mut DeviceBuffer,
+        accumulate: bool,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "NativeExpertStage::run_cold_decode";
+        if expert_ids.is_empty() {
+            return Ok(());
+        }
+        if expert_ids.len() != weights.len() {
+            return Err(CudaError::invalid(
+                OP,
+                "expert_ids and weights length mismatch",
+            ));
+        }
+        if self
+            .decode_indices
+            .as_ref()
+            .is_none_or(|b| b.len() < self.cap)
+        {
+            self.decode_indices = Some(cuda.alloc_i32(self.cap)?);
+        }
+        if self
+            .decode_weights
+            .as_ref()
+            .is_none_or(|b| b.len() < self.cap)
+        {
+            self.decode_weights = Some(cuda.alloc_f32(self.cap)?);
+        }
+        if self
+            .decode_act
+            .as_ref()
+            .is_none_or(|b| b.len() < self.cap * width)
+        {
+            self.decode_act = Some(cuda.alloc_f32(self.cap * width)?);
+        }
+        let mut local_ids_stack = [0i32; 64];
+        let mut local_ids_heap = Vec::new();
+        for (wave_idx, start) in (0..expert_ids.len()).step_by(self.cap).enumerate() {
+            let end = (start + self.cap).min(expert_ids.len());
+            let wave_ids = &expert_ids[start..end];
+            let wave_ws = &weights[start..end];
+            let wave_len = wave_ids.len();
+            self.stage_experts(cuda, gu_mat, dn_mat, wave_ids)?;
+            let d_indices = self
+                .decode_indices
+                .as_ref()
+                .expect("decode_indices allocated");
+            let d_weights = self
+                .decode_weights
+                .as_ref()
+                .expect("decode_weights allocated");
+            let d_act = self.decode_act.as_mut().expect("decode_act allocated");
+            let local_ids: &[i32] = if wave_len <= local_ids_stack.len() {
+                for (i, slot) in local_ids_stack[..wave_len].iter_mut().enumerate() {
+                    *slot = i as i32;
+                }
+                &local_ids_stack[..wave_len]
+            } else {
+                local_ids_heap.clear();
+                local_ids_heap.extend((0..wave_len).map(|i| i as i32));
+                &local_ids_heap
+            };
+            d_indices.upload_i32_prefix(cuda, local_ids)?;
+            d_weights.upload_f32_prefix_async(cuda, wave_ws)?;
+            self.gate_up.routed_gate_up_act(
+                cuda, d_indices, d_weights, 1, wave_len, x, width, layout, activation, d_act,
+            )?;
+            self.down.routed_down_accum(
+                cuda,
+                d_indices,
+                d_weights,
+                wave_len,
+                d_act,
+                width,
+                out,
+                accumulate || wave_idx > 0,
+            )?;
+        }
+        Ok(())
+    }
 }
