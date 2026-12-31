@@ -348,6 +348,45 @@ pub(super) fn planned_weight_bytes_and_footprint_inner(
     shared_on_device: &[bool],
     dense_ffn_on_device: Option<&[bool]>,
 ) -> Result<(usize, usize), DeviceError> {
+    let (total, seen) = collect_planned_weights(
+        instance,
+        resident_embedding,
+        resident_markov_w1,
+        resident_vision,
+        moe_on_device,
+        shared_on_device,
+        dense_ffn_on_device,
+    )?;
+    Ok((total, weight_seen_footprint(&seen, total)))
+}
+
+pub(super) fn planned_weight_slab_sizes(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
+) -> Result<Vec<usize>, DeviceError> {
+    let (_, seen) = collect_planned_weights(
+        instance,
+        false,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        dense_ffn_on_device,
+    )?;
+    Ok(super::resident::collect_slab_eligible_sizes(&seen))
+}
+
+fn collect_planned_weights(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    resident_vision: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
+) -> Result<(usize, WeightSeen), DeviceError> {
     let mut seen = WeightSeen::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
@@ -367,11 +406,18 @@ pub(super) fn planned_weight_bytes_and_footprint_inner(
             &mut seen,
             &mut total,
         )?;
-        return Ok((total, weight_seen_footprint(&seen, total)));
+        return Ok((total, seen));
     }
     if mistral5::is_mistral5_model(instance) {
-        mistral5::account_mistral5_weights(instance, moe_on_device, &mut seen, &mut total)?;
-        return Ok((total, weight_seen_footprint(&seen, total)));
+        mistral5::account_mistral5_weights(
+            instance,
+            moe_on_device,
+            shared_on_device,
+            dense_ffn_on_device,
+            &mut seen,
+            &mut total,
+        )?;
+        return Ok((total, seen));
     }
     for (index, layer) in instance.layers.iter().enumerate() {
         account_layer_weights(
@@ -408,7 +454,7 @@ pub(super) fn planned_weight_bytes_and_footprint_inner(
             &mut total,
         )?;
     }
-    Ok((total, weight_seen_footprint(&seen, total)))
+    Ok((total, seen))
 }
 
 pub(super) fn account_weight(
@@ -717,7 +763,8 @@ pub(super) fn planned_aux_bytes_full(
         return Ok((bytes, count));
     }
     if mistral5::is_mistral5_model(instance) {
-        let (m5_aux, m5_count) = mistral5::planned_mistral5_aux_bytes(instance, moe_on_device)?;
+        let (m5_aux, m5_count) =
+            mistral5::planned_mistral5_aux_bytes(instance, moe_on_device, shared_on_device)?;
         bytes = bytes
             .checked_add(m5_aux)
             .ok_or_else(|| shape("residency", "mistral5 auxiliary size overflows usize"))?;

@@ -18,6 +18,31 @@ fn require_at_least(
     Ok(())
 }
 
+/// Checked product of element counts. Plain `*` wraps on overflow in release
+/// builds, which would silently shrink a bounds check, so multi-factor shape
+/// products go through here.
+fn checked_product(op: &'static str, label: &str, a: usize, b: usize) -> Result<usize, CudaError> {
+    a.checked_mul(b)
+        .ok_or_else(|| CudaError::invalid(op, format!("{label} overflows usize: {a} * {b}")))
+}
+
+/// Bytes held by a DSA key cache covering `context` positions with `head_dim`
+/// values per position, stored as f32. One key per position is shared across
+/// all heads, matching the `k_cache` layout `dsa_score_select` validates.
+pub fn dsa_key_cache_bytes(context: usize, head_dim: usize) -> usize {
+    context
+        .saturating_mul(head_dim)
+        .saturating_mul(std::mem::size_of::<f32>())
+}
+
+/// Bytes held by the same DSA key cache with keys stored as f16, half the f32
+/// footprint. Saturating so footprint reporting never panics or wraps.
+pub fn dsa_f16_key_cache_bytes(context: usize, head_dim: usize) -> usize {
+    context
+        .saturating_mul(head_dim)
+        .saturating_mul(std::mem::size_of::<u16>())
+}
+
 /// Wide-residual read: `out[r, d] = sum_s sigmoid(read_logit[s]) * streams[r, s, d]`.
 pub fn wide_residual_read(
     cuda: &Cuda,
@@ -32,8 +57,14 @@ pub fn wide_residual_read(
     let nr = dim(OP, "n_rows", n_rows)?;
     let ns = dim(OP, "n_streams", n_streams)?;
     let h = dim(OP, "hidden", hidden)?;
+    let stream_rows = checked_product(OP, "n_rows * n_streams", n_rows, n_streams)?;
     require_at_least(OP, out, n_rows * hidden, "out")?;
-    require_at_least(OP, streams, n_rows * n_streams * hidden, "streams")?;
+    require_at_least(
+        OP,
+        streams,
+        checked_product(OP, "n_rows * n_streams * hidden", stream_rows, hidden)?,
+        "streams",
+    )?;
     require_at_least(OP, read_logit, n_streams, "read_logit")?;
     let out_ptr = out.f32_ptr(OP)?;
     let streams_ptr = streams.f32_const(OP)?;
@@ -72,7 +103,16 @@ pub fn wide_residual_write(
     let nr = dim(OP, "n_rows", n_rows)?;
     let ns = dim(OP, "n_streams", n_streams)?;
     let h = dim(OP, "hidden", hidden)?;
-    require_at_least(OP, streams, n_rows * n_streams * hidden, "streams")?;
+    let stream_rows = checked_product(OP, "n_rows * n_streams", n_rows, n_streams)?;
+    // The kernel narrows `idx / hidden` to a CUDA `int` to recover the row and
+    // stream slot, so the combined row-stream count must fit in an int.
+    let _ = dim(OP, "n_rows * n_streams", stream_rows)?;
+    require_at_least(
+        OP,
+        streams,
+        checked_product(OP, "n_rows * n_streams * hidden", stream_rows, hidden)?,
+        "streams",
+    )?;
     require_at_least(OP, update, n_rows * hidden, "update")?;
     require_at_least(OP, write_logit, n_streams, "write_logit")?;
     require_at_least(OP, retention_logit, n_streams, "retention_logit")?;
@@ -170,11 +210,37 @@ pub fn dsa_score_select(
     let h = dim(OP, "heads", heads)?;
     let hd = dim(OP, "head_dim", head_dim)?;
     let tk = dim(OP, "topk", topk)?;
-    let max_seq_len = start_pos + n_rows;
-    require_at_least(OP, packed_keys, n_rows * max_seq_len, "packed_keys")?;
+    let max_seq_len = start_pos.checked_add(n_rows).ok_or_else(|| {
+        CudaError::invalid(
+            OP,
+            format!("start_pos ({start_pos}) + n_rows ({n_rows}) overflows usize"),
+        )
+    })?;
+    // The launcher recomputes this sum in CUDA `int` arithmetic and adds a
+    // warp block of rounding slack for the score grid dim, so the total must
+    // fit in an int with that slack to spare.
+    if max_seq_len > i32::MAX as usize - 7 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("start_pos + n_rows = {max_seq_len} exceeds the CUDA int launch range"),
+        ));
+    }
+    let q_elems = checked_product(OP, "n_rows * heads", n_rows, heads)
+        .and_then(|nh| checked_product(OP, "n_rows * heads * head_dim", nh, head_dim))?;
+    require_at_least(
+        OP,
+        packed_keys,
+        checked_product(OP, "n_rows * (start_pos + n_rows)", n_rows, max_seq_len)?,
+        "packed_keys",
+    )?;
     require_at_least(OP, out_indices, n_rows * topk, "out_indices")?;
-    require_at_least(OP, q, n_rows * heads * head_dim, "q")?;
-    require_at_least(OP, k_cache, max_seq_len * head_dim, "k_cache")?;
+    require_at_least(OP, q, q_elems, "q")?;
+    require_at_least(
+        OP,
+        k_cache,
+        checked_product(OP, "(start_pos + n_rows) * head_dim", max_seq_len, head_dim)?,
+        "k_cache",
+    )?;
     require_at_least(OP, weights, n_rows * heads, "weights")?;
     let pk_ptr = packed_keys.u64_ptr(OP)?;
     let oi_ptr = out_indices.i32_ptr(OP)?;
@@ -239,8 +305,11 @@ pub fn gather_kv_fp4(
     let sks_ptr = src_k_scales.u8_const(OP)?;
     let sv_ptr = src_v.u8_const(OP)?;
     let svs_ptr = src_v_scales.u8_const(OP)?;
+    let idx_end = index_offset
+        .checked_add(count_rows)
+        .ok_or_else(|| CudaError::invalid(OP, "index_offset + count_rows overflows usize"))?;
     let idx_ptr = indices.i32_const_at(OP, index_offset)?;
-    require_at_least(OP, indices, index_offset + count_rows, "indices")?;
+    require_at_least(OP, indices, idx_end, "indices")?;
     // SAFETY: validated device buffers and index bounds on a live stream.
     check(
         unsafe {
@@ -281,6 +350,20 @@ pub fn mistral5_route_topk(
     let nr = dim(OP, "n_rows", n_rows)?;
     let ne = dim(OP, "num_experts", num_experts)?;
     let tk = dim(OP, "top_k", top_k)?;
+    // The kernel keeps the running selection in a 32-slot shared array and
+    // picks each slot from the num_experts logits, so both bounds are hard.
+    if top_k > 32 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("top_k = {top_k} exceeds the kernel limit of 32"),
+        ));
+    }
+    if top_k > num_experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("top_k = {top_k} exceeds num_experts = {num_experts}"),
+        ));
+    }
     require_at_least(OP, out_indices, n_rows * top_k, "out_indices")?;
     require_at_least(OP, out_weights, n_rows * top_k, "out_weights")?;
     require_at_least(OP, logits, n_rows * num_experts, "logits")?;

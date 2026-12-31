@@ -38,6 +38,7 @@ mod residual_timing;
 mod screen;
 mod sidecar_conv;
 mod sigma;
+pub mod slab;
 mod specache;
 mod streams;
 mod tc_encode;
@@ -210,6 +211,7 @@ pub struct Cuda {
     join_event: ffi::CudaEvent,
     event_pool: Option<Rc<EventPool>>,
     batch_scratch: RefCell<BatchCopyScratch>,
+    weight_slab: RefCell<Option<crate::slab::DeviceSlabPool>>,
     owns_handles: bool,
     /// Multiprocessors on the device, which sizes how widely a launch splits.
     sm_count: usize,
@@ -417,6 +419,7 @@ impl Cuda {
             join_event,
             event_pool: Some(EventPool::new()),
             batch_scratch: RefCell::new(BatchCopyScratch::default()),
+            weight_slab: RefCell::new(None),
             owns_handles: true,
             sm_count: usize::try_from(sms).unwrap_or(1).max(1),
             compute_cap: (major, minor),
@@ -450,6 +453,7 @@ impl Cuda {
             join_event: self.join_event,
             event_pool: None,
             batch_scratch: RefCell::new(BatchCopyScratch::default()),
+            weight_slab: RefCell::new(None),
             owns_handles: false,
             sm_count: self.sm_count,
             compute_cap: self.compute_cap,
@@ -524,7 +528,46 @@ impl Cuda {
             pointer,
             len,
             dtype,
+            slab_owner: None,
         })
+    }
+
+    /// Installs a pre-reserved weight slab pool for the upcoming model upload so
+    /// mid-sized weight buffers share 64 MiB slabs instead of wasting 2 MiB
+    /// `cudaMalloc` granules individually.
+    pub(crate) fn begin_weight_slab_for(&self, sizes: &[usize]) -> Result<(), CudaError> {
+        if sizes.len() < 2 {
+            return Ok(());
+        }
+        let mut pool = crate::slab::DeviceSlabPool::new();
+        pool.reserve(self, sizes)?;
+        *self.weight_slab.borrow_mut() = Some(pool);
+        Ok(())
+    }
+
+    /// Releases the pool handle after model upload; uploaded weight buffers keep
+    /// their own `Rc` references to the backing slabs until dropped.
+    pub(crate) fn end_weight_slab(&self) {
+        *self.weight_slab.borrow_mut() = None;
+    }
+
+    /// Allocates a weight buffer from the active slab pool when it would
+    /// otherwise incur 2 MiB allocator granule waste; falls back to direct
+    /// `cudaMalloc` otherwise.
+    pub(crate) fn alloc_weight_typed(
+        &self,
+        dtype: DType,
+        len: usize,
+    ) -> Result<DeviceBuffer, CudaError> {
+        let bytes = len
+            .checked_mul(dtype.size())
+            .ok_or_else(|| CudaError::invalid("cudaMalloc", "allocation size overflows usize"))?;
+        if crate::slab::slab_eligible_bytes(bytes)
+            && let Some(pool) = self.weight_slab.borrow_mut().as_mut()
+        {
+            return pool.alloc_typed(self, dtype, len);
+        }
+        self.alloc_typed(dtype, len)
     }
 
     /// Allocates `len` `f32` elements.
@@ -811,6 +854,7 @@ pub struct DeviceBuffer {
     pointer: *mut c_void,
     len: usize,
     dtype: DType,
+    slab_owner: Option<Rc<DeviceBuffer>>,
 }
 
 impl DeviceBuffer {
@@ -867,7 +911,50 @@ impl DeviceBuffer {
             pointer,
             len,
             dtype: self.dtype,
+            slab_owner: None,
         }))
+    }
+
+    /// Creates a typed `DeviceBuffer` backed by a sub-range of a shared `U8`
+    /// VRAM slab. Dropping the returned buffer releases its `Rc` to `owner`
+    /// instead of calling `cudaFree`.
+    pub(crate) fn from_slab_slice(
+        owner: &Rc<DeviceBuffer>,
+        byte_offset: usize,
+        len: usize,
+        dtype: DType,
+    ) -> Result<Self, CudaError> {
+        const OP: &str = "DeviceBuffer::from_slab_slice";
+        if len == 0 {
+            return Err(CudaError::invalid(
+                OP,
+                "allocation length must be greater than zero",
+            ));
+        }
+        let bytes = len
+            .checked_mul(dtype.size())
+            .ok_or_else(|| CudaError::invalid(OP, "slice size overflows usize"))?;
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::invalid(OP, "slice offset overflows usize"))?;
+        if end > owner.byte_len() {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "slice {byte_offset}..{end} out of bounds for slab of {} bytes",
+                    owner.byte_len()
+                ),
+            ));
+        }
+        // SAFETY: `end <= owner.byte_len()` keeps `pointer` strictly within the
+        // live CUDA allocation owned by `owner`, and `slab_owner` keeps it alive.
+        let pointer = unsafe { owner.pointer.cast::<u8>().add(byte_offset).cast() };
+        Ok(Self {
+            pointer,
+            len,
+            dtype,
+            slab_owner: Some(Rc::clone(owner)),
+        })
     }
 
     /// Copies `data` into the buffer and waits for the transfer.
@@ -1976,7 +2063,7 @@ impl fmt::Debug for DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.pointer.is_null() {
+        if self.slab_owner.is_none() && !self.pointer.is_null() {
             // SAFETY: the pointer came from cudaMalloc and is freed once here.
             unsafe {
                 ffi::cudaFree(self.pointer);
@@ -2551,6 +2638,7 @@ mod tests {
             pointer: std::ptr::null_mut(),
             len: 2,
             dtype: DType::F16,
+            slab_owner: None,
         };
 
         let error = require("validate", &buffer, 3, "weights").unwrap_err();

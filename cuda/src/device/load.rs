@@ -385,12 +385,33 @@ impl DeviceModel {
         } else {
             floor_kv
         };
-        if fixed.saturating_add(floor_min_need) > budget {
-            let early_weights = planned_weights.saturating_add(if options.vram_budget.is_some() {
-                0
+        // An explicit budget caps exact bytes, so a footprint-only gate there
+        // would reject a run the upload can still satisfy.
+        let footprint_refused = if options.vram_budget.is_none() {
+            let fixed_fp = planned_matrices_footprint
+                .saturating_add(aux_bytes)
+                .saturating_add(scratch_bytes);
+            let floor_min_fp = if options.fit_context.is_some() {
+                floor_kv_footprint.saturating_add(FIT_HEADROOM)
             } else {
-                blas_bytes
-            });
+                floor_kv_footprint
+            };
+            fixed_fp.saturating_add(floor_min_fp) > budget
+        } else {
+            false
+        };
+        if fixed.saturating_add(floor_min_need) > budget || footprint_refused {
+            let early_weights = if footprint_refused {
+                planned_matrices_footprint
+                    .saturating_add(aux_bytes)
+                    .saturating_add(blas_bytes)
+            } else {
+                planned_weights.saturating_add(if options.vram_budget.is_some() {
+                    0
+                } else {
+                    blas_bytes
+                })
+            };
             return Err(refuse(reported_budget, early_weights, None));
         }
         let mut dims = dims_of(&instance)?;
@@ -398,6 +419,15 @@ impl DeviceModel {
         // Mandatory weights and context-independent state go up first so that
         // optional large tables (untied token embeddings, vision tower, MTP
         // Markov table) and the KV cache are sized from the VRAM really left.
+        // Pre-reserve 64 MiB slabs for mid-sized weight buffers so they share
+        // allocations instead of wasting 2 MiB `cudaMalloc` granules each.
+        let slab_sizes = planned_weight_slab_sizes(
+            &instance,
+            &moe_on_device,
+            &shared_on_device,
+            Some(&dense_ffn_on_device),
+        )?;
+        cuda.begin_weight_slab_for(&slab_sizes)?;
         let mut cache: WeightCache = HashMap::new();
         let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
         let output = upload_weight(&cuda, &instance.output, &mut cache)?;
@@ -504,6 +534,8 @@ impl DeviceModel {
                 &cuda,
                 &instance,
                 &moe_on_device,
+                &shared_on_device,
+                &dense_ffn_on_device,
                 &mut cache,
             )?)
         } else {
@@ -521,6 +553,7 @@ impl DeviceModel {
             )?),
             _ => None,
         };
+        cuda.end_weight_slab();
 
         // Decide optional device placements (untied token embeddings, MTP
         // Markov table, vision tower) against both the plan and live post-core
@@ -1135,8 +1168,9 @@ impl DeviceModel {
             host_dense_ffn_layers = host;
             host_weight_bytes = bytes;
         } else if let Some(m5) = mistral5_state.as_deref() {
-            let (dense, dev_moe, host_moe, host_bytes) = m5.ffn_residency_stats();
-            device_dense_ffn_layers = dense;
+            let (dev_dense, host_dense, dev_moe, host_moe, host_bytes) = m5.ffn_residency_stats();
+            device_dense_ffn_layers = dev_dense;
+            host_dense_ffn_layers = host_dense;
             device_expert_layers = dev_moe;
             host_expert_layers = host_moe;
             host_weight_bytes = host_bytes;

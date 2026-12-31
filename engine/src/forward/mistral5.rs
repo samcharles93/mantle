@@ -101,18 +101,34 @@ pub(crate) fn is_mistral5_instance(instance: &Instance) -> bool {
     instance.config.mistral5.is_some()
 }
 
-/// Clamped squared-ReLU: `max(0, s * tanh(x / s))^2` (or `max(0, x)^2` when `s <= 0`).
-#[inline]
-pub(crate) fn clamped_relu2_val(x: f32, clamp_scale: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let clamped = if clamp_scale > 0.0 {
-        clamp_scale * (x / clamp_scale).tanh()
+/// Applies clamped squared-ReLU `max(0, s * tanh(x / s))^2` (or `max(0, x)^2`
+/// when `s <= 0`) over a buffer in place.
+///
+/// Skips `tanh` for non-positive inputs (exact zero) and saturates to
+/// `s * s` once `x >= 10 * s`, where `tanh(x / s)` is 1.0 in f32 to 0 ULP.
+/// `inv_scale` is hoisted out of the loop to avoid a per-element division.
+pub fn clamped_relu2_in_place(xs: &mut [f32], clamp_scale: f32) {
+    if clamp_scale > 0.0 {
+        let inv_scale = 1.0 / clamp_scale;
+        let sat = clamp_scale * clamp_scale;
+        let cutoff = 10.0 * clamp_scale;
+        for v in xs.iter_mut() {
+            let x = *v;
+            *v = if x <= 0.0 {
+                0.0
+            } else if x >= cutoff {
+                sat
+            } else {
+                let t = (x * inv_scale).tanh() * clamp_scale;
+                t * t
+            };
+        }
     } else {
-        x
-    };
-    clamped * clamped
+        for v in xs.iter_mut() {
+            let t = if *v > 0.0 { *v } else { 0.0 };
+            *v = t * t;
+        }
+    }
 }
 
 /// Standard LayerNorm `(x - mean) / sqrt(var + eps) * weight + bias`.
@@ -754,9 +770,7 @@ fn run_mistral5_layer<T: TraceSink + ?Sized>(
                 &mut scratch.quant_q16,
                 &mut scratch.quant_scales,
             )?;
-            for v in &mut scratch.ffn_up[..inter] {
-                *v = clamped_relu2_val(*v, clamp_scale);
-            }
+            clamped_relu2_in_place(&mut scratch.ffn_up[..inter], clamp_scale);
             matvec(
                 &mut scratch.norm2[..hidden],
                 w2,
@@ -1239,9 +1253,7 @@ fn run_latent_shortcut_moe(
                     &mut scratch.quant_q16,
                     &mut scratch.quant_scales,
                 )?;
-                for v in &mut scratch.mistral5.expert_act[..eh] {
-                    *v = clamped_relu2_val(*v, clamp_scale);
-                }
+                clamped_relu2_in_place(&mut scratch.mistral5.expert_act[..eh], clamp_scale);
                 crate::taps::record_stacked(
                     &stacked.w2_name,
                     expert,
@@ -1297,9 +1309,7 @@ fn run_latent_shortcut_moe(
             &mut scratch.quant_q16,
             &mut scratch.quant_scales,
         )?;
-        for v in &mut scratch.ffn_up[..sh] {
-            *v = clamped_relu2_val(*v, clamp_scale);
-        }
+        clamped_relu2_in_place(&mut scratch.ffn_up[..sh], clamp_scale);
         matvec(
             &mut scratch.norm2[..hidden],
             &shared.w2,
@@ -1422,9 +1432,7 @@ fn run_mistral5_experts_inner(
                     quant_q16,
                     quant_scales,
                 )?;
-                for v in &mut expert_act[..eh] {
-                    *v = clamped_relu2_val(*v, clamp_scale);
-                }
+                clamped_relu2_in_place(&mut expert_act[..eh], clamp_scale);
                 matvec(
                     &mut latent_expert[..latent],
                     &expert.w2,
@@ -1447,9 +1455,7 @@ fn run_mistral5_experts_inner(
                     quant_q16,
                     quant_scales,
                 )?;
-                for v in &mut expert_act[..eh] {
-                    *v = clamped_relu2_val(*v, clamp_scale);
-                }
+                clamped_relu2_in_place(&mut expert_act[..eh], clamp_scale);
                 if record_taps {
                     crate::taps::record_stacked(&stacked.w2_name, expert_id, &expert_act[..eh]);
                 }
@@ -1467,6 +1473,79 @@ fn run_mistral5_experts_inner(
         for (acc, &v) in latent_acc.iter_mut().zip(&latent_expert[..latent]) {
             *acc += weight * v;
         }
+    }
+    Ok(())
+}
+
+/// Evaluates a host-resident Mistral 5 dense clamped-ReLU2 FFN (`w1 -> relu2 -> w2`)
+/// for a single token. Used by CUDA host-offloaded dense FFN layers.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mistral5_host_dense_ffn(
+    w1: &crate::runtime::Weight,
+    w2: &crate::runtime::Weight,
+    input: &[f32],
+    out: &mut [f32],
+    act: &mut [f32],
+    clamp_scale: f32,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let inter = w1.rows();
+    let hidden = w1.cols();
+    matvec(
+        &mut act[..inter],
+        w1,
+        &input[..hidden],
+        quant_q16,
+        quant_scales,
+    )?;
+    clamped_relu2_in_place(&mut act[..inter], clamp_scale);
+    matvec(
+        &mut out[..hidden],
+        w2,
+        &act[..inter],
+        quant_q16,
+        quant_scales,
+    )?;
+    Ok(())
+}
+
+/// Evaluates a host-resident Mistral 5 MoE shared expert (RMSNorm + `w1 -> relu2 -> w2`)
+/// and accumulates into `out`. Used by CUDA host-offloaded shared experts.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mistral5_host_shared_ffn(
+    ffn_norm: &[f32],
+    w1: &crate::runtime::Weight,
+    w2: &crate::runtime::Weight,
+    input: &[f32],
+    out: &mut [f32],
+    act: &mut [f32],
+    norm_tmp: &mut [f32],
+    rms_eps: f32,
+    clamp_scale: f32,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let width = w1.rows();
+    let hidden = ffn_norm.len();
+    rms_norm(&mut norm_tmp[..hidden], &input[..hidden], ffn_norm, rms_eps);
+    matvec(
+        &mut act[..width],
+        w1,
+        &norm_tmp[..hidden],
+        quant_q16,
+        quant_scales,
+    )?;
+    clamped_relu2_in_place(&mut act[..width], clamp_scale);
+    matvec(
+        &mut norm_tmp[..hidden],
+        w2,
+        &act[..width],
+        quant_q16,
+        quant_scales,
+    )?;
+    for (dst, &v) in out[..hidden].iter_mut().zip(&norm_tmp[..hidden]) {
+        *dst += v;
     }
     Ok(())
 }

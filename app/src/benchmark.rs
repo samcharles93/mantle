@@ -448,17 +448,24 @@ fn vram_line(vram: &VramReport) -> String {
         || vram.host_expert_layers > 0
         || vram.host_dense_ffn_layers > 0
     {
-        if total_moe > 0 {
+        if vram.host_expert_layers > 0 && vram.host_dense_ffn_layers > 0 {
             format!(
-                "; host experts {} ({}/{total_moe} MoE)",
+                "; host {} (experts {}/{total_moe} MoE, FFN {}/{total_dense} layers)",
                 bytes(vram.host_weight_bytes),
                 vram.host_expert_layers,
+                vram.host_dense_ffn_layers,
             )
         } else if vram.host_dense_ffn_layers > 0 {
             format!(
                 "; host FFN {} ({}/{total_dense} layers)",
                 bytes(vram.host_weight_bytes),
                 vram.host_dense_ffn_layers,
+            )
+        } else if total_moe > 0 {
+            format!(
+                "; host experts {} ({}/{total_moe} MoE)",
+                bytes(vram.host_weight_bytes),
+                vram.host_expert_layers,
             )
         } else {
             format!("; host experts {}", bytes(vram.host_weight_bytes))
@@ -2088,6 +2095,68 @@ mod tests {
         assert_eq!(
             vram_line(&host_routed),
             "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host experts 19GiB (24/24 MoE))"
+        );
+    }
+
+    #[test]
+    fn vram_line_formats_hybrid_moe_and_dense_host_offload() {
+        let gib = 1024 * 1024 * 1024;
+        let mib = 1024 * 1024;
+        let resident = VramReport {
+            used_bytes: 5 * gib,
+            total_bytes: 12 * gib,
+            weight_bytes: 4 * gib,
+            kv_bytes: 256 * mib,
+            scratch_bytes: 128 * mib,
+            host_weight_bytes: 0,
+            device_expert_layers: 0,
+            host_expert_layers: 0,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 0,
+        };
+
+        // Hybrid model (e.g. NemoChonk-Nano-95B): MoE experts and dense
+        // FFNs both split across device and host.
+        let hybrid = VramReport {
+            host_weight_bytes: 4915 * mib,
+            device_expert_layers: 16,
+            host_expert_layers: 8,
+            device_dense_ffn_layers: 1,
+            host_dense_ffn_layers: 2,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&hybrid),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, 16/24 MoE on device, KV 256MiB, scratch 128MiB; host 4.8GiB (experts 8/24 MoE, FFN 2/3 layers))"
+        );
+
+        // All experts and all dense FFNs offloaded to host.
+        let fully_offloaded = VramReport {
+            host_weight_bytes: 19 * gib,
+            device_expert_layers: 0,
+            host_expert_layers: 24,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 3,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&fully_offloaded),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host 19GiB (experts 24/24 MoE, FFN 3/3 layers))"
+        );
+
+        // Dense FFNs offloaded while MoE stays on device: must not claim
+        // "0/N MoE" on host.
+        let dense_only_host = VramReport {
+            host_weight_bytes: 2 * gib,
+            device_expert_layers: 24,
+            host_expert_layers: 0,
+            device_dense_ffn_layers: 1,
+            host_dense_ffn_layers: 2,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&dense_only_host),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, 24/24 MoE on device, KV 256MiB, scratch 128MiB; host FFN 2GiB (2/3 layers))"
         );
     }
 

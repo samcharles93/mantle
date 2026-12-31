@@ -1381,10 +1381,14 @@ pub(super) fn plan_dense_ffn_residency(
     let n = instance.layers.len();
     let all_device = vec![true; n];
     let is_latent_loop = latent_loop::is_latent_loop_model(instance);
-    if mistral5::is_mistral5_model(instance) {
-        return Ok(all_device);
-    }
-    let has_dense = if is_latent_loop {
+    let is_mistral5 = mistral5::is_mistral5_model(instance);
+    let has_dense = if is_mistral5 {
+        instance.layers.iter().any(|l| {
+            l.mistral5.as_deref().is_some_and(|m5| {
+                matches!(m5.ffn, mantle_engine::runtime::Mistral5Ffn::Dense { .. })
+            })
+        })
+    } else if is_latent_loop {
         instance.layers.iter().any(|l| l.attn_type == "mlp")
     } else {
         instance.layers.iter().any(|l| l.moe.is_none())
@@ -1508,26 +1512,41 @@ pub(super) fn plan_dense_ffn_residency(
                 running = running.saturating_add(ffn_bytes);
             }
         }
-        return Ok(dense_on_device);
-    }
-    for (index, layer) in instance.layers.iter().enumerate() {
-        if layer.moe.is_some() {
-            continue;
+    } else if is_mistral5 {
+        for (index, layer) in instance.layers.iter().enumerate() {
+            if !layer.mistral5.as_deref().is_some_and(|m5| {
+                matches!(m5.ffn, mantle_engine::runtime::Mistral5Ffn::Dense { .. })
+            }) {
+                continue;
+            }
+            let (exact, footprint) =
+                mistral5::mistral5_dense_ffn_weight_bytes_and_footprint(layer, index)?;
+            let ffn_cost = if custom_budget { exact } else { footprint };
+            if running.saturating_add(ffn_cost).saturating_add(kv_reserve) <= budget {
+                dense_on_device[index] = true;
+                running = running.saturating_add(ffn_cost);
+            }
         }
-        let (up, gate, down) = dense_ffn_weights(layer, index)?;
-        let mut seen = WeightSeen::new();
-        let mut ffn_bytes = 0usize;
-        account_weight(up, &mut seen, &mut ffn_bytes)?;
-        account_weight(gate, &mut seen, &mut ffn_bytes)?;
-        account_weight(down, &mut seen, &mut ffn_bytes)?;
-        let ffn_cost = if custom_budget {
-            ffn_bytes
-        } else {
-            weight_seen_footprint(&seen, ffn_bytes)
-        };
-        if running.saturating_add(ffn_cost).saturating_add(kv_reserve) <= budget {
-            dense_on_device[index] = true;
-            running = running.saturating_add(ffn_cost);
+    } else {
+        for (index, layer) in instance.layers.iter().enumerate() {
+            if layer.moe.is_some() {
+                continue;
+            }
+            let (up, gate, down) = dense_ffn_weights(layer, index)?;
+            let mut seen = WeightSeen::new();
+            let mut ffn_bytes = 0usize;
+            account_weight(up, &mut seen, &mut ffn_bytes)?;
+            account_weight(gate, &mut seen, &mut ffn_bytes)?;
+            account_weight(down, &mut seen, &mut ffn_bytes)?;
+            let ffn_cost = if custom_budget {
+                ffn_bytes
+            } else {
+                weight_seen_footprint(&seen, ffn_bytes)
+            };
+            if running.saturating_add(ffn_cost).saturating_add(kv_reserve) <= budget {
+                dense_on_device[index] = true;
+                running = running.saturating_add(ffn_cost);
+            }
         }
     }
     Ok(dense_on_device)

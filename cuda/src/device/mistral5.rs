@@ -143,7 +143,48 @@ pub(super) fn planned_mistral5_experts_footprint(
     }
 }
 
-/// Plans per-layer MoE expert residency for Mistral 5 models.
+fn planned_mistral5_shared_bytes(
+    w1: &mantle_engine::runtime::Weight,
+    w2: &mantle_engine::runtime::Weight,
+    hidden: usize,
+    custom_budget: bool,
+) -> Result<usize, DeviceError> {
+    let mut seen = WeightSeen::new();
+    let mut total = 0usize;
+    account_weight(w1, &mut seen, &mut total)?;
+    account_weight(w2, &mut seen, &mut total)?;
+    let weight_bytes = if custom_budget {
+        total
+    } else {
+        weight_seen_footprint(&seen, total)
+    };
+    let norm_bytes = hidden
+        .checked_mul(4)
+        .ok_or_else(|| shape("mistral5 shared", "overflow"))?;
+    weight_bytes
+        .checked_add(norm_bytes)
+        .ok_or_else(|| shape("mistral5 shared", "overflow"))
+}
+
+/// Exact weight bytes and granule-rounded VRAM footprint for a Mistral 5 dense FFN layer.
+pub(super) fn mistral5_dense_ffn_weight_bytes_and_footprint(
+    layer: &Layer,
+    index: usize,
+) -> Result<(usize, usize), DeviceError> {
+    let m5 = mistral5_layer(layer, index)?;
+    match &m5.ffn {
+        Mistral5Ffn::Dense { w1, w2, .. } => {
+            let mut seen = WeightSeen::new();
+            let mut total = 0usize;
+            account_weight(w1, &mut seen, &mut total)?;
+            account_weight(w2, &mut seen, &mut total)?;
+            Ok((total, weight_seen_footprint(&seen, total)))
+        }
+        _ => Ok((0, 0)),
+    }
+}
+
+/// Plans per-layer MoE routed-expert and shared-expert residency for Mistral 5 models.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_mistral5_moe_residency(
     instance: &Instance,
@@ -157,36 +198,41 @@ pub(super) fn plan_mistral5_moe_residency(
     requested: usize,
 ) -> Result<super::placement::LayerResidency, DeviceError> {
     let n = instance.layers.len();
+    let hidden = instance.config.embedding_length;
     let is_moe = |index: usize| {
         mistral5_layer(&instance.layers[index], index)
             .is_ok_and(|m5| matches!(m5.ffn, Mistral5Ffn::Moe { .. }))
     };
+    let has_shared = |index: usize| {
+        mistral5_layer(&instance.layers[index], index)
+            .is_ok_and(|m5| matches!(&m5.ffn, Mistral5Ffn::Moe { moe, .. } if moe.shared.is_some()))
+    };
     match placement {
         MoePlacement::DeviceOnly => {
             let moe_on_device = (0..n).map(is_moe).collect();
-            Ok((moe_on_device, vec![false; n], vec![false; n], vec![0; n]))
+            let shared_on_device = (0..n).map(has_shared).collect();
+            Ok((moe_on_device, shared_on_device, vec![false; n], vec![0; n]))
         }
-        MoePlacement::HostOnly => Ok((vec![false; n], vec![false; n], vec![false; n], vec![0; n])),
-        MoePlacement::Auto => {
+        MoePlacement::HostOnly | MoePlacement::Auto => {
             let mut moe_on_device = vec![false; n];
-            let no_shared = vec![false; n];
+            let mut shared_on_device = vec![false; n];
             let base_matrices = if custom_budget {
                 super::budget::planned_weight_bytes_with(
                     instance,
                     false,
                     &moe_on_device,
-                    &no_shared,
+                    &shared_on_device,
                 )?
             } else {
                 super::budget::planned_weight_footprint_with(
                     instance,
                     false,
                     &moe_on_device,
-                    &no_shared,
+                    &shared_on_device,
                 )?
             };
             let (base_aux, _) =
-                super::budget::planned_aux_bytes(instance, &moe_on_device, &no_shared, 1)?;
+                super::budget::planned_aux_bytes(instance, &moe_on_device, &shared_on_device, 1)?;
             let kv_reserve = super::placement::moe_kv_reserve(
                 instance,
                 kv_type,
@@ -206,16 +252,53 @@ pub(super) fn plan_mistral5_moe_residency(
                 let Mistral5Ffn::Moe { moe, .. } = &m5.ffn else {
                     continue;
                 };
-                if !supports_device_latent_experts(moe) {
+                let Some(sh) = &moe.shared else {
+                    continue;
+                };
+                if require_device_weight(&sh.w1, "").is_err()
+                    || require_device_weight(&sh.w2, "").is_err()
+                {
                     continue;
                 }
-                let fp = planned_mistral5_experts_footprint(moe, custom_budget)?;
-                if running.saturating_add(fp) <= budget {
-                    moe_on_device[index] = true;
-                    running = running.saturating_add(fp);
+                let sh_fp = planned_mistral5_shared_bytes(&sh.w1, &sh.w2, hidden, custom_budget)?;
+                if running.saturating_add(sh_fp) <= budget {
+                    shared_on_device[index] = true;
+                    running = running.saturating_add(sh_fp);
                 }
             }
-            Ok((moe_on_device, vec![false; n], vec![false; n], vec![0; n]))
+            if placement == MoePlacement::Auto {
+                for (index, layer) in instance.layers.iter().enumerate() {
+                    let m5 = mistral5_layer(layer, index)?;
+                    let Mistral5Ffn::Moe { moe, .. } = &m5.ffn else {
+                        continue;
+                    };
+                    if !supports_device_latent_experts(moe) {
+                        continue;
+                    }
+                    let extra_shared = if let Some(sh) = &moe.shared
+                        && !shared_on_device[index]
+                    {
+                        if require_device_weight(&sh.w1, "").is_err()
+                            || require_device_weight(&sh.w2, "").is_err()
+                        {
+                            continue;
+                        }
+                        planned_mistral5_shared_bytes(&sh.w1, &sh.w2, hidden, custom_budget)?
+                    } else {
+                        0
+                    };
+                    let fp = planned_mistral5_experts_footprint(moe, custom_budget)?;
+                    let needed = fp.saturating_add(extra_shared);
+                    if running.saturating_add(needed) <= budget {
+                        moe_on_device[index] = true;
+                        if moe.shared.is_some() {
+                            shared_on_device[index] = true;
+                        }
+                        running = running.saturating_add(needed);
+                    }
+                }
+            }
+            Ok((moe_on_device, shared_on_device, vec![false; n], vec![0; n]))
         }
     }
 }
@@ -349,8 +432,10 @@ pub(super) fn validate_mistral5(
                 }
                 check_weight_shape(w1, hidden, inter, "ffn.w1")?;
                 check_weight_shape(w2, inter, hidden, "ffn.w2")?;
-                require_device_weight(w1, &format!("layer {index} ffn.w1"))?;
-                require_device_weight(w2, &format!("layer {index} ffn.w2"))?;
+                if placement == MoePlacement::DeviceOnly {
+                    require_device_weight(w1, &format!("layer {index} ffn.w1"))?;
+                    require_device_weight(w2, &format!("layer {index} ffn.w2"))?;
+                }
             }
             Mistral5Ffn::Moe {
                 ffn_conn,
@@ -430,8 +515,10 @@ pub(super) fn validate_mistral5(
                     let sh_w = sh.w1.rows();
                     check_weight_shape(&sh.w1, hidden, sh_w, "moe.shared.w1")?;
                     check_weight_shape(&sh.w2, sh_w, hidden, "moe.shared.w2")?;
-                    require_device_weight(&sh.w1, &format!("layer {index} shared.w1"))?;
-                    require_device_weight(&sh.w2, &format!("layer {index} shared.w2"))?;
+                    if placement == MoePlacement::DeviceOnly {
+                        require_device_weight(&sh.w1, &format!("layer {index} shared.w1"))?;
+                        require_device_weight(&sh.w2, &format!("layer {index} shared.w2"))?;
+                    }
                 }
             }
         }
@@ -576,6 +663,8 @@ pub(super) fn dims_of_mistral5(instance: &Instance) -> Result<Dims, DeviceError>
 pub(super) fn account_mistral5_weights(
     instance: &Instance,
     moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
     seen: &mut WeightSeen,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
@@ -611,8 +700,10 @@ pub(super) fn account_mistral5_weights(
         match &m5.ffn {
             Mistral5Ffn::None => {}
             Mistral5Ffn::Dense { w1, w2, .. } => {
-                account_weight(w1, seen, total)?;
-                account_weight(w2, seen, total)?;
+                if dense_ffn_on_device.is_none_or(|mask| mask[index]) {
+                    account_weight(w1, seen, total)?;
+                    account_weight(w2, seen, total)?;
+                }
             }
             Mistral5Ffn::Moe { moe, .. } => {
                 account_weight(&moe.down_proj, seen, total)?;
@@ -626,7 +717,9 @@ pub(super) fn account_mistral5_weights(
                         account_weight(&ex.w2, seen, total)?;
                     }
                 }
-                if let Some(sh) = &moe.shared {
+                if (moe_on_device[index] || shared_on_device[index])
+                    && let Some(sh) = &moe.shared
+                {
                     account_weight(&sh.w1, seen, total)?;
                     account_weight(&sh.w2, seen, total)?;
                 }
@@ -639,6 +732,7 @@ pub(super) fn account_mistral5_weights(
 pub(super) fn planned_mistral5_aux_bytes(
     instance: &Instance,
     moe_on_device: &[bool],
+    shared_on_device: &[bool],
 ) -> Result<(usize, usize), DeviceError> {
     let cfg = mistral5_cfg(instance)?;
     let streams = cfg.num_residual_streams;
@@ -697,7 +791,7 @@ pub(super) fn planned_mistral5_aux_bytes(
                 if let Some(rb) = &moe.router_biases {
                     add_f32(&mut bytes, &mut count, rb.len())?;
                 }
-                if moe.shared.is_some() {
+                if moe.shared.is_some() && (moe_on_device[index] || shared_on_device[index]) {
                     add_f32(&mut bytes, &mut count, hidden)?; // shared ffn_norm
                 }
                 if moe_on_device[index]
@@ -1038,21 +1132,56 @@ struct Mistral5HostScratch {
     lat_acc: Vec<f32>,
     expert_act: Vec<f32>,
     latent_expert: Vec<f32>,
+    dense_in: Vec<f32>,
+    dense_out: Vec<f32>,
+    dense_act: Vec<f32>,
+    shared_norm_tmp: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
 }
 
 impl Mistral5HostScratch {
     fn alloc(s: &ScratchSizes) -> Self {
-        let blocks = s.max_latent.max(s.max_expert_hidden).max(1).div_ceil(32);
+        let blocks = s
+            .hidden
+            .max(s.max_ffn)
+            .max(s.max_latent)
+            .max(s.max_expert_hidden)
+            .max(1)
+            .div_ceil(32);
         Self {
             indices_usize: vec![0; s.max_top_k],
             lat_in: vec![0.0; s.max_latent],
             lat_acc: vec![0.0; s.max_latent],
             expert_act: vec![0.0; s.max_expert_hidden],
             latent_expert: vec![0.0; s.max_latent],
+            dense_in: vec![0.0; s.hidden],
+            dense_out: vec![0.0; s.hidden],
+            dense_act: vec![0.0; s.max_ffn],
+            shared_norm_tmp: vec![0.0; s.hidden],
             quant_q16: vec![0; blocks * 32],
             quant_scales: vec![0.0; blocks],
+        }
+    }
+}
+
+enum DeviceLatentShared {
+    Device(DeviceBuffer, Resident, Resident, usize),
+    Host(super::mistral5_host::Mistral5HostSharedFfn),
+}
+
+impl DeviceLatentShared {
+    fn aux_byte_len(&self) -> usize {
+        match self {
+            Self::Device(n, ..) => n.byte_len(),
+            Self::Host(_) => 0,
+        }
+    }
+
+    fn host_weight_bytes(&self) -> usize {
+        match self {
+            Self::Device(..) => 0,
+            Self::Host(h) => h.host_weight_bytes(),
         }
     }
 }
@@ -1071,7 +1200,7 @@ struct DeviceLatentMoe {
     latent_dim: usize,
     num_experts: usize,
     experts: DeviceLatentExperts,
-    shared: Option<(DeviceBuffer, Resident, Resident, usize)>,
+    shared: Option<DeviceLatentShared>,
 }
 
 impl DeviceLatentMoe {
@@ -1084,7 +1213,10 @@ impl DeviceLatentMoe {
                 .as_ref()
                 .map_or(0, DeviceBuffer::byte_len)
             + self.experts.aux_byte_len()
-            + self.shared.as_ref().map_or(0, |(n, ..)| n.byte_len())
+            + self
+                .shared
+                .as_ref()
+                .map_or(0, DeviceLatentShared::aux_byte_len)
     }
 }
 
@@ -1098,6 +1230,11 @@ enum DeviceMistral5Ffn {
         w2: Resident,
         inter: usize,
     },
+    HostDense {
+        ffn_conn: DeviceWideConn,
+        ffn_norm: DeviceBuffer,
+        host: super::mistral5_host::Mistral5HostDenseFfn,
+    },
     Moe {
         ffn_conn: DeviceWideConn,
         moe: Box<DeviceLatentMoe>,
@@ -1109,6 +1246,9 @@ impl DeviceMistral5Ffn {
         match self {
             Self::None => 0,
             Self::Dense {
+                ffn_conn, ffn_norm, ..
+            }
+            | Self::HostDense {
                 ffn_conn, ffn_norm, ..
             } => ffn_conn.aux_byte_len() + ffn_norm.byte_len(),
             Self::Moe { ffn_conn, moe } => ffn_conn.aux_byte_len() + moe.aux_byte_len(),
@@ -1364,6 +1504,8 @@ impl Mistral5Static {
         cuda: &Cuda,
         instance: &Instance,
         moe_on_device: &[bool],
+        shared_on_device: &[bool],
+        dense_ffn_on_device: &[bool],
         cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
         let cfg = mistral5_cfg(instance)?.clone();
@@ -1467,13 +1609,26 @@ impl Mistral5Static {
                     ffn_norm,
                     w1,
                     w2,
-                } => DeviceMistral5Ffn::Dense {
-                    ffn_conn: DeviceWideConn::upload(cuda, ffn_conn)?,
-                    ffn_norm: upload_values(cuda, ffn_norm)?,
-                    w1: upload_weight(cuda, w1, cache)?,
-                    w2: upload_weight(cuda, w2, cache)?,
-                    inter: w1.rows(),
-                },
+                } => {
+                    if dense_ffn_on_device[index] {
+                        DeviceMistral5Ffn::Dense {
+                            ffn_conn: DeviceWideConn::upload(cuda, ffn_conn)?,
+                            ffn_norm: upload_values(cuda, ffn_norm)?,
+                            w1: upload_weight(cuda, w1, cache)?,
+                            w2: upload_weight(cuda, w2, cache)?,
+                            inter: w1.rows(),
+                        }
+                    } else {
+                        DeviceMistral5Ffn::HostDense {
+                            ffn_conn: DeviceWideConn::upload(cuda, ffn_conn)?,
+                            ffn_norm: upload_values(cuda, ffn_norm)?,
+                            host: super::mistral5_host::Mistral5HostDenseFfn::new(
+                                w1.clone(),
+                                w2.clone(),
+                            ),
+                        }
+                    }
+                }
                 Mistral5Ffn::Moe {
                     ffn_conn,
                     ffn_norm,
@@ -1542,12 +1697,24 @@ impl Mistral5Static {
                         }
                     };
                     let shared = match (&moe.shared, ffn_norm) {
-                        (Some(sh), Some(norm)) => Some((
-                            upload_values(cuda, norm)?,
-                            upload_weight(cuda, &sh.w1, cache)?,
-                            upload_weight(cuda, &sh.w2, cache)?,
-                            sh.w1.rows(),
-                        )),
+                        (Some(sh), Some(norm)) => {
+                            if moe_on_device[index] || shared_on_device[index] {
+                                Some(DeviceLatentShared::Device(
+                                    upload_values(cuda, norm)?,
+                                    upload_weight(cuda, &sh.w1, cache)?,
+                                    upload_weight(cuda, &sh.w2, cache)?,
+                                    sh.w1.rows(),
+                                ))
+                            } else {
+                                Some(DeviceLatentShared::Host(
+                                    super::mistral5_host::Mistral5HostSharedFfn::new(
+                                        norm.values.clone(),
+                                        sh.w1.clone(),
+                                        sh.w2.clone(),
+                                    ),
+                                ))
+                            }
+                        }
                         _ => None,
                     };
                     DeviceMistral5Ffn::Moe {
@@ -1853,15 +2020,25 @@ impl DeviceMistral5 {
         self.layers.len()
     }
 
-    pub(super) fn ffn_residency_stats(&self) -> (usize, usize, usize, usize) {
-        let mut dense = 0usize;
+    pub(super) fn ffn_residency_stats(&self) -> (usize, usize, usize, usize, usize) {
+        let mut device_dense = 0usize;
+        let mut host_dense = 0usize;
         let mut device_moe = 0usize;
         let mut host_moe = 0usize;
         let mut host_bytes = 0usize;
         for l in &self.layers {
             match &l.ffn {
-                DeviceMistral5Ffn::Dense { .. } => dense += 1,
+                DeviceMistral5Ffn::Dense { .. } => device_dense += 1,
+                DeviceMistral5Ffn::HostDense { host, .. } => {
+                    host_dense += 1;
+                    host_bytes += host.host_weight_bytes();
+                }
                 DeviceMistral5Ffn::Moe { moe, .. } => {
+                    let shared_host_bytes = moe
+                        .shared
+                        .as_ref()
+                        .map_or(0, DeviceLatentShared::host_weight_bytes);
+                    host_bytes += shared_host_bytes;
                     if moe.experts.is_host() {
                         host_moe += 1;
                         host_bytes += moe.experts.host_weight_bytes();
@@ -1872,13 +2049,19 @@ impl DeviceMistral5 {
                 DeviceMistral5Ffn::None => {}
             }
         }
-        (dense, device_moe, host_moe, host_bytes)
+        (device_dense, host_dense, device_moe, host_moe, host_bytes)
     }
 
     pub(super) fn has_moe(&self) -> bool {
         self.layers
             .iter()
             .any(|l| matches!(l.ffn, DeviceMistral5Ffn::Moe { .. }))
+    }
+
+    pub(super) fn has_host_ffn(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.ffn, DeviceMistral5Ffn::HostDense { .. }))
     }
 
     pub(super) fn any_dsa_sparse(&self, pos: usize) -> bool {
@@ -1892,7 +2075,7 @@ impl DeviceMistral5 {
     }
 
     pub(super) fn can_graph_token(&self, pos: usize) -> bool {
-        !self.has_moe() && !self.any_dsa_sparse(pos)
+        !self.has_moe() && !self.has_host_ffn() && !self.any_dsa_sparse(pos)
     }
 
     pub(super) fn attention_chunk_counts(&self, pos: usize, sm_count: usize) -> Vec<u8> {
@@ -2277,6 +2460,46 @@ fn run_mistral5_layer_decode(
                 &mut scratch.x_scale,
                 None,
             )?;
+            wide_residual_write(
+                cuda,
+                &mut m5s.streams,
+                &m5s.ffn_out,
+                &ffn_conn.write_logit,
+                &ffn_conn.retention_logit,
+                max_forget,
+                1,
+                n_streams,
+                hidden,
+            )?;
+            Ok(())
+        }
+        DeviceMistral5Ffn::HostDense {
+            ffn_conn,
+            ffn_norm,
+            host,
+        } => {
+            wide_residual_read(
+                cuda,
+                &mut m5s.read_buf,
+                &m5s.streams,
+                &ffn_conn.read_logit,
+                1,
+                n_streams,
+                hidden,
+            )?;
+            rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, ffn_norm, eps)?;
+            m5s.norm_buf
+                .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
+            host.run_single(
+                &m5h.dense_in[..hidden],
+                &mut m5h.dense_out[..hidden],
+                &mut m5h.dense_act[..host.inter],
+                clamp_scale,
+                &mut m5h.quant_q16,
+                &mut m5h.quant_scales,
+            )?;
+            m5s.ffn_out
+                .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
             wide_residual_write(
                 cuda,
                 &mut m5s.streams,
@@ -3225,43 +3448,73 @@ fn run_latent_moe_decode(
         )?;
     }
 
-    if let Some((sh_norm, sh_w1, sh_w2, sh_w)) = &moe.shared {
-        wide_residual_read(
-            cuda,
-            &mut m5s.read_buf,
-            &m5s.streams,
-            &ffn_conn.read_logit,
-            1,
-            n_streams,
-            hidden,
-        )?;
-        rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, sh_norm, eps)?;
-        matvec_selected_ready(
-            cuda,
-            blas,
-            mode,
-            sh_w1,
-            &mut m5s.ffn_act,
-            &m5s.norm_buf,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )?;
-        clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *sh_w, clamp_scale)?;
-        matvec_selected_ready(
-            cuda,
-            blas,
-            mode,
-            sh_w2,
-            &mut m5s.mixer_out,
-            &m5s.ffn_act,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            None,
-        )?;
-        add_vectors_n(cuda, &mut m5s.ffn_out, &m5s.mixer_out, hidden)?;
+    match &moe.shared {
+        Some(DeviceLatentShared::Device(sh_norm, sh_w1, sh_w2, sh_w)) => {
+            wide_residual_read(
+                cuda,
+                &mut m5s.read_buf,
+                &m5s.streams,
+                &ffn_conn.read_logit,
+                1,
+                n_streams,
+                hidden,
+            )?;
+            rmsnorm(cuda, &mut m5s.norm_buf, &m5s.read_buf, sh_norm, eps)?;
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                sh_w1,
+                &mut m5s.ffn_act,
+                &m5s.norm_buf,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                None,
+            )?;
+            clamped_relu2_in_place(cuda, &mut m5s.ffn_act, *sh_w, clamp_scale)?;
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                sh_w2,
+                &mut m5s.mixer_out,
+                &m5s.ffn_act,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                None,
+            )?;
+            add_vectors_n(cuda, &mut m5s.ffn_out, &m5s.mixer_out, hidden)?;
+        }
+        Some(DeviceLatentShared::Host(host)) => {
+            wide_residual_read(
+                cuda,
+                &mut m5s.read_buf,
+                &m5s.streams,
+                &ffn_conn.read_logit,
+                1,
+                n_streams,
+                hidden,
+            )?;
+            m5s.read_buf
+                .download_f32_prefix(cuda, &mut m5h.dense_in[..hidden])?;
+            m5s.ffn_out
+                .download_f32_prefix(cuda, &mut m5h.dense_out[..hidden])?;
+            host.run_single_add(
+                &m5h.dense_in[..hidden],
+                &mut m5h.dense_out[..hidden],
+                &mut m5h.dense_act[..host.width],
+                &mut m5h.shared_norm_tmp[..hidden],
+                eps,
+                clamp_scale,
+                &mut m5h.quant_q16,
+                &mut m5h.quant_scales,
+            )?;
+            m5s.ffn_out
+                .upload_f32_at(cuda, 0, &m5h.dense_out[..hidden])?;
+        }
+        None => {}
     }
     Ok(())
 }
@@ -3366,6 +3619,7 @@ impl Mistral5BatchScratch {
                     max_ffn = max_ffn.max(*inter);
                     max_in = max_in.max(*inter);
                 }
+                DeviceMistral5Ffn::HostDense { .. } => {}
                 DeviceMistral5Ffn::Moe { moe, .. } => {
                     max_latent = max_latent.max(moe.latent_dim);
                     max_experts = max_experts.max(moe.num_experts);
@@ -3374,7 +3628,7 @@ impl Mistral5BatchScratch {
                     let eh = moe.experts.max_expert_hidden();
                     max_expert_hidden = max_expert_hidden.max(eh);
                     max_in = max_in.max(eh);
-                    if let Some((_, _, _, sh_w)) = &moe.shared {
+                    if let Some(DeviceLatentShared::Device(_, _, _, sh_w)) = &moe.shared {
                         max_ffn = max_ffn.max(*sh_w);
                         max_in = max_in.max(*sh_w);
                     }
@@ -4080,6 +4334,47 @@ fn run_mistral5_layer_batch(
             )?;
             Ok(())
         }
+        DeviceMistral5Ffn::HostDense {
+            ffn_conn,
+            ffn_norm,
+            host,
+        } => {
+            wide_residual_read(
+                cuda,
+                &mut batch.read_buf,
+                &batch.streams,
+                &ffn_conn.read_logit,
+                n,
+                n_streams,
+                hidden,
+            )?;
+            rmsnorm_rows(
+                cuda,
+                &mut batch.norm_buf,
+                &batch.read_buf,
+                ffn_norm,
+                eps,
+                hidden,
+                n,
+            )?;
+            let mut inputs = vec![0.0f32; n * hidden];
+            let mut out = vec![0.0f32; n * hidden];
+            batch.norm_buf.download_f32_prefix(cuda, &mut inputs)?;
+            host.run_batch(&inputs, n, hidden, &mut out, clamp_scale)?;
+            batch.ffn_out.upload_f32_at(cuda, 0, &out)?;
+            wide_residual_write(
+                cuda,
+                &mut batch.streams,
+                &batch.ffn_out,
+                &ffn_conn.write_logit,
+                &ffn_conn.retention_logit,
+                max_forget,
+                n,
+                n_streams,
+                hidden,
+            )?;
+            Ok(())
+        }
         DeviceMistral5Ffn::Moe { ffn_conn, moe } => {
             let src_streams = if shortcut_pos1 {
                 &batch.pre_mixer_streams
@@ -4195,43 +4490,63 @@ fn run_mistral5_layer_batch(
                 )?;
             }
 
-            if let Some((sh_norm, sh_w1, sh_w2, sh_w)) = &moe.shared {
-                wide_residual_read(
-                    cuda,
-                    &mut batch.read_buf,
-                    &batch.streams,
-                    &ffn_conn.read_logit,
-                    n,
-                    n_streams,
-                    hidden,
-                )?;
-                rmsnorm_rows(
-                    cuda,
-                    &mut batch.norm_buf,
-                    &batch.read_buf,
-                    sh_norm,
-                    eps,
-                    hidden,
-                    n,
-                )?;
-                gemm.project(
-                    Op::GateUp,
-                    &mut batch.gemm,
-                    sh_w1,
-                    &batch.norm_buf,
-                    &mut batch.ffn_act,
-                    n,
-                )?;
-                clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *sh_w, clamp_scale)?;
-                gemm.project(
-                    Op::Down,
-                    &mut batch.gemm,
-                    sh_w2,
-                    &batch.ffn_act,
-                    &mut batch.mixer_out,
-                    n,
-                )?;
-                add_vectors_n(cuda, &mut batch.ffn_out, &batch.mixer_out, n * hidden)?;
+            match &moe.shared {
+                Some(DeviceLatentShared::Device(sh_norm, sh_w1, sh_w2, sh_w)) => {
+                    wide_residual_read(
+                        cuda,
+                        &mut batch.read_buf,
+                        &batch.streams,
+                        &ffn_conn.read_logit,
+                        n,
+                        n_streams,
+                        hidden,
+                    )?;
+                    rmsnorm_rows(
+                        cuda,
+                        &mut batch.norm_buf,
+                        &batch.read_buf,
+                        sh_norm,
+                        eps,
+                        hidden,
+                        n,
+                    )?;
+                    gemm.project(
+                        Op::GateUp,
+                        &mut batch.gemm,
+                        sh_w1,
+                        &batch.norm_buf,
+                        &mut batch.ffn_act,
+                        n,
+                    )?;
+                    clamped_relu2_in_place(cuda, &mut batch.ffn_act, n * *sh_w, clamp_scale)?;
+                    gemm.project(
+                        Op::Down,
+                        &mut batch.gemm,
+                        sh_w2,
+                        &batch.ffn_act,
+                        &mut batch.mixer_out,
+                        n,
+                    )?;
+                    add_vectors_n(cuda, &mut batch.ffn_out, &batch.mixer_out, n * hidden)?;
+                }
+                Some(DeviceLatentShared::Host(host)) => {
+                    wide_residual_read(
+                        cuda,
+                        &mut batch.read_buf,
+                        &batch.streams,
+                        &ffn_conn.read_logit,
+                        n,
+                        n_streams,
+                        hidden,
+                    )?;
+                    let mut inputs = vec![0.0f32; n * hidden];
+                    let mut out = vec![0.0f32; n * hidden];
+                    batch.read_buf.download_f32_prefix(cuda, &mut inputs)?;
+                    batch.ffn_out.download_f32_prefix(cuda, &mut out)?;
+                    host.run_batch_add(&inputs, n, hidden, &mut out, eps, clamp_scale)?;
+                    batch.ffn_out.upload_f32_at(cuda, 0, &out)?;
+                }
+                None => {}
             }
 
             wide_residual_write(

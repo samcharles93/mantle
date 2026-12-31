@@ -516,6 +516,21 @@ pub(super) fn embedding_gatherable(weight: &Weight) -> bool {
 
 pub(super) type WeightCache = HashMap<(usize, usize, u8), ResidentBuffers>;
 
+/// Collects every slab-eligible matrix buffer size in `seen` in deterministic
+/// order for pre-reserving [`crate::slab::DeviceSlabPool`].
+pub(super) fn collect_slab_eligible_sizes(seen: &super::WeightSeen) -> Vec<usize> {
+    let mut eligible = Vec::new();
+    for bufs in seen.values() {
+        for &b in bufs {
+            if crate::slab::slab_eligible_bytes(b) {
+                eligible.push(b);
+            }
+        }
+    }
+    eligible.sort_unstable();
+    eligible
+}
+
 /// Uploads an element-order int8 matrix and its f32 block scales, built by
 /// `host` only when the weight is not already resident.
 pub(super) fn upload_int8<'a>(
@@ -532,9 +547,9 @@ pub(super) fn upload_int8<'a>(
         buffers.clone()
     } else {
         let (q_host, scales_host) = host()?;
-        let q = cuda.alloc_i8(q_host.len())?;
+        let q = cuda.alloc_weight_typed(DType::I8, q_host.len())?;
         q.upload_i8(cuda, &q_host)?;
-        let scales = cuda.alloc_f32(scales_host.len())?;
+        let scales = cuda.alloc_weight_typed(DType::F32, scales_host.len())?;
         scales.upload(cuda, &scales_host)?;
         let buffers = ResidentBuffers {
             primary: Rc::new(q),
@@ -592,7 +607,7 @@ pub(super) fn upload_weight(
                         format!("payload {} bytes, matrix needs {bytes}", mat.raw().len()),
                     ));
                 }
-                let buffer = cuda.alloc_typed(dtype, elems)?;
+                let buffer = cuda.alloc_weight_typed(dtype, elems)?;
                 buffer.upload_bytes(cuda, &mat.raw()[..bytes])?;
                 let buffers = ResidentBuffers {
                     primary: Rc::new(buffer),
@@ -622,7 +637,7 @@ pub(super) fn upload_weight(
             let buffers = if let Some(buffers) = cache.get(&key) {
                 buffers.clone()
             } else if let ResidentLayout::CachedInt8 { .. } = layout {
-                let primary = cuda.alloc_i8(regions.data.len())?;
+                let primary = cuda.alloc_weight_typed(DType::I8, regions.data.len())?;
                 primary.upload_bytes(cuda, regions.data)?;
                 let scales_f32: Vec<f32> = regions
                     .scales
@@ -631,7 +646,7 @@ pub(super) fn upload_weight(
                     .iter()
                     .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
                     .collect();
-                let scales = cuda.alloc_f32(scales_f32.len())?;
+                let scales = cuda.alloc_weight_typed(DType::F32, scales_f32.len())?;
                 scales.upload(cuda, &scales_f32)?;
                 let buffers = ResidentBuffers {
                     primary: Rc::new(primary),
@@ -641,18 +656,18 @@ pub(super) fn upload_weight(
                 cache.insert(key, buffers.clone());
                 buffers
             } else {
-                let primary = cuda.alloc_u8(regions.data.len())?;
+                let primary = cuda.alloc_weight_typed(DType::U8, regions.data.len())?;
                 primary.upload_u8(cuda, regions.data)?;
-                let scales = cuda.alloc_f16(regions.scales.len() / 2)?;
+                let scales = cuda.alloc_weight_typed(DType::F16, regions.scales.len() / 2)?;
                 scales.upload_bytes(cuda, regions.scales)?;
                 let sub_scales = match regions.sub {
                     Some(sub) => {
                         let buffer = if matches!(layout, ResidentLayout::RawAq4 { .. }) {
-                            let buf = cuda.alloc_f16(sub.len() / 2)?;
+                            let buf = cuda.alloc_weight_typed(DType::F16, sub.len() / 2)?;
                             buf.upload_bytes(cuda, sub)?;
                             buf
                         } else {
-                            let buf = cuda.alloc_u8(sub.len())?;
+                            let buf = cuda.alloc_weight_typed(DType::U8, sub.len())?;
                             buf.upload_u8(cuda, sub)?;
                             buf
                         };

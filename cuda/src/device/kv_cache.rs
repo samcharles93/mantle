@@ -301,6 +301,75 @@ pub(super) fn kv_storage_byte_len(storage: &DeviceKvStorage) -> usize {
     }
 }
 
+/// Rounds one device allocation to the allocator granule.
+///
+/// `cudaMalloc` rounds allocations at or above `granule` up to a multiple of
+/// it; smaller allocations stay exact. `granule <= 1` disables rounding.
+#[cfg(test)]
+fn round_kv_buffer_bytes(bytes: usize, granule: usize) -> usize {
+    if granule > 1 && bytes >= granule {
+        bytes.div_ceil(granule).saturating_mul(granule)
+    } else {
+        bytes
+    }
+}
+
+/// Allocator-granule-rounded VRAM footprint of one [`DeviceKvStorage`], split
+/// exactly as [`allocate_kv_storage`] allocates it: F16 has separate K and V
+/// buffers; Q8 and FP4 each have separate K, K-scale, V and V-scale buffers.
+///
+/// With `granule <= 1` this equals [`kv_storage_byte_len`] for the storage
+/// `allocate_kv_storage` would build. Products saturate at `usize::MAX`
+/// because the checked overflow path lives in `allocate_kv_storage` itself.
+///
+/// Scale overhead and granule waste:
+/// - Q8 scale bytes per side are `rows * (stride / 32) * 4`, one eighth of
+///   the data bytes. The data product `rows * stride` overflows `usize` only
+///   when the checked allocation would also reject the size; the scale
+///   multiply is checked there as well.
+/// - FP4 packed bytes per side are `rows * (stride / 2)` and scale bytes are
+///   `rows * (stride / 16)`, one eighth of the packed bytes. Both products are
+///   checked in `allocate_kv_storage`.
+/// - Granule rounding applies per buffer, not to the layer total. A small
+///   context whose K, V or scale buffer is below the granule wastes nothing,
+///   while an odd buffer size just above a granule multiple can waste up to
+///   nearly one granule on each of the four buffers. Q8 scales cross the
+///   granule before the data for the same row count because each scale is 4
+///   bytes, so odd row counts can round data and scales independently.
+#[cfg(test)]
+pub(super) fn kv_storage_footprint_bytes(
+    kv_type: DeviceKvType,
+    cache_len: usize,
+    kv_stride: usize,
+    granule: usize,
+) -> usize {
+    let elems = cache_len.saturating_mul(kv_stride);
+    let (data_bytes, scale_bytes) = match kv_type {
+        DeviceKvType::F16 => (elems.saturating_mul(2), 0),
+        DeviceKvType::Q8 => {
+            debug_assert!(
+                kv_stride.is_multiple_of(32),
+                "Q8 KV cache requires kv_stride ({kv_stride}) to be a multiple of 32"
+            );
+            let scales = cache_len.saturating_mul(kv_stride / 32).saturating_mul(4);
+            (elems, scales)
+        }
+        DeviceKvType::Fp4 => {
+            debug_assert!(
+                kv_stride.is_multiple_of(16),
+                "FP4 KV cache requires kv_stride ({kv_stride}) to be a multiple of 16"
+            );
+            let packed = cache_len.saturating_mul(kv_stride / 2);
+            let scales = cache_len.saturating_mul(kv_stride / 16);
+            (packed, scales)
+        }
+    };
+    // K and V each own a data buffer, plus a scale buffer for Q8 and FP4.
+    let per_side = round_kv_buffer_bytes(data_bytes, granule)
+        .saturating_add(round_kv_buffer_bytes(scale_bytes, granule));
+    per_side.saturating_mul(2)
+}
+
 pub(super) fn allocate_kv_storage(
     cuda: &Cuda,
     kv_type: DeviceKvType,
@@ -629,6 +698,59 @@ mod tests {
             v_scales: vec![0u8; 2],
         };
         assert_eq!(fp4.byte_len(), 36);
+    }
+
+    #[test]
+    fn kv_storage_footprint_matches_byte_len_and_rounds_per_buffer() {
+        let stride = 256usize;
+        for kv_type in [DeviceKvType::F16, DeviceKvType::Q8, DeviceKvType::Fp4] {
+            for granule in [0usize, 1] {
+                for cache_len in [0usize, 1, 17, 4096, 16384] {
+                    let elems = cache_len * stride;
+                    let exact = match kv_type {
+                        DeviceKvType::F16 => elems * 2 * 2,
+                        DeviceKvType::Q8 => {
+                            let scales = cache_len * (stride / 32) * 4;
+                            2 * (elems + scales)
+                        }
+                        DeviceKvType::Fp4 => {
+                            let packed = cache_len * (stride / 2);
+                            let scales = cache_len * (stride / 16);
+                            2 * (packed + scales)
+                        }
+                    };
+                    assert_eq!(
+                        kv_storage_footprint_bytes(kv_type, cache_len, stride, granule),
+                        exact,
+                        "granule <= 1 must match kv_storage_byte_len exactly"
+                    );
+                }
+            }
+
+            // Just over a whole granule in the data buffer rounds only that
+            // buffer; a sub-granule scale buffer stays exact.
+            let cache_len = (ALLOC_GRANULE / stride) + 1;
+            let elems = cache_len * stride;
+            let (data, scale) = match kv_type {
+                DeviceKvType::F16 => (elems * 2, 0),
+                DeviceKvType::Q8 => (elems, cache_len * (stride / 32) * 4),
+                DeviceKvType::Fp4 => (cache_len * (stride / 2), cache_len * (stride / 16)),
+            };
+            let round = |bytes: usize| {
+                if bytes >= ALLOC_GRANULE {
+                    bytes.div_ceil(ALLOC_GRANULE) * ALLOC_GRANULE
+                } else {
+                    bytes
+                }
+            };
+            let exact_total = 2 * (data + scale);
+            let expected = 2 * (round(data) + round(scale));
+            assert_eq!(
+                kv_storage_footprint_bytes(kv_type, cache_len, stride, ALLOC_GRANULE),
+                expected
+            );
+            assert!(expected >= exact_total);
+        }
     }
 
     #[test]
