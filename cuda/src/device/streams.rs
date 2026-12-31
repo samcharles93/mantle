@@ -7,8 +7,8 @@ use super::prefill::{Gemm, GemmScratch, NgramBufs, NgramRollback};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, DeviceSequenceState,
     GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, SpecacheShared,
-    WeightCache, attention_chunk_counts, attn_quantised_width, check_weight_shape,
-    ffn_quantised_width, layer_pre_ffn_graphable, layer_segment_graphable,
+    WeightCache, attention_chunk_counts, attn_stream_quant_spec, check_weight_shape,
+    encode_rht64_ready, ffn_stream_quant_spec, layer_pre_ffn_graphable, layer_segment_graphable,
     lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
     qsa_cap_blocks_for_layers, quantised_width, require_device_embedding, require_device_weight,
     run_attention, run_delta_net_graphed, run_ffn, run_lm_head, run_shortconv, shape,
@@ -558,7 +558,40 @@ pub(super) fn mix_read(
         x_scale,
         out_quant_cols,
         None,
+        false,
     )
+}
+
+fn mixer_supports_table_rht64_out(
+    mixer: &DeviceStreamMixer,
+    hidden: usize,
+    mode: Int8Decode,
+) -> bool {
+    if mode != Int8Decode::Fast
+        || !hidden.is_multiple_of(64)
+        || mixer.rank > 512
+        || !mixer.rank.is_multiple_of(32)
+        || mixer.streams > 8
+    {
+        return false;
+    }
+    let Some((_, _, down_bpr, down_fmt)) = mixer.down.raw_table() else {
+        return false;
+    };
+    let Some((_, _, _, up_fmt)) = mixer.up.raw_table() else {
+        return false;
+    };
+    if (down_fmt.wants_rht64() && hidden > 4096)
+        || (up_fmt.wants_rht64() && !mixer.rank.is_multiple_of(64))
+    {
+        return false;
+    }
+    match &mixer.inject {
+        None => true,
+        Some(inj) => inj
+            .raw_table()
+            .is_some_and(|(_, _, bpr, fmt)| bpr == down_bpr && fmt == down_fmt),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,6 +609,7 @@ pub(super) fn mix_read_maybe_wb(
     x_scale: &mut DeviceBuffer,
     out_quant_cols: Option<usize>,
     wb_out: Option<&DeviceBuffer>,
+    out_rht64: bool,
 ) -> Result<Option<usize>, DeviceError> {
     let streams = mixer.streams;
     let normed_width = streams * hidden;
@@ -656,8 +690,11 @@ pub(super) fn mix_read_maybe_wb(
             streams,
             down_bpr,
         )?;
-        let out_ready =
-            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        let quant_rht64 = out_rht64 && hidden.is_multiple_of(64);
+        let out_quant = (mode == Int8Decode::Fast
+            && out_quant_cols == Some(hidden)
+            && (!out_rht64 || quant_rht64))
+            .then_some(hidden);
         stream_mix_up_reduce_quant_table_dp4a(
             cuda,
             out,
@@ -670,12 +707,20 @@ pub(super) fn mix_read_maybe_wb(
             mixer.rank,
             up_bpr,
             streams,
-            out_ready.map(|cols| QuantTarget {
+            out_quant.map(|cols| QuantTarget {
                 xq: x_quant,
                 xs: x_scale,
                 cols,
             }),
+            quant_rht64,
         )?;
+        let out_ready = out_quant.map(|cols| {
+            if quant_rht64 {
+                encode_rht64_ready(cols)
+            } else {
+                cols
+            }
+        });
         return Ok(out_ready);
     }
 
@@ -734,8 +779,8 @@ pub(super) fn mix_read_maybe_wb(
             hidden,
             streams,
         )?;
-        let out_ready =
-            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        let out_ready = (!out_rht64 && mode == Int8Decode::Fast && out_quant_cols == Some(hidden))
+            .then_some(hidden);
         stream_mix_up_reduce_quant_bf16(
             cuda,
             out,
@@ -823,8 +868,8 @@ pub(super) fn mix_read_maybe_wb(
             streams,
             down_bpr,
         )?;
-        let out_ready =
-            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        let out_ready = (!out_rht64 && mode == Int8Decode::Fast && out_quant_cols == Some(hidden))
+            .then_some(hidden);
         stream_mix_up_reduce_quant_dp4a(
             cuda,
             out,
@@ -916,7 +961,8 @@ pub(super) fn mix_read_maybe_wb(
     matvec_selected_ready(
         cuda, blas, mode, &mixer.up, &mut ss.up, &ss.low, bf16_act, x_quant, x_scale, low_ready,
     )?;
-    let out_ready = (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+    let out_ready = (!out_rht64 && mode == Int8Decode::Fast && out_quant_cols == Some(hidden))
+        .then_some(hidden);
     stream_mix_reduce_rows_quant(
         cuda,
         out,
@@ -1579,6 +1625,7 @@ pub(super) fn run_stream_layer_pre_ffn(
             super::cost::stream_mix(attn_mixer, hidden, *pending_wb),
             "L{index} stream_mix_attn"
         );
+        let (attn_quant_cols, attn_out_rht64) = attn_stream_quant_spec(layer, int8_decode);
         let ss = scratch
             .streams
             .as_mut()
@@ -1595,8 +1642,9 @@ pub(super) fn run_stream_layer_pre_ffn(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
-            attn_quantised_width(layer, int8_decode),
+            attn_quant_cols,
             std::mem::take(pending_wb).then_some(&scratch.proj),
+            attn_out_rht64,
         )?
     };
 
@@ -1656,7 +1704,7 @@ pub(super) fn run_stream_layer_pre_ffn(
             super::cost::stream_mix(ffn_mixer, hidden, true),
             "L{index} stream_mix_ffn"
         );
-        let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
+        let (ffn_quant_cols, ffn_out_rht64) = ffn_stream_quant_spec(layer, int8_decode);
         let ss = scratch
             .streams
             .as_mut()
@@ -1675,6 +1723,7 @@ pub(super) fn run_stream_layer_pre_ffn(
             &mut scratch.x_scale,
             ffn_quant_cols,
             Some(&scratch.proj),
+            ffn_out_rht64,
         )?
     };
     Ok(ffn_ready)
@@ -1701,7 +1750,9 @@ fn run_stream_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
+            let pre_quant = ffn_ready
+                .filter(|&cols| cols == hidden)
+                .map(|_| (&scratch.x_quant, &scratch.x_scale));
             routed.run_with_shared_ready(
                 cuda,
                 blas,
@@ -1720,8 +1771,10 @@ fn run_stream_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
-            routed.run_graphed(
+            let pre_quant_rht64 = ffn_ready == Some(super::decode::encode_rht64_ready(hidden));
+            let pre_quant = (ffn_ready == Some(hidden) || pre_quant_rht64)
+                .then_some((&scratch.x_quant, &scratch.x_scale));
+            routed.run_graphed_with_rht64(
                 cuda,
                 blas,
                 int8_decode,
@@ -1729,6 +1782,7 @@ fn run_stream_layer_ffn(
                 &scratch.norm,
                 &mut scratch.proj,
                 pre_quant,
+                pre_quant_rht64,
                 graphs.as_deref_mut(),
             )?;
             ran_routed = true;
@@ -1981,7 +2035,22 @@ pub(super) fn run_stream_decoder_layers_inner(
                     ),
                     qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..idx + 1], kv, pos),
                 };
-                let ffn_ready = ffn_quantised_width(&layers[idx], int8_decode);
+                let ffn_ready = {
+                    let (cols, out_rht64) = ffn_stream_quant_spec(&layers[idx], int8_decode);
+                    match (cols, out_rht64) {
+                        (Some(c), true) => match &layers[idx].residual {
+                            DeviceResidual::Streams { ffn, .. }
+                                if c == hidden
+                                    && mixer_supports_table_rht64_out(ffn, hidden, int8_decode) =>
+                            {
+                                Some(encode_rht64_ready(c))
+                            }
+                            _ => None,
+                        },
+                        (Some(c), false) if c == hidden => Some(c),
+                        _ => None,
+                    }
+                };
                 graphs_ref.run_segment(cuda, key, |cuda| {
                     let mut pb = pending_wb;
                     let _ = run_stream_layer_pre_ffn(
@@ -2111,6 +2180,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             &mut scratch.x_scale,
             lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen),
             defer_tail_wb.then_some(&scratch.proj),
+            false,
         )?
     };
 

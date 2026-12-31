@@ -145,12 +145,15 @@ impl DeviceSharedFfn {
             + self.x_scale.byte_len()
     }
 
-    pub(super) fn is_cublas_free(&self, mode: Int8Decode, has_pre_quant: bool) -> bool {
+    pub(super) fn is_cublas_free(&self, mode: Int8Decode, _has_pre_quant: bool) -> bool {
+        let dp4a_ok = |w: &Resident, cols: usize| {
+            quantised_width(w) == Some(cols)
+                || super::decode::rht64_quantised_width(w) == Some(cols)
+        };
         mode == Int8Decode::Fast
-            && has_pre_quant
-            && quantised_width(&self.up) == Some(self.hidden)
-            && quantised_width(&self.gate) == Some(self.hidden)
-            && quantised_width(&self.down) == Some(self.width)
+            && dp4a_ok(&self.up, self.hidden)
+            && dp4a_ok(&self.gate, self.hidden)
+            && dp4a_ok(&self.down, self.width)
     }
 
     pub(super) fn run(
@@ -162,22 +165,41 @@ impl DeviceSharedFfn {
         out: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
+        self.run_with_prequant(cuda, blas, mode, input, out, pre_quant, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_prequant(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        pre_quant_rht64: bool,
+    ) -> Result<(), DeviceError> {
         let up_gate_fused = {
             let mut pairs = [
                 (&self.up, &mut self.up_out),
                 (&self.gate, &mut self.gate_out),
             ];
-            let spatial_pre_quant = pre_quant.filter(|_| {
-                !self
-                    .up
-                    .raw_table()
-                    .is_some_and(|(_, _, _, f)| f.wants_rht64())
-                    && !self
-                        .gate
-                        .raw_table()
-                        .is_some_and(|(_, _, _, f)| f.wants_rht64())
+            let up_rht64 = self
+                .up
+                .raw_table()
+                .is_some_and(|(_, _, _, f)| f.wants_rht64());
+            let gate_rht64 = self
+                .gate
+                .raw_table()
+                .is_some_and(|(_, _, _, f)| f.wants_rht64());
+            let matching_pre_quant = pre_quant.filter(|_| {
+                if pre_quant_rht64 {
+                    up_rht64 && gate_rht64
+                } else {
+                    !up_rht64 && !gate_rht64
+                }
             });
-            if let Some((xq, xs)) = spatial_pre_quant {
+            if let Some((xq, xs)) = matching_pre_quant {
                 try_dp4a_group_with(cuda, mode, &mut pairs, xq, xs)?
             } else {
                 try_dp4a_group(
@@ -663,6 +685,7 @@ impl TableRoutedFfn {
             + self.scratch.byte_len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         cuda: &Cuda,
@@ -671,6 +694,7 @@ impl TableRoutedFfn {
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        pre_quant_rht64: bool,
     ) -> Result<(), DeviceError> {
         let can_fork_shared = cuda.profile_handle().is_none()
             && self
@@ -682,16 +706,38 @@ impl TableRoutedFfn {
             let (acc, join) = if let Some(shared) = &mut self.shared {
                 if can_fork_shared {
                     let (aux, guard) = cuda.fork_aux()?;
-                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    shared.run_with_prequant(
+                        &aux,
+                        blas,
+                        mode,
+                        input,
+                        out,
+                        Some((xq, xs)),
+                        pre_quant_rht64,
+                    )?;
                     (true, Some(guard))
                 } else {
-                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    shared.run_with_prequant(
+                        cuda,
+                        blas,
+                        mode,
+                        input,
+                        out,
+                        Some((xq, xs)),
+                        pre_quant_rht64,
+                    )?;
                     (true, None)
                 }
             } else {
                 (false, None)
             };
             let pq = if routed_rht64 {
+                if pre_quant_rht64 {
+                    TablePreQuant::ExternalRht64 { xq, xs }
+                } else {
+                    TablePreQuant::QuantizeScratch
+                }
+            } else if pre_quant_rht64 {
                 TablePreQuant::QuantizeScratch
             } else {
                 TablePreQuant::External { xq, xs }
@@ -715,13 +761,19 @@ impl TableRoutedFfn {
             };
             (acc, join, TablePreQuant::ScratchReady)
         } else {
-            let acc = if let Some(shared) = &mut self.shared {
-                shared.run(cuda, blas, mode, input, out, None)?;
-                true
+            let (acc, join) = if let Some(shared) = &mut self.shared {
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, None)?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, None)?;
+                    (true, None)
+                }
             } else {
-                false
+                (false, None)
             };
-            (acc, None, TablePreQuant::QuantizeScratch)
+            (acc, join, TablePreQuant::QuantizeScratch)
         };
         crate::moe::routed_table_ffn_inner(
             cuda,
@@ -1496,12 +1548,14 @@ impl DeviceRoutedFfn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn graph_key(
         &self,
         layer_index: usize,
         input: &DeviceBuffer,
         out: &DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        pre_quant_rht64: bool,
         mode: Int8Decode,
         batch_n: usize,
     ) -> RoutedFfnGraphKey {
@@ -1510,8 +1564,11 @@ impl DeviceRoutedFfn {
             Self::Table(table) => table.router.address(),
             Self::ResidentSeparate(sep) => sep.router.address(),
         };
-        let (pre_quant_xq, pre_quant_xs) =
-            pre_quant.map_or((0, 0), |(xq, xs)| (xq.address(), xs.address()));
+        let (pre_quant_xq, pre_quant_xs) = pre_quant.map_or((0, 0), |(xq, xs)| {
+            // Device allocations are >= 256-byte aligned, so bit 0 cleanly
+            // distinguishes RHT-64 from spatial pre-quant graphs.
+            (xq.address() | usize::from(pre_quant_rht64), xs.address())
+        });
         RoutedFfnGraphKey {
             layer_index,
             router,
@@ -1535,10 +1592,33 @@ impl DeviceRoutedFfn {
         out: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
+        self.run_with_rht64(cuda, blas, mode, input, out, pre_quant, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_rht64(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        pre_quant_rht64: bool,
+    ) -> Result<(), DeviceError> {
         match self {
             Self::Native(native) => native.run(cuda, blas, mode, input, out),
-            Self::Table(table) => table.run(cuda, blas, mode, input, out, pre_quant),
-            Self::ResidentSeparate(sep) => sep.run(cuda, blas, mode, input, out, pre_quant),
+            Self::Table(table) => {
+                table.run(cuda, blas, mode, input, out, pre_quant, pre_quant_rht64)
+            }
+            Self::ResidentSeparate(sep) => sep.run(
+                cuda,
+                blas,
+                mode,
+                input,
+                out,
+                (!pre_quant_rht64).then_some(pre_quant).flatten(),
+            ),
         }
     }
 
@@ -1554,16 +1634,42 @@ impl DeviceRoutedFfn {
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
         graphs: Option<&mut GraphCache>,
     ) -> Result<(), DeviceError> {
+        self.run_graphed_with_rht64(
+            cuda,
+            blas,
+            mode,
+            layer_index,
+            input,
+            out,
+            pre_quant,
+            false,
+            graphs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_graphed_with_rht64(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        layer_index: usize,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        pre_quant_rht64: bool,
+        graphs: Option<&mut GraphCache>,
+    ) -> Result<(), DeviceError> {
         if matches!(self, Self::ResidentSeparate(_)) {
-            return self.run(cuda, blas, mode, input, out, pre_quant);
+            return self.run_with_rht64(cuda, blas, mode, input, out, pre_quant, pre_quant_rht64);
         }
         if let Some(graphs) = graphs {
-            let key = self.graph_key(layer_index, input, out, pre_quant, mode, 1);
+            let key = self.graph_key(layer_index, input, out, pre_quant, pre_quant_rht64, mode, 1);
             return graphs.run_routed(cuda, key, |cuda| {
-                self.run(cuda, blas, mode, input, out, pre_quant)
+                self.run_with_rht64(cuda, blas, mode, input, out, pre_quant, pre_quant_rht64)
             });
         }
-        self.run(cuda, blas, mode, input, out, pre_quant)
+        self.run_with_rht64(cuda, blas, mode, input, out, pre_quant, pre_quant_rht64)
     }
 
     #[allow(clippy::too_many_arguments)]

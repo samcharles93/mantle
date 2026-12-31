@@ -1,6 +1,8 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#include "pdl.h"
+
 extern "C" {
 
 __global__ void moe_accumulate_f32_kernel(
@@ -11,9 +13,11 @@ __global__ void moe_accumulate_f32_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)blockDim.x * gridDim.x;
+    MANTLE_PDL_WAIT();
     for (size_t i = idx; i < (size_t)n; i += stride) {
         accum[i] = fmaf(w, src[i], accum[i]);
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 int mantleCudaMoEAccumulateF32(
@@ -32,8 +36,9 @@ int mantleCudaMoEAccumulateF32(
     int block = 256;
     size_t grid = ((size_t)n + block - 1) / block;
     if (grid > 1024) grid = 1024;
-    moe_accumulate_f32_kernel<<<(unsigned)grid, block, 0, stream>>>(accum, src, w, n);
-    return cudaGetLastError();
+    return mantle_launch_pdl(
+        stream, dim3(static_cast<unsigned>(grid)), dim3(block), 0,
+        moe_accumulate_f32_kernel, accum, src, w, n);
 }
 
 __global__ void scale_by_sigmoid_rows_f32_kernel(
@@ -43,16 +48,17 @@ __global__ void scale_by_sigmoid_rows_f32_kernel(
     int cols
 ) {
     const int row = static_cast<int>(blockIdx.y);
-    if (row >= n_rows) {
-        return;
+    if (row < n_rows) {
+        float* y_row = y + static_cast<size_t>(row) * static_cast<size_t>(cols);
+        size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        size_t stride = (size_t)blockDim.x * gridDim.x;
+        MANTLE_PDL_WAIT();
+        const float s = 1.0f / (1.0f + expf(-__ldg(logits + row)));
+        for (size_t i = idx; i < (size_t)cols; i += stride) {
+            y_row[i] *= s;
+        }
     }
-    const float s = 1.0f / (1.0f + expf(-__ldg(logits + row)));
-    float* y_row = y + static_cast<size_t>(row) * static_cast<size_t>(cols);
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t stride = (size_t)blockDim.x * gridDim.x;
-    for (size_t i = idx; i < (size_t)cols; i += stride) {
-        y_row[i] *= s;
-    }
+    MANTLE_PDL_TRIGGER();
 }
 
 int mantleCudaScaleBySigmoidRowsF32(
@@ -72,8 +78,9 @@ int mantleCudaScaleBySigmoidRowsF32(
     size_t gx = ((size_t)cols + block - 1) / block;
     if (gx > 1024) gx = 1024;
     dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(n_rows));
-    scale_by_sigmoid_rows_f32_kernel<<<grid, block, 0, stream>>>(y, logits, n_rows, cols);
-    return cudaGetLastError();
+    return mantle_launch_pdl(
+        stream, grid, dim3(block), 0,
+        scale_by_sigmoid_rows_f32_kernel, y, logits, n_rows, cols);
 }
 
 int mantleCudaScaleBySigmoidScalarF32(
@@ -95,6 +102,7 @@ __global__ void dot_sigmoid_scale_f32_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     float sum = 0.0f;
+    MANTLE_PDL_WAIT();
     if ((n & 3) == 0 && (((uintptr_t)w | (uintptr_t)x) & 15u) == 0) {
         const int n4 = n >> 2;
         const float4* w4 = reinterpret_cast<const float4*>(w);
@@ -146,6 +154,7 @@ __global__ void dot_sigmoid_scale_f32_kernel(
             y[i] *= g;
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 int mantleCudaDotSigmoidScaleF32(
@@ -161,8 +170,9 @@ int mantleCudaDotSigmoidScaleF32(
     if (y == nullptr || w == nullptr || x == nullptr) {
         return cudaErrorInvalidValue;
     }
-    dot_sigmoid_scale_f32_kernel<<<1, 256, 0, stream>>>(y, w, x, n);
-    return cudaGetLastError();
+    return mantle_launch_pdl(
+        stream, dim3(1), dim3(256), 0,
+        dot_sigmoid_scale_f32_kernel, y, w, x, n);
 }
 
 // Reduces `top_k` expert outputs per token in deterministic slot order:
@@ -182,34 +192,35 @@ __global__ void moe_weighted_reduce_batch_f32_kernel(
     int accumulate
 ) {
     const int tok = static_cast<int>(blockIdx.y);
-    if (tok >= n_tokens) {
-        return;
-    }
-    const size_t tok_slot_base = static_cast<size_t>(tok) * static_cast<size_t>(top_k);
-    const size_t tok_out_base = static_cast<size_t>(tok) * static_cast<size_t>(hidden);
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t stride = (size_t)blockDim.x * gridDim.x;
-    for (size_t i = idx; i < (size_t)hidden; i += stride) {
-        float acc = 0.0f;
-        for (int s = 0; s < top_k; ++s) {
-            const size_t slot = tok_slot_base + static_cast<size_t>(s);
-            const float w = __ldg(weights + slot);
-            if (w != 0.0f) {
-                if (indices != nullptr) {
-                    const int eid = __ldg(indices + slot);
-                    if (eid < 0 || eid >= num_experts) {
-                        continue;
+    if (tok < n_tokens) {
+        const size_t tok_slot_base = static_cast<size_t>(tok) * static_cast<size_t>(top_k);
+        const size_t tok_out_base = static_cast<size_t>(tok) * static_cast<size_t>(hidden);
+        size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        size_t stride = (size_t)blockDim.x * gridDim.x;
+        MANTLE_PDL_WAIT();
+        for (size_t i = idx; i < (size_t)hidden; i += stride) {
+            float acc = 0.0f;
+            for (int s = 0; s < top_k; ++s) {
+                const size_t slot = tok_slot_base + static_cast<size_t>(s);
+                const float w = __ldg(weights + slot);
+                if (w != 0.0f) {
+                    if (indices != nullptr) {
+                        const int eid = __ldg(indices + slot);
+                        if (eid < 0 || eid >= num_experts) {
+                            continue;
+                        }
                     }
+                    acc = fmaf(w, expert_out[slot * (size_t)hidden + i], acc);
                 }
-                acc = fmaf(w, expert_out[slot * (size_t)hidden + i], acc);
+            }
+            if (accumulate) {
+                out[tok_out_base + i] += acc;
+            } else {
+                out[tok_out_base + i] = acc;
             }
         }
-        if (accumulate) {
-            out[tok_out_base + i] += acc;
-        } else {
-            out[tok_out_base + i] = acc;
-        }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 int mantleCudaMoEWeightedReduceBatchF32(
@@ -240,9 +251,10 @@ int mantleCudaMoEWeightedReduceBatchF32(
     size_t gx = ((size_t)hidden + block - 1) / block;
     if (gx > 1024) gx = 1024;
     dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(n_tokens));
-    moe_weighted_reduce_batch_f32_kernel<<<grid, block, 0, stream>>>(
+    return mantle_launch_pdl(
+        stream, grid, dim3(block), 0,
+        moe_weighted_reduce_batch_f32_kernel,
         out, expert_out, indices, weights, n_tokens, top_k, num_experts, hidden, accumulate);
-    return cudaGetLastError();
 }
 
 int mantleCudaMoEWeightedReduceF32(

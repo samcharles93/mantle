@@ -1,5 +1,19 @@
 #include <cuda_runtime.h>
+#include "pdl.h"
 #include "quant_act.h"
+
+template <typename Kernel, typename... Args>
+static inline int launch_1d_pdl(
+    cudaStream_t stream,
+    size_t total,
+    Kernel kernel,
+    Args... args
+) {
+    const unsigned block = 256;
+    const unsigned grid = static_cast<unsigned>((total + block - 1) / block);
+    return static_cast<int>(
+        mantle_launch_pdl(stream, dim3(grid), dim3(block), 0, kernel, args...));
+}
 
 extern "C" {
 
@@ -11,8 +25,10 @@ __global__ void add_vectors_f32_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < (size_t)n) {
+        MANTLE_PDL_WAIT();
         dst[idx] += src[idx];
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // Wrapper function that launches the kernel with appropriate grid/block size.
@@ -23,10 +39,7 @@ __host__ int mantleCudaAddVectorsF32(
     cudaStream_t stream
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
-    const int blockSize = 256;
-    size_t gridSize = ((size_t)n + blockSize - 1) / blockSize;
-    add_vectors_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, n);
-    return cudaGetLastError();
+    return launch_1d_pdl(stream, static_cast<size_t>(n), add_vectors_f32_kernel, dst, src, n);
 }
 
 
@@ -39,8 +52,10 @@ __global__ void scale_add_f32_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < (size_t)n) {
+        MANTLE_PDL_WAIT();
         dst[idx] += src[idx] * scale;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaScaleAddF32(
@@ -51,10 +66,8 @@ __host__ int mantleCudaScaleAddF32(
     cudaStream_t stream
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
-    const int blockSize = 256;
-    size_t gridSize = ((size_t)n + blockSize - 1) / blockSize;
-    scale_add_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, scale, n);
-    return cudaGetLastError();
+    return launch_1d_pdl(
+        stream, static_cast<size_t>(n), scale_add_f32_kernel, dst, src, scale, n);
 }
 
 // Attention output gate: attn[row, i] *= sigmoid(gate[row, ...]).
@@ -75,6 +88,7 @@ __global__ void attn_gate_scale_f32_kernel(
     size_t total = (size_t)nRows * qDim;
     int valid = idx < total;
     float val = 0.0f;
+    MANTLE_PDL_WAIT();
     if (valid) {
         float g;
         if (perHead) {
@@ -93,6 +107,7 @@ __global__ void attn_gate_scale_f32_kernel(
             mantle_quantize_block_32(val, valid, threadIdx.x & 31, xq, xs, (int)blk);
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaAttnGateScaleQuantF32(
@@ -109,12 +124,9 @@ __host__ int mantleCudaAttnGateScaleQuantF32(
 ) {
     if (!attn || !gate || nRows <= 0 || qDim <= 0) return cudaErrorInvalidValue;
     if (xq && (!xs || nRows != 1)) return cudaErrorInvalidValue;
-    size_t total = (size_t)nRows * qDim;
-    const int blockSize = 256;
-    size_t gridSize = (total + blockSize - 1) / blockSize;
-    attn_gate_scale_f32_kernel<<<gridSize, blockSize, 0, stream>>>(
+    return launch_1d_pdl(
+        stream, static_cast<size_t>(nRows) * qDim, attn_gate_scale_f32_kernel,
         attn, gate, xq, xs, nRows, qDim, nHead, headDim, perHead);
-    return cudaGetLastError();
 }
 
 __host__ int mantleCudaAttnGateScaleF32(
@@ -142,12 +154,15 @@ __global__ void transpose_3d_f32_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = (size_t)d0 * d1 * d2;
-    if (idx >= total) return;
-    size_t k = idx % d2;
-    size_t tmp = idx / d2;
-    size_t j = tmp % d1;
-    size_t i = tmp / d1;
-    dst[(j * d0 + i) * d2 + k] = src[idx];
+    if (idx < total) {
+        size_t k = idx % d2;
+        size_t tmp = idx / d2;
+        size_t j = tmp % d1;
+        size_t i = tmp / d1;
+        MANTLE_PDL_WAIT();
+        dst[(j * d0 + i) * d2 + k] = src[idx];
+    }
+    MANTLE_PDL_TRIGGER();
 }
 
 __host__ int mantleCudaTranspose3DF32(
@@ -159,11 +174,9 @@ __host__ int mantleCudaTranspose3DF32(
     cudaStream_t stream
 ) {
     if (!dst || !src || d0 <= 0 || d1 <= 0 || d2 <= 0) return cudaErrorInvalidValue;
-    size_t total = (size_t)d0 * d1 * d2;
-    const int blockSize = 256;
-    size_t gridSize = (total + blockSize - 1) / blockSize;
-    transpose_3d_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, d0, d1, d2);
-    return cudaGetLastError();
+    return launch_1d_pdl(
+        stream, static_cast<size_t>(d0) * d1 * d2, transpose_3d_f32_kernel,
+        dst, src, d0, d1, d2);
 }
 
 } // extern "C"

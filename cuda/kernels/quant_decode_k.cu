@@ -45,6 +45,7 @@ __global__ void quant_decode_k_dp4a_kernel(
     if (lane == 0 && row0 + r < rows)
       y[row0 + r] = total;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int BITS, int W>
@@ -72,6 +73,7 @@ __global__ void quant_decode_k_dp4a_split_kernel(
   const float total = qd_reduce_row_split<W>(sum1[0], lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     y[row] = total;
+  MANTLE_PDL_TRIGGER();
 }
 
 struct QuantDecodeK4Seg {
@@ -120,6 +122,7 @@ __global__ void quant_decode_k_dp4a_multi_kernel(
       if (lane == 0)
         qd_store_seg_row(s, lrow + r, total);
     }
+    MANTLE_PDL_TRIGGER();
     return;
   }
 
@@ -140,6 +143,7 @@ __global__ void quant_decode_k_dp4a_multi_kernel(
       qd_store_seg_row(s, lrow, total);
     lrow++;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int BITS, int W>
@@ -170,6 +174,7 @@ __global__ void quant_decode_k_dp4a_multi_split_kernel(
   const float total = qd_reduce_row_split<W>(sum1[0], lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     qd_store_seg_row(sa.seg[seg], lrow, total);
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int BITS>

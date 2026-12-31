@@ -639,7 +639,7 @@ fn run_stream_decoder_layers_with_sidecar(
                 super::cost::stream_mix(ffn_mixer, hidden, true),
                 "L{index} stream_mix_ffn"
             );
-            let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
+            let (ffn_quant_cols, ffn_out_rht64) = ffn_stream_quant_spec(layer, int8_decode);
             let ss = scratch
                 .streams
                 .as_mut()
@@ -658,6 +658,7 @@ fn run_stream_decoder_layers_with_sidecar(
                 &mut scratch.x_scale,
                 ffn_quant_cols,
                 Some(&scratch.proj),
+                ffn_out_rht64,
             )?
         };
         run_single_layer_ffn(
@@ -747,6 +748,7 @@ fn run_stream_decoder_layers_with_sidecar(
             &mut scratch.x_scale,
             lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen),
             pending_wb.then_some(&scratch.proj),
+            false,
         )?
     };
     if let Some(bufs) = sidecar_capture.slot_buffers_mut(SidecarCaptureSlot::Decode) {
@@ -1083,10 +1085,9 @@ fn run_single_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            let pre_quant = ffn_ready.map(|cols| {
-                debug_assert_eq!(cols, dims.hidden);
-                (&scratch.x_quant, &scratch.x_scale)
-            });
+            let pre_quant = ffn_ready
+                .filter(|&cols| cols == dims.hidden)
+                .map(|_| (&scratch.x_quant, &scratch.x_scale));
             routed.run_with_shared_ready(
                 cuda,
                 blas,
@@ -1105,11 +1106,10 @@ fn run_single_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            let pre_quant = ffn_ready.map(|cols| {
-                debug_assert_eq!(cols, dims.hidden);
-                (&scratch.x_quant, &scratch.x_scale)
-            });
-            routed.run_graphed(
+            let pre_quant_rht64 = ffn_ready == Some(encode_rht64_ready(dims.hidden));
+            let pre_quant = (ffn_ready == Some(dims.hidden) || pre_quant_rht64)
+                .then_some((&scratch.x_quant, &scratch.x_scale));
+            routed.run_graphed_with_rht64(
                 cuda,
                 blas,
                 int8_decode,
@@ -1117,6 +1117,7 @@ fn run_single_layer_ffn(
                 &scratch.norm,
                 &mut scratch.proj,
                 pre_quant,
+                pre_quant_rht64,
                 graphs.as_deref_mut(),
             )?;
             ran_routed = true;
@@ -1329,6 +1330,126 @@ pub(super) fn matvec_selected(
     matvec_selected_ready(
         cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale, None,
     )
+}
+
+/// High-bit tag on `ready: Option<usize>` indicating that `(x_quant, x_scale)`
+/// holds block-64 RHT-rotated int8 activations rather than plain spatial int8.
+/// Plain consumers check `ready == Some(cols)` and never accept a tagged buffer.
+const RHT64_READY_TAG: usize = 1usize << (usize::BITS - 1);
+
+pub(super) fn encode_rht64_ready(cols: usize) -> usize {
+    debug_assert_eq!(cols & RHT64_READY_TAG, 0);
+    cols | RHT64_READY_TAG
+}
+
+fn is_rht64_ready(ready: Option<usize>, cols: usize, blocks_per_row: usize) -> bool {
+    ready == Some(cols | RHT64_READY_TAG) && blocks_per_row == cols.div_ceil(32)
+}
+
+/// Width of an activation consumed by a block-64 RHT `RawTable` matvec
+/// (`tc2`/`tc3`), or `None` for any non-RHT-64 weight or unaligned width.
+pub(super) fn rht64_quantised_width(weight: &Resident) -> Option<usize> {
+    let (_, _, bpr, format) = weight.raw_table()?;
+    (format.wants_rht64() && weight.cols.is_multiple_of(64) && bpr == weight.cols.div_ceil(32))
+        .then_some(weight.cols)
+}
+
+/// True when `weight` reads or overwrites plain (non-RHT-64) int8 activations
+/// in `x_quant`/`x_scale` under `Int8Decode::Fast`.
+fn uses_plain_x_quant(weight: &Resident) -> bool {
+    weight.cached_int8().is_some()
+        || weight.raw_k4().is_some()
+        || weight.raw_k6().is_some()
+        || weight.raw_aq4().is_some()
+        || weight
+            .raw_table()
+            .is_some_and(|(_, _, _, format)| !format.wants_rht64())
+}
+
+/// Returns `Some(cols)` when every quantised weight in `weights` expects RHT-64
+/// activations of width `cols` (and none reads or overwrites plain `x_quant`).
+fn all_rht64_width<'a>(weights: impl IntoIterator<Item = &'a Resident>) -> Option<usize> {
+    let mut cols: Option<usize> = None;
+    for w in weights {
+        if uses_plain_x_quant(w) {
+            return None;
+        }
+        if let Some(w_cols) = rht64_quantised_width(w) {
+            if let Some(prev) = cols {
+                if prev != w_cols {
+                    return None;
+                }
+            } else {
+                cols = Some(w_cols);
+            }
+        }
+    }
+    cols
+}
+
+/// Width and RHT-64 flag a stream mixer should quantise for the attention or
+/// recurrent block of `layer`. Returns `(Some(cols), true)` only when every
+/// quantised consumer in the block wants RHT-64 (never on mixed-format layers).
+pub(super) fn attn_stream_quant_spec(
+    layer: &DeviceLayer,
+    mode: Int8Decode,
+) -> (Option<usize>, bool) {
+    if mode != Int8Decode::Fast {
+        return (None, false);
+    }
+    if let Some(cols) = attn_quantised_width(layer, mode) {
+        return (Some(cols), false);
+    }
+    let rht_cols = if let Some(conv) = &layer.short_conv {
+        rht64_quantised_width(&conv.in_proj)
+    } else if let Some(dn) = &layer.delta_net {
+        all_rht64_width([&dn.qkv_proj, &dn.z_proj, &dn.a_proj, &dn.b_proj])
+    } else if let Some(m) = &layer.mamba {
+        rht64_quantised_width(&m.in_proj)
+    } else if let Some(attn) = &layer.attention {
+        all_rht64_width(
+            [
+                Some(&attn.wq),
+                attn.gate.as_ref(),
+                attn.wk.as_ref(),
+                attn.wv.as_ref(),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    } else {
+        None
+    };
+    (rht_cols, rht_cols.is_some())
+}
+
+/// Width and RHT-64 flag a stream mixer should quantise for the FFN of `layer`.
+/// Enables RHT-64 fusion for dense RHT-64 FFNs and on-device RHT-64 table MoE
+/// blocks (when no plain spatial `shared` expert already claims `ffn_quantised_width`).
+pub(super) fn ffn_stream_quant_spec(
+    layer: &DeviceLayer,
+    mode: Int8Decode,
+) -> (Option<usize>, bool) {
+    if mode != Int8Decode::Fast {
+        return (None, false);
+    }
+    if let Some(cols) = ffn_quantised_width(layer, mode) {
+        return (Some(cols), false);
+    }
+    let rht_cols = match &layer.ffn {
+        DeviceFfn::Dense(dense) => all_rht64_width([&dense.up, &dense.gate]),
+        DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
+            DeviceRoutedFfn::Table(table)
+                if table.experts.gate_up_wants_rht64()
+                    && table.experts.hidden().is_multiple_of(64) =>
+            {
+                Some(table.experts.hidden())
+            }
+            _ => None,
+        },
+        DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_) => None,
+    };
+    (rht_cols, rht_cols.is_some())
 }
 
 /// Width of the activation a quantised decode matvec on `weight` quantizes, or
@@ -1768,14 +1889,16 @@ pub(super) fn matvec_selected_ready(
         }
         if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
             if format.wants_rht64() {
-                quant_decode_quantize_x_rht64(
-                    cuda,
-                    x_quant,
-                    x_scale,
-                    x,
-                    weight.cols,
-                    blocks_per_row,
-                )?;
+                if !is_rht64_ready(ready, weight.cols, blocks_per_row) {
+                    quant_decode_quantize_x_rht64(
+                        cuda,
+                        x_quant,
+                        x_scale,
+                        x,
+                        weight.cols,
+                        blocks_per_row,
+                    )?;
+                }
             } else {
                 quantise_x(
                     cuda,
@@ -2004,7 +2127,9 @@ pub(super) fn try_dp4a_group_split(
         .raw_table()
         .is_some_and(|(_, _, _, format)| format.wants_rht64());
     if wants_rht64 {
-        quant_decode_quantize_x_rht64(cuda, x_quant, x_scale, x, cols, bpr)?;
+        if !is_rht64_ready(ready, cols, bpr) {
+            quant_decode_quantize_x_rht64(cuda, x_quant, x_scale, x, cols, bpr)?;
+        }
     } else {
         quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
     }

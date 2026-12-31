@@ -46,6 +46,7 @@ __global__ void quant_decode_table_dp4a_kernel(QuantDecodeTableSegArray sa,
   const float total = qd_reduce_row_split<W>(sum, lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     qd_store_seg_row(sa.seg[seg], lrow, total);
+  MANTLE_PDL_TRIGGER();
 }
 
 int qd_table_dp4a_launch_mixed(const QuantDecodeTableSegArray &sa,

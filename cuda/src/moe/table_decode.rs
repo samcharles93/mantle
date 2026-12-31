@@ -189,8 +189,13 @@ pub enum TablePreQuant<'a> {
     QuantizeScratch,
     /// `scratch.x_xq`/`scratch.x_xs` already holds quantized `x`.
     ScratchReady,
-    /// Caller provides pre-quantized `(xq, xs)`.
+    /// Caller provides pre-quantized `(xq, xs)` (plain spatial int8 blocks).
     External {
+        xq: &'a DeviceBuffer,
+        xs: &'a DeviceBuffer,
+    },
+    /// Caller provides pre-quantized `(xq, xs)` already rotated with block-64 RHT.
+    ExternalRht64 {
         xq: &'a DeviceBuffer,
         xs: &'a DeviceBuffer,
     },
@@ -331,15 +336,20 @@ pub(crate) fn routed_table_ffn_inner(
     let x_bpr = hidden.div_ceil(32);
     let gu_rht64 = experts_layout.gate_up_wants_rht64();
     if gu_rht64 {
-        quant_decode_quantize_x_rht64(
-            cuda,
-            &mut scratch.x_xq,
-            &mut scratch.x_xs,
-            x,
-            hidden,
-            x_bpr,
-        )?;
-    } else if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
+        if !matches!(pre_quant, TablePreQuant::ExternalRht64 { .. }) {
+            quant_decode_quantize_x_rht64(
+                cuda,
+                &mut scratch.x_xq,
+                &mut scratch.x_xs,
+                x,
+                hidden,
+                x_bpr,
+            )?;
+        }
+    } else if matches!(
+        pre_quant,
+        TablePreQuant::QuantizeScratch | TablePreQuant::ExternalRht64 { .. }
+    ) {
         quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
     }
     project_router_row(cuda, blas, &mut scratch.logits, router, x, experts, hidden)?;
@@ -357,28 +367,36 @@ pub(crate) fn routed_table_ffn_inner(
         &mut scratch.weights,
     )?;
 
+    let check_external =
+        |xq: &DeviceBuffer, xs: &DeviceBuffer| -> Result<(*const i8, *const f32), CudaError> {
+            if xq.dtype() != DType::I8 || xq.len() < x_bpr * 32 {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("external xq must hold at least {} i8 values", x_bpr * 32),
+                ));
+            }
+            if xs.dtype() != DType::F32 || xs.len() < x_bpr {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("external xs must hold at least {x_bpr} f32 values"),
+                ));
+            }
+            Ok((xq.i8_const(OP)?, xs.f32_const(OP)?))
+        };
+
     let (x_xq_ptr, x_xs_ptr) = if gu_rht64 {
-        (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
+        match pre_quant {
+            TablePreQuant::ExternalRht64 { xq, xs } => check_external(xq, xs)?,
+            _ => (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?),
+        }
     } else {
         match pre_quant {
-            TablePreQuant::QuantizeScratch | TablePreQuant::ScratchReady => {
+            TablePreQuant::QuantizeScratch
+            | TablePreQuant::ScratchReady
+            | TablePreQuant::ExternalRht64 { .. } => {
                 (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
             }
-            TablePreQuant::External { xq, xs } => {
-                if xq.dtype() != DType::I8 || xq.len() < x_bpr * 32 {
-                    return Err(CudaError::invalid(
-                        OP,
-                        format!("external xq must hold at least {} i8 values", x_bpr * 32),
-                    ));
-                }
-                if xs.dtype() != DType::F32 || xs.len() < x_bpr {
-                    return Err(CudaError::invalid(
-                        OP,
-                        format!("external xs must hold at least {x_bpr} f32 values"),
-                    ));
-                }
-                (xq.i8_const(OP)?, xs.f32_const(OP)?)
-            }
+            TablePreQuant::External { xq, xs } => check_external(xq, xs)?,
         }
     };
     routed_table_direct_steps(

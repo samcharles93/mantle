@@ -435,7 +435,8 @@ pub fn stream_mix_down_inject_table_dp4a(
 
 /// Fused decode step for a `RawTable` `mixer.up`: SMEM-quantize (and RHT-64
 /// rotate for `tc2`/`tc3`) `low`, compute `up` DP4A across all streams, reduce
-/// `mean_s(sigmoid(up_s) * normed_s) -> mixed`, and optionally quantize `mixed`.
+/// `mean_s(sigmoid(up_s) * normed_s) -> mixed`, and optionally quantize `mixed`
+/// (with optional block-64 RHT rotation when `out_rht64` is true).
 #[allow(clippy::too_many_arguments)]
 pub fn stream_mix_up_reduce_quant_table_dp4a(
     cuda: &Cuda,
@@ -450,10 +451,12 @@ pub fn stream_mix_up_reduce_quant_table_dp4a(
     up_bpr: usize,
     streams: usize,
     quant: Option<QuantTarget<'_>>,
+    out_rht64: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaStreamMixUpReduceQuantTableDp4aF32";
     if !format.group_valid()
         || !hidden.is_multiple_of(32)
+        || (quant.is_some() && out_rht64 && !hidden.is_multiple_of(64))
         || rank == 0
         || rank > 512
         || !rank.is_multiple_of(32)
@@ -503,6 +506,7 @@ pub fn stream_mix_up_reduce_quant_table_dp4a(
                 rank_c,
                 up_bpr_c,
                 streams_c,
+                i32::from(out_rht64),
                 cuda.stream,
             )
         },
@@ -3607,6 +3611,7 @@ mod tests {
                         xs: &mut d_fus_mxs,
                         cols: hidden,
                     }),
+                    false,
                 )
                 .expect("fus up+reduce+quant");
 

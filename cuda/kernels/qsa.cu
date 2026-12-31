@@ -1,5 +1,6 @@
 #include <climits>
 #include <cuda_runtime.h>
+#include "pdl.h"
 #include "rope.h"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
@@ -37,11 +38,13 @@ __global__ void qsa_average_tail_f32_kernel(
     int head_dim) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d < head_dim) {
+        MANTLE_PDL_WAIT();
         float sum = 0.0f;
         for (int r = 0; r < ratio; ++r) {
             sum += tail[(size_t)r * (size_t)head_dim + (size_t)d];
         }
         out[d] = sum / static_cast<float>(ratio);
+        MANTLE_PDL_TRIGGER();
     }
 }
 
@@ -93,7 +96,9 @@ __global__ void qsa_score_blocks_u64_kernel(
     if (block_idx >= complete_blocks) {
         return;
     }
+    MANTLE_PDL_WAIT();
     qsa_score_block_warp(keys_out, q, blocks, heads, head_dim, lane, block_idx);
+    MANTLE_PDL_TRIGGER();
 }
 
 // Decode graph variant: one query row, `cap_blocks` worth of warps, and the
@@ -116,14 +121,17 @@ __global__ void qsa_score_blocks_u64_dev_kernel(
     if (block_idx >= cap_blocks) {
         return;
     }
+    MANTLE_PDL_WAIT();
     const int complete = (*pos_ptr + 1) / ratio;
     if (block_idx >= complete) {
         if (lane == 0) {
             keys_out[block_idx] = 0;
         }
+        MANTLE_PDL_TRIGGER();
         return;
     }
     qsa_score_block_warp(keys_out, q, blocks, heads, head_dim, lane, block_idx);
+    MANTLE_PDL_TRIGGER();
 }
 
 // Find the keep-th largest packed key, then compact in block order. The
@@ -140,6 +148,7 @@ __global__ void qsa_select_rows_kernel(
     const int complete = end / ratio;
     keys += (size_t)blockIdx.x * pitch;
     selected += (size_t)blockIdx.x * (keep + 1) * ratio;
+    MANTLE_PDL_WAIT();
     if (tid == 0) {
         cutoff = 0;
         rank = keep;
@@ -182,6 +191,7 @@ __global__ void qsa_select_rows_kernel(
     }
     for (int j = tid; j < end % ratio; j += 256)
         selected[1 + keep * ratio + j] = complete * ratio + j;
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_pack_scores_u64_kernel(
@@ -190,7 +200,9 @@ __global__ void qsa_pack_scores_u64_kernel(
     int complete_blocks) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b < complete_blocks) {
+        MANTLE_PDL_WAIT();
         keys_out[b] = pack_score_key(scores[b], b);
+        MANTLE_PDL_TRIGGER();
     }
 }
 
@@ -200,8 +212,10 @@ __global__ void qsa_unpack_blocks_kernel(
     int keep) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < keep) {
+        MANTLE_PDL_WAIT();
         uint32_t inv_block = static_cast<uint32_t>(topk_keys[i] & 0xFFFFFFFFull);
         kept_unsorted[i] = static_cast<int>(0xFFFFFFFFu - inv_block);
+        MANTLE_PDL_TRIGGER();
     }
 }
 
@@ -222,6 +236,7 @@ __global__ void qsa_unpack_sort_expand_kernel(
     __shared__ int s_sorted[BLOCK_THREADS * ITEMS_PER_THREAD];
 
     const int tid = threadIdx.x;
+    MANTLE_PDL_WAIT();
     int items[ITEMS_PER_THREAD];
 #pragma unroll
     for (int k = 0; k < ITEMS_PER_THREAD; ++k) {
@@ -262,6 +277,7 @@ __global__ void qsa_unpack_sort_expand_kernel(
             selected_pos[idx] = complete_blocks * ratio + (idx - prefix_len);
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_expand_positions_kernel(
@@ -277,6 +293,7 @@ __global__ void qsa_expand_positions_kernel(
     if (idx >= total) {
         return;
     }
+    MANTLE_PDL_WAIT();
     if (idx < prefix_len) {
         int slot = idx / ratio;
         int rem = idx % ratio;
@@ -285,6 +302,7 @@ __global__ void qsa_expand_positions_kernel(
         int tail_offset = idx - prefix_len;
         selected_pos[idx] = complete_blocks * ratio + tail_offset;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // Decode graph variant: the prefix count and causal tail length come from
@@ -297,6 +315,7 @@ __global__ void qsa_expand_positions_dev_kernel(
     int keep,
     int ratio,
     const int* __restrict__ pos_ptr) {
+    MANTLE_PDL_WAIT();
     const int pos = *pos_ptr;
     const int complete_blocks = (pos + 1) / ratio;
     const int tail_len = pos + 1 - complete_blocks * ratio;
@@ -314,6 +333,7 @@ __global__ void qsa_expand_positions_dev_kernel(
         int tail_offset = idx - prefix_len;
         selected_pos[idx] = complete_blocks * ratio + tail_offset;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void gather_kv_f16_kernel(
@@ -324,6 +344,7 @@ __global__ void gather_kv_f16_kernel(
     const int* __restrict__ selected_pos,
     int kv_stride) {
     int row = blockIdx.x;
+    MANTLE_PDL_WAIT();
     int src_row = selected_pos[row];
     size_t dst_base = (size_t)row * (size_t)kv_stride;
     size_t src_base = (size_t)src_row * (size_t)kv_stride;
@@ -331,6 +352,7 @@ __global__ void gather_kv_f16_kernel(
         dst_k[dst_base + (size_t)col] = src_k[src_base + (size_t)col];
         dst_v[dst_base + (size_t)col] = src_v[src_base + (size_t)col];
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void gather_kv_q8_kernel(
@@ -346,6 +368,7 @@ __global__ void gather_kv_q8_kernel(
     int kv_stride,
     int blocks_per_row) {
     int row = blockIdx.x;
+    MANTLE_PDL_WAIT();
     int src_row = selected_pos[row];
     size_t dst_base = (size_t)row * (size_t)kv_stride;
     size_t src_base = (size_t)src_row * (size_t)kv_stride;
@@ -359,6 +382,7 @@ __global__ void gather_kv_q8_kernel(
         dst_k_scales[dst_sbase + (size_t)blk] = src_k_scales[src_sbase + (size_t)blk];
         dst_v_scales[dst_sbase + (size_t)blk] = src_v_scales[src_sbase + (size_t)blk];
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_compress_blocks_batch_f32_kernel(
@@ -391,6 +415,7 @@ __global__ void qsa_compress_blocks_batch_f32_kernel(
     float sum_sq = 0.0f;
     const int base_pos = block_idx * ratio;
     const float inv_ratio = 1.0f / static_cast<float>(ratio);
+    MANTLE_PDL_WAIT();
     for (int d = tid; d < head_dim; d += blockDim.x) {
         float sum = 0.0f;
         for (int r = 0; r < ratio; ++r) {
@@ -432,6 +457,7 @@ __global__ void qsa_compress_blocks_batch_f32_kernel(
             dst[i + rope_half] = x0 * s + x1 * c;
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_snapshot_tail_batch_f32_kernel(
@@ -451,6 +477,7 @@ __global__ void qsa_snapshot_tail_batch_f32_kernel(
     const size_t qk_stride = (size_t)(heads + 1) * (size_t)head_dim;
     const size_t key_off = (size_t)heads * (size_t)head_dim;
     float* snap_t = tail_snaps + (size_t)t * (size_t)ratio * (size_t)head_dim;
+    MANTLE_PDL_WAIT();
     for (int r = 0; r < ratio; ++r) {
         const int delta = (last % ratio + ratio - r) % ratio;
         const int p = last - delta;
@@ -471,6 +498,7 @@ __global__ void qsa_snapshot_tail_batch_f32_kernel(
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_update_tail_batch_f32_kernel(
@@ -492,9 +520,11 @@ __global__ void qsa_update_tail_batch_f32_kernel(
         + (size_t)(p - start_pos) * qk_stride
         + (size_t)heads * (size_t)head_dim;
     float* dst = tail + (size_t)(p % ratio) * (size_t)head_dim;
+    MANTLE_PDL_WAIT();
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         dst[d] = src[d];
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_prep_queries_batch_f32_kernel(
@@ -522,6 +552,7 @@ __global__ void qsa_prep_queries_batch_f32_kernel(
     const int tid = threadIdx.x;
 
     float sum_sq = 0.0f;
+    MANTLE_PDL_WAIT();
     for (int d = tid; d < head_dim; d += blockDim.x) {
         float v = src[d];
         sum_sq += v * v;
@@ -555,6 +586,7 @@ __global__ void qsa_prep_queries_batch_f32_kernel(
             dst[i + rope_half] = x0 * s + x1 * c;
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void qsa_step_tail_compress_f32_kernel(
@@ -572,6 +604,7 @@ __global__ void qsa_step_tail_compress_f32_kernel(
     float rope_scale,
     float eps,
     int max_blocks) {
+    MANTLE_PDL_WAIT();
     const int pos = pos_ptr ? *pos_ptr : pos_val;
     const int slot = pos % ratio;
     const int tid = threadIdx.x;
@@ -584,10 +617,12 @@ __global__ void qsa_step_tail_compress_f32_kernel(
     __syncthreads();
 
     if (slot + 1 != ratio) {
+        MANTLE_PDL_TRIGGER();
         return;
     }
     const int block_idx = pos / ratio;
     if (block_idx >= max_blocks) {
+        MANTLE_PDL_TRIGGER();
         return;
     }
 
@@ -634,6 +669,7 @@ __global__ void qsa_step_tail_compress_f32_kernel(
             dst[i + rope_half] = x0 * s + x1 * c;
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 #if MANTLE_HAS_CUB_TOPK
@@ -684,10 +720,10 @@ int mantleCudaQsaStepTailCompressF32(
     int block = 256;
     if (head_dim < 256) block = 128;
     if (head_dim < 128) block = 64;
-    qsa_step_tail_compress_f32_kernel<<<1, block, 0, stream>>>(
+    return static_cast<int>(mantle_launch_pdl(
+        stream, 1, block, 0, qsa_step_tail_compress_f32_kernel,
         tail, blocks_out, qk, k_norm, inv_freq, pos_ptr, pos_val,
-        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks);
-    return cudaGetLastError();
+        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks));
 }
 
 int mantleCudaQsaAverageTailF32(
@@ -701,8 +737,8 @@ int mantleCudaQsaAverageTailF32(
     }
     int block = 256;
     int grid = (head_dim + block - 1) / block;
-    qsa_average_tail_f32_kernel<<<grid, block, 0, stream>>>(out, tail, ratio, head_dim);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, qsa_average_tail_f32_kernel, out, tail, ratio, head_dim));
 }
 
 int mantleCudaQsaScoreBlocksU64(
@@ -719,9 +755,9 @@ int mantleCudaQsaScoreBlocksU64(
     constexpr int kWarpsPerBlock = 8;
     int threads = kWarpsPerBlock * 32;
     int grid = (complete_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    qsa_score_blocks_u64_kernel<<<grid, threads, 0, stream>>>(
-        keys_out, q, blocks, heads, head_dim, complete_blocks, 0, 0);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, threads, 0, qsa_score_blocks_u64_kernel,
+        keys_out, q, blocks, heads, head_dim, complete_blocks, 0, 0));
 }
 
 int mantleCudaQsaSelectRows(
@@ -734,13 +770,13 @@ int mantleCudaQsaSelectRows(
         return cudaErrorInvalidValue;
     const int pitch = (start_pos + rows) / ratio;
     dim3 grid((pitch + 7u) / 8, rows);
-    qsa_score_blocks_u64_kernel<<<grid, 256, 0, stream>>>(
+    cudaError_t err = mantle_launch_pdl(
+        stream, grid, 256, 0, qsa_score_blocks_u64_kernel,
         keys, q, blocks, heads, head_dim, pitch, start_pos, ratio);
-    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
-    qsa_select_rows_kernel<<<rows, 256, 0, stream>>>(
-        keys, selected, pitch, start_pos, keep, ratio);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, rows, 256, 0, qsa_select_rows_kernel,
+        keys, selected, pitch, start_pos, keep, ratio));
 }
 
 int mantleCudaQsaPackScoresU64(
@@ -753,8 +789,8 @@ int mantleCudaQsaPackScoresU64(
     }
     int block = 256;
     int grid = (complete_blocks + block - 1) / block;
-    qsa_pack_scores_u64_kernel<<<grid, block, 0, stream>>>(keys_out, scores, complete_blocks);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, qsa_pack_scores_u64_kernel, keys_out, scores, complete_blocks));
 }
 
 int mantleCudaQsaTopKTempBytes(
@@ -899,8 +935,8 @@ static cudaError_t qsa_topk_and_sort_blocks(
 
     int block = 256;
     int unpack_grid = (keep + block - 1) / block;
-    qsa_unpack_blocks_kernel<<<unpack_grid, block, 0, stream>>>(kept_unsorted, topk_keys, keep);
-    err = cudaGetLastError();
+    err = mantle_launch_pdl(
+        stream, unpack_grid, block, 0, qsa_unpack_blocks_kernel, kept_unsorted, topk_keys, keep);
     if (err != cudaSuccess) {
         return err;
     }
@@ -928,13 +964,14 @@ static cudaError_t qsa_launch_fused_unpack_sort_expand(
     const int* pos_ptr,
     cudaStream_t stream) {
     if (keep <= 512) {
-        qsa_unpack_sort_expand_kernel<256, 2><<<1, 256, 0, stream>>>(
+        return mantle_launch_pdl(
+            stream, 1, 256, 0, qsa_unpack_sort_expand_kernel<256, 2>,
             topk_keys, kept_sorted, selected_pos, keep, ratio, complete_blocks, tail_len, pos_ptr);
     } else {
-        qsa_unpack_sort_expand_kernel<256, 4><<<1, 256, 0, stream>>>(
+        return mantle_launch_pdl(
+            stream, 1, 256, 0, qsa_unpack_sort_expand_kernel<256, 4>,
             topk_keys, kept_sorted, selected_pos, keep, ratio, complete_blocks, tail_len, pos_ptr);
     }
-    return cudaGetLastError();
 }
 
 int mantleCudaQsaSelectPositions(
@@ -987,9 +1024,9 @@ int mantleCudaQsaSelectPositions(
     int block = 256;
     int total = keep * ratio + tail_len;
     int expand_grid = (total + block - 1) / block;
-    qsa_expand_positions_kernel<<<expand_grid, block, 0, stream>>>(
-        selected_pos, kept_sorted, keep, ratio, complete_blocks, tail_len);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, expand_grid, block, 0, qsa_expand_positions_kernel,
+        selected_pos, kept_sorted, keep, ratio, complete_blocks, tail_len));
 }
 
 int mantleCudaQsaScoreBlocksU64Dev(
@@ -1008,9 +1045,9 @@ int mantleCudaQsaScoreBlocksU64Dev(
     }
     constexpr int kWarpsPerBlock = 8;
     int grid = (cap_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    qsa_score_blocks_u64_dev_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-        keys_out, q, blocks, heads, head_dim, cap_blocks, ratio, pos_ptr);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, kWarpsPerBlock * 32, 0, qsa_score_blocks_u64_dev_kernel,
+        keys_out, q, blocks, heads, head_dim, cap_blocks, ratio, pos_ptr));
 }
 
 int mantleCudaQsaSelectPositionsDev(
@@ -1059,9 +1096,9 @@ int mantleCudaQsaSelectPositionsDev(
     int block = 256;
     int capacity_total = (keep + 1) * ratio;
     int expand_grid = (capacity_total + block - 1) / block;
-    qsa_expand_positions_dev_kernel<<<expand_grid, block, 0, stream>>>(
-        selected_pos, kept_sorted, keep, ratio, pos_ptr);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, expand_grid, block, 0, qsa_expand_positions_dev_kernel,
+        selected_pos, kept_sorted, keep, ratio, pos_ptr));
 }
 
 int mantleCudaGatherKvF16(
@@ -1078,9 +1115,9 @@ int mantleCudaGatherKvF16(
         return cudaErrorInvalidValue;
     }
     int block = 256;
-    gather_kv_f16_kernel<<<selected_len, block, 0, stream>>>(
-        dst_k, dst_v, src_k, src_v, selected_pos, kv_stride);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, selected_len, block, 0, gather_kv_f16_kernel,
+        dst_k, dst_v, src_k, src_v, selected_pos, kv_stride));
 }
 
 int mantleCudaGatherKvQ8(
@@ -1103,11 +1140,11 @@ int mantleCudaGatherKvQ8(
         return cudaErrorInvalidValue;
     }
     int block = 256;
-    gather_kv_q8_kernel<<<selected_len, block, 0, stream>>>(
+    return static_cast<int>(mantle_launch_pdl(
+        stream, selected_len, block, 0, gather_kv_q8_kernel,
         dst_k, dst_k_scales, dst_v, dst_v_scales,
         src_k, src_k_scales, src_v, src_v_scales,
-        selected_pos, kv_stride, blocks_per_row);
-    return cudaGetLastError();
+        selected_pos, kv_stride, blocks_per_row));
 }
 
 int mantleCudaQsaCompressBlocksBatchF32(
@@ -1146,10 +1183,10 @@ int mantleCudaQsaCompressBlocksBatchF32(
     int block = 256;
     if (head_dim < 256) block = 128;
     if (head_dim < 128) block = 64;
-    qsa_compress_blocks_batch_f32_kernel<<<new_blocks, block, 0, stream>>>(
+    return static_cast<int>(mantle_launch_pdl(
+        stream, new_blocks, block, 0, qsa_compress_blocks_batch_f32_kernel,
         blocks_out, qk_batch, tail, k_norm, inv_freq, start_pos, first_block,
-        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks);
-    return cudaGetLastError();
+        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks));
 }
 
 int mantleCudaQsaSnapshotTailBatchF32(
@@ -1172,9 +1209,9 @@ int mantleCudaQsaSnapshotTailBatchF32(
     int block = 256;
     if (head_dim < 256) block = 128;
     if (head_dim < 128) block = 64;
-    qsa_snapshot_tail_batch_f32_kernel<<<n_rows, block, 0, stream>>>(
-        tail_snaps, tail, qk_batch, start_pos, n_rows, heads, head_dim, ratio);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, n_rows, block, 0, qsa_snapshot_tail_batch_f32_kernel,
+        tail_snaps, tail, qk_batch, start_pos, n_rows, heads, head_dim, ratio));
 }
 
 int mantleCudaQsaUpdateTailBatchF32(
@@ -1200,9 +1237,9 @@ int mantleCudaQsaUpdateTailBatchF32(
     int block = 256;
     if (head_dim < 256) block = 128;
     if (head_dim < 128) block = 64;
-    qsa_update_tail_batch_f32_kernel<<<tail_rows, block, 0, stream>>>(
-        tail, qk_batch, start_pos, first_tail_pos, tail_rows, heads, head_dim, ratio);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, tail_rows, block, 0, qsa_update_tail_batch_f32_kernel,
+        tail, qk_batch, start_pos, first_tail_pos, tail_rows, heads, head_dim, ratio));
 }
 
 int mantleCudaQsaPrepQueriesBatchF32(
@@ -1237,10 +1274,10 @@ int mantleCudaQsaPrepQueriesBatchF32(
     if (head_dim < 256) block = 128;
     if (head_dim < 128) block = 64;
     dim3 grid(out_rows, heads);
-    qsa_prep_queries_batch_f32_kernel<<<grid, block, 0, stream>>>(
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, qsa_prep_queries_batch_f32_kernel,
         q_out, qk_batch, q_norm, inv_freq, start_pos, row_offset,
-        heads, head_dim, rope_half, rope_scale, eps);
-    return cudaGetLastError();
+        heads, head_dim, rope_half, rope_scale, eps));
 }
 
 } // extern "C"

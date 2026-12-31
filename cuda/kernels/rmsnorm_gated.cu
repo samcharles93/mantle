@@ -30,6 +30,7 @@ __global__ void rmsnorm_gated_f32_kernel(
     __shared__ float scale;
     const int tid = threadIdx.x;
 
+    MANTLE_PDL_WAIT();
     float sum_sq = 0.0f;
     if (NormBeforeGate) {
         for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
@@ -105,19 +106,23 @@ int mantleCudaRMSNormGatedHeadsQuantF32(
     if (head_dim < 256) blockSize = 128;
     if (head_dim < 128) blockSize = 64;
     if (norm_before_gate && sigmoid_gate) {
-        rmsnorm_gated_f32_kernel<true, true>
-            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, xq, xs, eps, head_dim);
-    } else if (norm_before_gate) {
-        rmsnorm_gated_f32_kernel<true, false>
-            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, xq, xs, eps, head_dim);
-    } else if (sigmoid_gate) {
-        rmsnorm_gated_f32_kernel<false, true>
-            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, xq, xs, eps, head_dim);
-    } else {
-        rmsnorm_gated_f32_kernel<false, false>
-            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, xq, xs, eps, head_dim);
+        return mantle_launch_pdl(
+            stream, dim3(n_heads), dim3(blockSize), 0,
+            rmsnorm_gated_f32_kernel<true, true>, out, y, z, weight, xq, xs, eps, head_dim);
     }
-    return cudaGetLastError();
+    if (norm_before_gate) {
+        return mantle_launch_pdl(
+            stream, dim3(n_heads), dim3(blockSize), 0,
+            rmsnorm_gated_f32_kernel<true, false>, out, y, z, weight, xq, xs, eps, head_dim);
+    }
+    if (sigmoid_gate) {
+        return mantle_launch_pdl(
+            stream, dim3(n_heads), dim3(blockSize), 0,
+            rmsnorm_gated_f32_kernel<false, true>, out, y, z, weight, xq, xs, eps, head_dim);
+    }
+    return mantle_launch_pdl(
+        stream, dim3(n_heads), dim3(blockSize), 0,
+        rmsnorm_gated_f32_kernel<false, false>, out, y, z, weight, xq, xs, eps, head_dim);
 }
 
 int mantleCudaRMSNormGatedHeadsF32(

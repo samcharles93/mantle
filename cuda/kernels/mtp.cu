@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "pdl.h"
 
 namespace {
 
@@ -19,12 +20,14 @@ __global__ void mtp_mix_taps_f32_kernel(
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n_rows || d >= hidden) return;
 
+    MANTLE_PDL_WAIT();
     float sum = 0.0f;
     for (int s = 0; s < num_taps; ++s) {
         const size_t off = ((size_t)s * (size_t)tap_cap + (size_t)row) * (size_t)hidden + (size_t)d;
         sum += alpha[s] * taps[off];
     }
     out[(size_t)row * (size_t)hidden + (size_t)d] = sum;
+    MANTLE_PDL_TRIGGER();
 }
 
 // Non-causal block attention for MTP drafting (one warp per (row, head)).
@@ -167,9 +170,11 @@ __global__ void attention_mtp_block_f16_kernel(
     float scale,
     int window)
 {
+    MANTLE_PDL_WAIT();
     attention_mtp_block_f16_body<DPL>(
         q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
         group, cache_len, scale, window);
+    MANTLE_PDL_TRIGGER();
 }
 
 template <int DPL>
@@ -190,9 +195,11 @@ __global__ void attention_mtp_block_f16_dev_kernel(
     float scale,
     int window)
 {
+    MANTLE_PDL_WAIT();
     attention_mtp_block_f16_body<DPL>(
         q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr[0], kv_stride, head_dim, n_head,
         group, cache_len, scale, window);
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void mtp_copy_f_rnn_dev_kernel(
@@ -202,12 +209,17 @@ __global__ void mtp_copy_f_rnn_dev_kernel(
     int ring_len,
     int hidden)
 {
-    const int pos = pos_ptr[0];
-    if (pos <= 0) return;
-    const int slot = (pos - 1) % ring_len;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hidden) return;
+    MANTLE_PDL_WAIT();
+    const int pos = pos_ptr[0];
+    if (pos <= 0) {
+        MANTLE_PDL_TRIGGER();
+        return;
+    }
+    const int slot = (pos - 1) % ring_len;
     dst[i] = ring[(size_t)slot * (size_t)hidden + (size_t)i];
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void mtp_markov_step_f32_kernel(
@@ -219,6 +231,7 @@ __global__ void mtp_markov_step_f32_kernel(
 {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rank) return;
+    MANTLE_PDL_WAIT();
     const float j0 = joint[r] + bias[r];
     const float j1 = joint[rank + r] + bias[rank + r];
     const float j2 = joint[2 * rank + r] + bias[2 * rank + r];
@@ -226,6 +239,7 @@ __global__ void mtp_markov_step_f32_kernel(
     const float cand = tanhf(j1);
     state[r] = gate * state[r] + (1.0f - gate) * cand;
     markov[r] = tanhf(j2);
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void mtp_add_hidden_f32_kernel(
@@ -237,7 +251,9 @@ __global__ void mtp_add_hidden_f32_kernel(
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hidden) return;
+    MANTLE_PDL_WAIT();
     out[i] = h_row[i] + delta_h[i] + bias[i];
+    MANTLE_PDL_TRIGGER();
 }
 
 template <typename Kernel, typename A, typename B, typename C, typename D>
@@ -255,8 +271,7 @@ int launch_mtp_elemwise_f32(
     }
     const int block = 256;
     const unsigned grid = (unsigned)((n + block - 1) / block);
-    kernel<<<grid, block, 0, stream>>>(a, b, c, d, n);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(stream, grid, block, 0, kernel, a, b, c, d, n));
 }
 
 } // namespace
@@ -279,9 +294,9 @@ __host__ int mantleCudaMtpMixTapsF32(
     }
     const int block = 256;
     dim3 grid((unsigned)((hidden + block - 1) / block), (unsigned)n_rows);
-    mtp_mix_taps_f32_kernel<<<grid, block, 0, stream>>>(
-        out, taps, alpha, num_taps, tap_cap, n_rows, hidden);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, mtp_mix_taps_f32_kernel,
+        out, taps, alpha, num_taps, tap_cap, n_rows, hidden));
 }
 
 __host__ int mantleCudaAttentionMtpBlockF16(
@@ -310,23 +325,26 @@ __host__ int mantleCudaAttentionMtpBlockF16(
     dim3 grid((unsigned)block_len, (unsigned)n_head);
     const int group = n_head / kv_heads;
     if (head_dim <= 64) {
-        attention_mtp_block_f16_kernel<2><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_kernel<2>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else if (head_dim <= 128) {
-        attention_mtp_block_f16_kernel<4><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_kernel<4>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else if (head_dim <= 256) {
-        attention_mtp_block_f16_kernel<8><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_kernel<8>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else {
-        attention_mtp_block_f16_kernel<MTP_MAX_DPL><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_kernel<MTP_MAX_DPL>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     }
-    return cudaGetLastError();
 }
 
 __host__ int mantleCudaAttentionMtpBlockF16Dev(
@@ -355,23 +373,26 @@ __host__ int mantleCudaAttentionMtpBlockF16Dev(
     dim3 grid((unsigned)block_len, (unsigned)n_head);
     const int group = n_head / kv_heads;
     if (head_dim <= 64) {
-        attention_mtp_block_f16_dev_kernel<2><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_dev_kernel<2>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else if (head_dim <= 128) {
-        attention_mtp_block_f16_dev_kernel<4><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_dev_kernel<4>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else if (head_dim <= 256) {
-        attention_mtp_block_f16_dev_kernel<8><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_dev_kernel<8>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     } else {
-        attention_mtp_block_f16_dev_kernel<MTP_MAX_DPL><<<grid, 32, 0, stream>>>(
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, 32, 0, attention_mtp_block_f16_dev_kernel<MTP_MAX_DPL>,
             q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
-            group, cache_len, scale, window);
+            group, cache_len, scale, window));
     }
-    return cudaGetLastError();
 }
 
 __host__ int mantleCudaMtpCopyFRnnDev(
@@ -387,8 +408,8 @@ __host__ int mantleCudaMtpCopyFRnnDev(
     }
     const int block = 256;
     const unsigned grid = (unsigned)((hidden + block - 1) / block);
-    mtp_copy_f_rnn_dev_kernel<<<grid, block, 0, stream>>>(dst, ring, pos_ptr, ring_len, hidden);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, block, 0, mtp_copy_f_rnn_dev_kernel, dst, ring, pos_ptr, ring_len, hidden));
 }
 
 __host__ int mantleCudaMtpMarkovStepF32(

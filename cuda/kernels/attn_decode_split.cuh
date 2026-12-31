@@ -1539,6 +1539,7 @@ namespace
         a.part_l[part_row] = l[g];
       }
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   template <int MODE>

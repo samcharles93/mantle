@@ -129,6 +129,7 @@ __global__ void df_residual_rmsnorm_kernel(
   const int warp = tid / DF_WARP;
   const int warps = blockDim.x / DF_WARP;
 
+  MANTLE_PDL_WAIT();
   float v[K];
 #pragma unroll
   for (int k = 0; k < K; ++k) {
@@ -316,6 +317,7 @@ __global__ void df_qk_prep_kernel(
   }
   const size_t head_off = static_cast<size_t>(h) * head_dim;
   const size_t base = row_off + head_off;
+  MANTLE_PDL_WAIT();
   const int pos_val = (pos_ptr ? *pos_ptr : pos) + row;
   if (head_dim <= 256) {
     df_prep_head(src + base, bias ? bias + head_off : nullptr, w, inv_freq,
@@ -327,6 +329,7 @@ __global__ void df_qk_prep_kernel(
     df_prep_head(src + base, bias ? bias + head_off : nullptr, w, inv_freq,
                  dst + base, red, pos_val, rope_scale, head_dim, half, eps);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // Fused Q/K norm+RoPE + V optional bias/norm + Q8 or F16 K/V cache store.
@@ -337,6 +340,7 @@ __global__ void df_qk_prep_store_kv_kernel(const DecodeQkPrepStoreArgs a) {
   __shared__ float kv_tmp[1024];
   const int head = blockIdx.x;
   const int tid = threadIdx.x;
+  MANTLE_PDL_WAIT();
   const int kv_pos_val = a.pos_ptr ? *a.pos_ptr : a.pos;
   const int rope_pos_val = a.rope_pos_ptr ? *a.rope_pos_ptr : kv_pos_val;
 
@@ -406,6 +410,7 @@ __global__ void df_act_mul_quant_kernel(const float *__restrict__ gate,
   const int idx = blk * DF_QBLOCK + lane;
   const int valid = idx < n;
   float value = 0.0f;
+  MANTLE_PDL_WAIT();
   if (valid) {
     const float g = gate[idx];
     const float u = up[idx];
@@ -437,63 +442,65 @@ __global__ void df_embed_gather_kernel(float *__restrict__ out,
                                        int cols, int stride, int blocks_per_row,
                                        float multiplier, float mu_p) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= cols)
-    return;
-  const int r_val = row_ptr ? *row_ptr : row;
-  const size_t r = static_cast<size_t>(r_val);
-  const int block = col >> 5;
-  const int in_block = col & 31;
-  float v;
-  if (format == 0) {
-    const uint16_t raw = static_cast<const uint16_t *>(data)[r * stride + col];
-    v = __uint_as_float(static_cast<uint32_t>(raw) << 16);
-  } else if (format == 1) {
-    v = static_cast<const float *>(data)[r * stride + col];
-  } else if (format == 2) {
-    const size_t blk = r * blocks_per_row + block;
-    const int8_t code = static_cast<const int8_t *>(data)[blk * 32 + in_block];
-    v = static_cast<float>(code) * static_cast<const float *>(scales)[blk];
-  } else if (format == 3) {
-    const size_t blk = r * blocks_per_row + block;
-    const size_t super_row = r * ((blocks_per_row + 7) / 8);
-    const float super_scale = __half2float(
-        __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
-    const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
-    if (super_scale == 0.0f || u6 == 0) {
-      v = 0.0f;
+  if (col < cols) {
+    MANTLE_PDL_WAIT();
+    const int r_val = row_ptr ? *row_ptr : row;
+    const size_t r = static_cast<size_t>(r_val);
+    const int block = col >> 5;
+    const int in_block = col & 31;
+    float v;
+    if (format == 0) {
+      const uint16_t raw = static_cast<const uint16_t *>(data)[r * stride + col];
+      v = __uint_as_float(static_cast<uint32_t>(raw) << 16);
+    } else if (format == 1) {
+      v = static_cast<const float *>(data)[r * stride + col];
+    } else if (format == 2) {
+      const size_t blk = r * blocks_per_row + block;
+      const int8_t code = static_cast<const int8_t *>(data)[blk * 32 + in_block];
+      v = static_cast<float>(code) * static_cast<const float *>(scales)[blk];
+    } else if (format == 3) {
+      const size_t blk = r * blocks_per_row + block;
+      const size_t super_row = r * ((blocks_per_row + 7) / 8);
+      const float super_scale = __half2float(
+          __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
+      const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
+      if (super_scale == 0.0f || u6 == 0) {
+        v = 0.0f;
+      } else {
+        const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+        const uint8_t packed =
+            static_cast<const uint8_t *>(data)[blk * 16 + (in_block >> 1)];
+        const uint8_t nib = (in_block & 1) ? (packed >> 4) : (packed & 0x0F);
+        const int code = nib < 8 ? static_cast<int>(nib) : static_cast<int>(nib) - 16;
+        v = static_cast<float>(code) * s;
+      }
     } else {
-      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
-      const uint8_t packed =
-          static_cast<const uint8_t *>(data)[blk * 16 + (in_block >> 1)];
-      const uint8_t nib = (in_block & 1) ? (packed >> 4) : (packed & 0x0F);
-      const int code = nib < 8 ? static_cast<int>(nib) : static_cast<int>(nib) - 16;
-      v = static_cast<float>(code) * s;
+      const size_t blk = r * blocks_per_row + block;
+      const size_t super_row = r * ((blocks_per_row + 7) / 8);
+      const float super_scale = __half2float(
+          __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
+      const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
+      if (super_scale == 0.0f || u6 == 0) {
+        v = 0.0f;
+      } else {
+        const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+        const uint8_t *qb = static_cast<const uint8_t *>(data) + blk * 24;
+        const int off = (in_block >> 2) * 3;
+        const uint32_t word = static_cast<uint32_t>(qb[off]) |
+                              (static_cast<uint32_t>(qb[off + 1]) << 8) |
+                              (static_cast<uint32_t>(qb[off + 2]) << 16);
+        const uint32_t raw6 = (word >> ((in_block & 3) * 6)) & 0x3Fu;
+        const int code = (raw6 & 32u) ? (static_cast<int>(raw6) - 64) : static_cast<int>(raw6);
+        v = static_cast<float>(code) * s;
+      }
     }
-  } else {
-    const size_t blk = r * blocks_per_row + block;
-    const size_t super_row = r * ((blocks_per_row + 7) / 8);
-    const float super_scale = __half2float(
-        __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
-    const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
-    if (super_scale == 0.0f || u6 == 0) {
-      v = 0.0f;
-    } else {
-      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
-      const uint8_t *qb = static_cast<const uint8_t *>(data) + blk * 24;
-      const int off = (in_block >> 2) * 3;
-      const uint32_t word = static_cast<uint32_t>(qb[off]) |
-                            (static_cast<uint32_t>(qb[off + 1]) << 8) |
-                            (static_cast<uint32_t>(qb[off + 2]) << 16);
-      const uint32_t raw6 = (word >> ((in_block & 3) * 6)) & 0x3Fu;
-      const int code = (raw6 & 32u) ? (static_cast<int>(raw6) - 64) : static_cast<int>(raw6);
-      v = static_cast<float>(code) * s;
-    }
+    if (multiplier != 1.0f)
+      v = __fmul_rn(v, multiplier);
+    if (mu_p != 1.0f)
+      v = __fmul_rn(v, mu_p);
+    out[col] = v;
   }
-  if (multiplier != 1.0f)
-    v = __fmul_rn(v, multiplier);
-  if (mu_p != 1.0f)
-    v = __fmul_rn(v, mu_p);
-  out[col] = v;
+  MANTLE_PDL_TRIGGER();
 }
 
 static int launch_decode_qk_prep(
@@ -512,10 +519,10 @@ static int launch_decode_qk_prep(
   const int threads = df_norm_threads(head_dim);
   const dim3 grid(static_cast<unsigned>(n_rows),
                   static_cast<unsigned>(n_heads_q + n_heads_k));
-  df_qk_prep_kernel<<<grid, threads, 0, stream>>>(
-      q_in, k_in, q_out, k_out, q_bias, k_bias, q_w, k_w, inv_freq, pos_ptr,
-      pos, rope_scale, head_dim, half, n_heads_q, n_heads_k, eps);
-  return static_cast<int>(cudaGetLastError());
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, dim3(threads), 0, df_qk_prep_kernel, q_in, k_in, q_out,
+      k_out, q_bias, k_bias, q_w, k_w, inv_freq, pos_ptr, pos, rope_scale,
+      head_dim, half, n_heads_q, n_heads_k, eps));
 }
 
 static int launch_decode_embed_gather(
@@ -525,10 +532,10 @@ static int launch_decode_embed_gather(
   if (!out || !data || (!row_ptr && row < 0) || cols <= 0 || format < 0 ||
       format > 4 || (format >= 2 && !scales) || (format >= 3 && !sub_scales))
     return cudaErrorInvalidValue;
-  df_embed_gather_kernel<<<(cols + 255) / 256, 256, 0, stream>>>(
+  return static_cast<int>(mantle_launch_pdl(
+      stream, dim3((cols + 255) / 256), dim3(256), 0, df_embed_gather_kernel,
       out, data, scales, sub_scales, format, row_ptr, row, cols, stride,
-      blocks_per_row, multiplier, mu_p);
-  return static_cast<int>(cudaGetLastError());
+      blocks_per_row, multiplier, mu_p));
 }
 
 template <bool IsQ8>
@@ -576,21 +583,25 @@ int mantleCudaDecodeResidualRmsNormRows(
   const int threads = wide ? df_row_threads(n) : df_norm_threads(n);
   const int per_thread = (n + threads - 1) / threads;
   const unsigned grid = static_cast<unsigned>(n_rows);
-#define DF_LAUNCH(K)                                                          \
-  do {                                                                        \
-    if (wide)                                                                 \
-      df_residual_rmsnorm_kernel<(K > 16 ? 16 : K), false, true>              \
-          <<<1, threads, 0, stream>>>(x, branch, post_w, norm_w, out, xq, xs, \
-                                      n, quant_cols, eps, post_eps,           \
-                                      res_scale, round_x, round_norm);        \
-    else if (n_rows == 1)                                                     \
-      df_residual_rmsnorm_kernel<K, false, false><<<1, threads, 0, stream>>>( \
-          x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
-          post_eps, res_scale, round_x, round_norm);                          \
-    else                                                                      \
-      df_residual_rmsnorm_kernel<K, true, false><<<grid, threads, 0, stream>>>( \
-          x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
-          post_eps, res_scale, round_x, round_norm);                          \
+#define DF_LAUNCH(K)                                                           \
+  do {                                                                         \
+    if (wide)                                                                  \
+      return static_cast<int>(mantle_launch_pdl(                               \
+          stream, dim3(1), dim3(threads), 0,                                   \
+          df_residual_rmsnorm_kernel<(K > 16 ? 16 : K), false, true>, x,       \
+          branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps, post_eps,   \
+          res_scale, round_x, round_norm));                                    \
+    if (n_rows == 1)                                                           \
+      return static_cast<int>(mantle_launch_pdl(                               \
+          stream, dim3(1), dim3(threads), 0,                                   \
+          df_residual_rmsnorm_kernel<K, false, false>, x, branch, post_w,      \
+          norm_w, out, xq, xs, n, quant_cols, eps, post_eps, res_scale,        \
+          round_x, round_norm));                                               \
+    return static_cast<int>(mantle_launch_pdl(                                 \
+        stream, dim3(grid), dim3(threads), 0,                                  \
+        df_residual_rmsnorm_kernel<K, true, false>, x, branch, post_w,         \
+        norm_w, out, xq, xs, n, quant_cols, eps, post_eps, res_scale,          \
+        round_x, round_norm));                                                 \
   } while (0)
   if (per_thread <= 1)
     DF_LAUNCH(1);
@@ -609,7 +620,6 @@ int mantleCudaDecodeResidualRmsNormRows(
   else
     return cudaErrorInvalidValue;
 #undef DF_LAUNCH
-  return static_cast<int>(cudaGetLastError());
 }
 
 int mantleCudaDecodeResidualRmsNorm(
@@ -693,10 +703,10 @@ int mantleCudaDecodeActMulQuant(const float *gate, const float *up, float *out,
     return cudaErrorInvalidValue;
   const int blocks = (n + DF_QBLOCK - 1) / DF_QBLOCK;
   const int warps_per_block = 8;
-  df_act_mul_quant_kernel<<<(blocks + warps_per_block - 1) / warps_per_block,
-                            warps_per_block * DF_WARP, 0, stream>>>(
-      gate, up, out, xq, xs, n, act);
-  return static_cast<int>(cudaGetLastError());
+  return static_cast<int>(mantle_launch_pdl(
+      stream, dim3((blocks + warps_per_block - 1) / warps_per_block),
+      dim3(warps_per_block * DF_WARP), 0, df_act_mul_quant_kernel, gate, up,
+      out, xq, xs, n, act));
 }
 
 int mantleCudaDecodeEmbedGather(float *out, const void *data,

@@ -6,6 +6,7 @@
 
 #include "attn_decode_split.cuh"
 #include "kv_fp4.h"
+#include "pdl.h"
 #include "quant_act.h"
 
 #define Q8_BLOCK_SIZE 32
@@ -70,6 +71,7 @@ __global__ void quant_matvec_k4_f32_rows_kernel(
   for (int r = 0; r < ROWS; r++)
     sum[r] = 0.0f;
 
+  MANTLE_PDL_WAIT();
   for (int b = lane; b < blocks_per_row; b += WARP_SIZE)
   {
     const float4 *xb = reinterpret_cast<const float4 *>(x + b * 32);
@@ -133,6 +135,7 @@ __global__ void quant_matvec_k4_f32_rows_kernel(
     if (lane == 0 && row0 + r < rows)
       y[row0 + r] = total;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 extern "C"
@@ -155,6 +158,7 @@ extern "C"
     const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
+    MANTLE_PDL_WAIT();
     for (int b = 0; b < full_blocks; b++)
     {
       const float s = __ldg(scales + row_block_base + b);
@@ -204,6 +208,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void quant_matvec_int8_blocks_f32_xshared_kernel(
@@ -214,6 +219,7 @@ extern "C"
     extern __shared__ float shared_x[];
 
     const int tid = threadIdx.x;
+    MANTLE_PDL_WAIT();
     for (int i = tid; i < cols; i += blockDim.x)
     {
       shared_x[i] = __ldg(x + i);
@@ -262,6 +268,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   // ---------------------------------------------------------------------------
@@ -425,6 +432,7 @@ extern "C"
     const size_t row_block_base = static_cast<size_t>(lrow) * blocksPerRow;
     const int full_blocks = min(blocksPerRow, cols >> 5);
 
+    MANTLE_PDL_WAIT();
     float sum = 0.0f;
     if (act == 0)
       qmv_row_dot<0>(q, scales, xUp, xGate, row_block_base, full_blocks,
@@ -441,6 +449,7 @@ extern "C"
     {
       segs[seg].y[lrow] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void softmax_rows_optimized_kernel(float *__restrict__ __align__(16)
@@ -468,6 +477,7 @@ extern "C"
     // an aligned row whose width is not a multiple of four).
     const bool vectorized = (static_cast<size_t>(row) * cols & 3) == 0;
 
+    MANTLE_PDL_WAIT();
     float local_max = -INFINITY;
     for (size_t i = static_cast<size_t>(tid) * 4; i < static_cast<size_t>(cols);
          i += static_cast<size_t>(blockDim.x) * 4)
@@ -567,6 +577,7 @@ extern "C"
         }
       }
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void
@@ -587,6 +598,7 @@ extern "C"
     const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
+    MANTLE_PDL_WAIT();
     for (int b = 0; b < full_blocks; b++)
     {
       const float s = f16_to_f32(__ldg(scales_f16 + row_block_base + b));
@@ -624,6 +636,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void quant_matvec_q4_f32_xshared_kernel(
@@ -634,6 +647,7 @@ extern "C"
     extern __shared__ float shared_x[];
 
     const int tid = threadIdx.x;
+    MANTLE_PDL_WAIT();
     for (int i = tid; i < cols; i += blockDim.x)
     {
       shared_x[i] = __ldg(x + i);
@@ -687,6 +701,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __device__ __forceinline__ int decode_k6_code(const uint8_t *__restrict__ qb,
@@ -721,6 +736,7 @@ extern "C"
     const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
+    MANTLE_PDL_WAIT();
     for (int b = 0; b < full_blocks; b++)
     {
       const float super_scale =
@@ -758,6 +774,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void
@@ -781,6 +798,7 @@ extern "C"
     const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
+    MANTLE_PDL_WAIT();
     for (int b = 0; b < full_blocks; b++)
     {
       const float super_scale =
@@ -823,6 +841,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void quant_matvec_k4_f32_xshared_kernel(
@@ -835,6 +854,7 @@ extern "C"
     extern __shared__ float shared_x[];
 
     const int tid = threadIdx.x;
+    MANTLE_PDL_WAIT();
     for (int i = tid; i < cols; i += blockDim.x)
     {
       shared_x[i] = __ldg(x + i);
@@ -895,6 +915,7 @@ extern "C"
     {
       y[row] = warp_sum;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void dequantize_q4_to_f16_kernel(
@@ -970,10 +991,12 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     const float g = gate[idx];
     const float u = up[idx];
     const float s = 1.0f / (1.0f + __expf(-g));
     out[idx] = (g * s) * u;
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void gelu_mul_f32_kernel(const float *__restrict__ gate,
@@ -983,11 +1006,13 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     const float g = gate[idx];
     const float u = up[idx];
     const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
     const float act = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
     out[idx] = act * u;
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void convert_f32_to_f16_kernel(const float *__restrict__ in,
@@ -996,7 +1021,9 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     out[idx] = __half_as_ushort(__float2half(in[idx]));
+    MANTLE_PDL_TRIGGER();
   }
 
   __device__ __forceinline__ uint16_t f32_to_bf16(float f)
@@ -1012,7 +1039,9 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     out[idx] = f32_to_bf16(in[idx]);
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void convert_bf16_to_f32_kernel(const uint16_t *__restrict__ in,
@@ -1021,7 +1050,9 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     out[idx] = __uint_as_float(static_cast<uint32_t>(in[idx]) << 16);
+    MANTLE_PDL_TRIGGER();
   }
 
   __global__ void argmax_rows_f32_kernel(const float *__restrict__ x, int n,
@@ -1035,6 +1066,7 @@ extern "C"
     const int tid = threadIdx.x;
     float best_val = -FLT_MAX;
     int best_idx = 0;
+    MANTLE_PDL_WAIT();
     for (size_t i = tid; i < static_cast<size_t>(n); i += blockDim.x)
     {
       const float v = row[i];
@@ -1066,6 +1098,7 @@ extern "C"
     {
       out_idx[blockIdx.x] = s_idx[0];
     }
+    MANTLE_PDL_TRIGGER();
   }
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1211,6 +1244,7 @@ namespace
     // shared memory, because their length is only known at launch.
     float acc_r[LANE_ELEMS];
     float q_r[LANE_ELEMS];
+    MANTLE_PDL_WAIT();
     if constexpr (ELEMS > 0)
     {
 #pragma unroll
@@ -1417,6 +1451,7 @@ namespace
           a.out[q_off + d] = acc_s[d] * inv_l;
         }
       }
+      MANTLE_PDL_TRIGGER();
       return;
     }
 
@@ -1442,6 +1477,7 @@ namespace
       a.part_m[part_row] = m;
       a.part_l[part_row] = l;
     }
+    MANTLE_PDL_TRIGGER();
   }
 
   template <typename Q, typename S, typename XSharedKernel, typename BaseKernel>
@@ -1464,15 +1500,13 @@ namespace
         shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
     if (use_xshared)
     {
-      xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
+      return (int)mantle_launch_pdl(
+          stream, grid, block, shared_x_bytes, xshared_kernel,
           q, scales, x, y, rows, blocksPerRow, cols);
     }
-    else
-    {
-      base_kernel<<<grid, block, 0, stream>>>(
-          q, scales, x, y, rows, blocksPerRow, cols);
-    }
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(
+        stream, grid, block, 0, base_kernel,
+        q, scales, x, y, rows, blocksPerRow, cols);
   }
 
   // `extern "C"` reopens for the exported launchers; everything between the
@@ -1515,6 +1549,7 @@ extern "C"
     __shared__ float s_inv_l;
     __shared__ float4 s_acc[REDUCE_THREADS];
 
+    MANTLE_PDL_WAIT();
     if (n_chunks <= MAX_FAST_CHUNKS)
     {
       // Phase 1: global max and chunk weights across all chunks in parallel.
@@ -1650,6 +1685,7 @@ extern "C"
               out_xs[out_off >> 5] = d;
           }
         }
+        MANTLE_PDL_TRIGGER();
         return;
       }
 
@@ -1685,6 +1721,7 @@ extern "C"
           mantle_quantize_block_32(val, valid, d & 31, out_xq, out_xs, blk);
         }
       }
+      MANTLE_PDL_TRIGGER();
       return;
     }
 
@@ -1736,6 +1773,7 @@ extern "C"
         mantle_quantize_block_32(val, valid, d & 31, out_xq, out_xs, blk);
       }
     }
+    MANTLE_PDL_TRIGGER();
   }
   // Batched variant of attention_inner_f16_cache_f32_kernel. One block per
   // (query row, head) pair: blockIdx.x selects the query row and blockIdx.y the
@@ -2080,7 +2118,9 @@ extern "C"
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<size_t>(n))
       return;
+    MANTLE_PDL_WAIT();
     data[idx] = tanhf(data[idx] / softcap) * softcap;
+    MANTLE_PDL_TRIGGER();
   }
 
   int mantleCudaSoftmaxRowsF32(float *data, int rows, int cols,
@@ -2095,23 +2135,24 @@ extern "C"
     dim3 block(threads);
     dim3 grid(rows);
 
-    softmax_rows_optimized_kernel<<<grid, block, 0, stream>>>(data, rows, cols);
-
-    cudaError_t err = cudaGetLastError();
-    return (int)err;
+    return (int)mantle_launch_pdl(stream, grid, block, 0,
+                                  softmax_rows_optimized_kernel, data, rows,
+                                  cols);
   }
 
-  static void qmv_launch_multi(QuantMatVecSegArray sa,
-                               const float *xUp, const float *xGate, int act,
-                               int cols, int blocksPerRow, cudaStream_t stream)
+  static cudaError_t qmv_launch_multi(QuantMatVecSegArray sa,
+                                      const float *xUp, const float *xGate,
+                                      int act, int cols, int blocksPerRow,
+                                      cudaStream_t stream)
   {
     const int threads = QMV_ROWS_PER_BLOCK_DEF * WARP_SIZE;
     dim3 block(threads);
     dim3 grid(static_cast<unsigned>(
         (static_cast<size_t>(sa.totalRows) + QMV_ROWS_PER_BLOCK_DEF - 1) /
         QMV_ROWS_PER_BLOCK_DEF));
-    quant_matvec_int8_blocks_f32_multi_act_kernel<<<grid, block, 0, stream>>>(
-        sa, xUp, xGate, act, cols, blocksPerRow);
+    return mantle_launch_pdl(stream, grid, block, 0,
+                             quant_matvec_int8_blocks_f32_multi_act_kernel, sa,
+                             xUp, xGate, act, cols, blocksPerRow);
   }
 
   // Legacy single-matvec entry: always uses the original per-lane kernels.
@@ -2140,8 +2181,7 @@ extern "C"
     sa.seg[0] = {q, scales, y, rows};
     sa.nSegs = 1;
     sa.totalRows = rows;
-    qmv_launch_multi(sa, x, nullptr, 0, cols, blocksPerRow, stream);
-    return (int)cudaGetLastError();
+    return (int)qmv_launch_multi(sa, x, nullptr, 0, cols, blocksPerRow, stream);
   }
 
   // Fused multi-segment matvec: segs i in [0, nSegs) all multiply the same
@@ -2179,8 +2219,7 @@ extern "C"
     if (totalRows > static_cast<size_t>(INT_MAX))
       return cudaErrorInvalidValue;
     sa.totalRows = static_cast<int>(totalRows);
-    qmv_launch_multi(sa, xUp, xGate, act, cols, blocksPerRow, stream);
-    return (int)cudaGetLastError();
+    return (int)qmv_launch_multi(sa, xUp, xGate, act, cols, blocksPerRow, stream);
   }
 
   int mantleCudaQuantMatVecQ4F32(const uint8_t *qData, const uint16_t *scalesF16,
@@ -2220,17 +2259,16 @@ extern "C"
         const int rows_per_block = warps_per_block * kRowsPerWarp;
         dim3 grid(static_cast<unsigned>(
             (static_cast<size_t>(rows) + rows_per_block - 1) / rows_per_block));
-        quant_matvec_k4_f32_rows_kernel<kRowsPerWarp><<<grid, block, 0, stream>>>(
+        return (int)mantle_launch_pdl(
+            stream, grid, block, 0,
+            quant_matvec_k4_f32_rows_kernel<kRowsPerWarp>,
             qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
       }
-      else
-      {
-        dim3 grid(static_cast<unsigned>(
-            (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
-        quant_matvec_k4_f32_rows_kernel<1><<<grid, block, 0, stream>>>(
-            qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
-      }
-      return (int)cudaGetLastError();
+      dim3 grid(static_cast<unsigned>(
+          (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
+      return (int)mantle_launch_pdl(
+          stream, grid, block, 0, quant_matvec_k4_f32_rows_kernel<1>,
+          qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
     }
     dim3 grid(static_cast<unsigned>(
         (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
@@ -2239,15 +2277,14 @@ extern "C"
         shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
     if (use_xshared)
     {
-      quant_matvec_k4_f32_xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
+      return (int)mantle_launch_pdl(
+          stream, grid, block, shared_x_bytes,
+          quant_matvec_k4_f32_xshared_kernel,
           qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
     }
-    else
-    {
-      quant_matvec_k4_f32_kernel<<<grid, block, 0, stream>>>(
-          qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
-    }
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(
+        stream, grid, block, 0, quant_matvec_k4_f32_kernel,
+        qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
   }
 
   int mantleCudaQuantMatVecK6F32(const uint8_t *qData,
@@ -2264,9 +2301,9 @@ extern "C"
     dim3 block(threads);
     dim3 grid(static_cast<unsigned>(
         (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
-    quant_matvec_k6_f32_kernel<<<grid, block, 0, stream>>>(
+    return (int)mantle_launch_pdl(
+        stream, grid, block, 0, quant_matvec_k6_f32_kernel,
         qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
-    return (int)cudaGetLastError();
   }
 
   int mantleCudaDequantizeQ4ToF16(const uint8_t *qData, const uint16_t *scalesF16,
@@ -2319,8 +2356,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    silu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  silu_mul_f32_kernel, gate, up, out, n);
   }
 
   int mantleCudaGeluMulF32(const float *gate, const float *up, float *out, int n,
@@ -2331,8 +2368,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    gelu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  gelu_mul_f32_kernel, gate, up, out, n);
   }
 
   int mantleCudaConvertF32ToF16(const float *in, uint16_t *out, int n,
@@ -2343,8 +2380,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    convert_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  convert_f32_to_f16_kernel, in, out, n);
   }
 
   int mantleCudaConvertF32ToBF16(const float *in, uint16_t *out, int n,
@@ -2355,8 +2392,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    convert_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  convert_f32_to_bf16_kernel, in, out, n);
   }
 
   int mantleCudaConvertBF16ToF32(const uint16_t *in, float *out, int n,
@@ -2367,8 +2404,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    convert_bf16_to_f32_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  convert_bf16_to_f32_kernel, in, out, n);
   }
 
   int mantleCudaArgMaxRowsF32(const float *x, int rows, int n, int stride,
@@ -2378,9 +2415,9 @@ extern "C"
       return cudaErrorInvalidValue;
     const int threads = 256;
     const size_t shmem = threads * (sizeof(float) + sizeof(int));
-    argmax_rows_f32_kernel<<<static_cast<unsigned>(rows), threads, shmem,
-                             stream>>>(x, n, stride, outIdx);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, static_cast<unsigned>(rows), threads,
+                                  shmem, argmax_rows_f32_kernel, x, n, stride,
+                                  outIdx);
   }
 
   int mantleCudaArgMaxF32(const float *x, int n, int *outIdx,
@@ -2397,8 +2434,8 @@ extern "C"
     const int threads = 256;
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
-    logit_softcap_f32_kernel<<<blocks, threads, 0, stream>>>(data, softcap, n);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, blocks, threads, 0,
+                                  logit_softcap_f32_kernel, data, softcap, n);
   }
 
   // Lanes one reduction group spans for a given head_dim: a group owns one
@@ -2454,20 +2491,23 @@ extern "C"
   }
 
   // Merges the chunk partials into the output when the scan was split.
-  static void launch_decode_reduce(const AttnDecodeArgs &a, cudaStream_t stream)
+  static cudaError_t launch_decode_reduce(const AttnDecodeArgs &a,
+                                          cudaStream_t stream)
   {
     if (a.n_chunks > 1)
     {
-      attention_decode_reduce_kernel<<<a.n_head, 128, 0, stream>>>(
+      return mantle_launch_pdl(
+          stream, a.n_head, 128, 0, attention_decode_reduce_kernel,
           a.part_acc, a.part_m, a.part_l, a.sinks, a.out, a.out_gate,
           a.out_xq, a.out_xs, a.head_dim, a.n_chunks, a.gate_per_head);
     }
+    return cudaSuccess;
   }
 
   // Launches the split decode attention: one block per (chunk, head group),
   // then the reduce over chunks when the scan was split.
-  static void attention_decode_launch(const AttnDecodeArgs &a,
-                                     cudaStream_t stream)
+  static cudaError_t attention_decode_launch(const AttnDecodeArgs &a,
+                                             cudaStream_t stream)
   {
     const dim3 block(ATTN_DECODE_WARPS * WARP_SIZE);
     const int elems = decode_lane_elems(a.head_dim, a.kv_stride);
@@ -2527,46 +2567,54 @@ extern "C"
           : (sparse_plain && a.use_q8_k == KV_MODE_Q8 && a.use_q8_v == KV_MODE_Q8)
               ? DECODE_MODE_Q8_SPARSE
               : DECODE_MODE_GENERAL;
+      cudaError_t err = cudaSuccess;
       if (vectors == 8)
       {
         if (mode == DECODE_MODE_F16_FAST)
-          (void)mantle_attn_decode_f16_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_f16_hd64(gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_Q8_FAST)
-          (void)mantle_attn_decode_q8_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_q8_hd64(gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_FP4_FAST)
-          (void)mantle_attn_decode_fp4_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_fp4_hd64(gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_F16_SPARSE)
-          (void)mantle_attn_decode_f16_sparse_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_f16_sparse_hd64(gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_Q8_SPARSE)
-          (void)mantle_attn_decode_q8_sparse_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_q8_sparse_hd64(gh, split_grid, block, 0, stream, split);
         else
-          (void)mantle_attn_decode_general_hd64(gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_general_hd64(gh, split_grid, block, 0, stream, split);
       }
       else
       {
         if (mode == DECODE_MODE_F16_FAST)
-          (void)mantle_attn_decode_f16_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_f16_hd128(vectors, gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_Q8_FAST)
-          (void)mantle_attn_decode_q8_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_q8_hd128(vectors, gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_FP4_FAST)
-          (void)mantle_attn_decode_fp4_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_fp4_hd128(vectors, gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_F16_SPARSE)
-          (void)mantle_attn_decode_f16_sparse_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_f16_sparse_hd128(vectors, gh, split_grid, block, 0, stream, split);
         else if (mode == DECODE_MODE_Q8_SPARSE)
-          (void)mantle_attn_decode_q8_sparse_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_q8_sparse_hd128(vectors, gh, split_grid, block, 0, stream, split);
         else
-          (void)mantle_attn_decode_general_hd128(vectors, gh, split_grid, block, 0, stream, split);
+          err = mantle_attn_decode_general_hd128(vectors, gh, split_grid, block, 0, stream, split);
       }
-      launch_decode_reduce(a, stream);
-      return;
+      if (err != cudaSuccess)
+        return err;
+      return launch_decode_reduce(a, stream);
     }
+    cudaError_t err = cudaSuccess;
     if (lanes == 16 && elems == 4)
-      attention_decode_partial_kernel<16, 4><<<grid, block, shmem, stream>>>(a);
+      err = mantle_launch_pdl(stream, grid, block, shmem,
+                              attention_decode_partial_kernel<16, 4>, a);
     else if (lanes == 16)
-      attention_decode_partial_kernel<16, 0><<<grid, block, shmem, stream>>>(a);
+      err = mantle_launch_pdl(stream, grid, block, shmem,
+                              attention_decode_partial_kernel<16, 0>, a);
     else
-      attention_decode_partial_kernel<32, 0><<<grid, block, shmem, stream>>>(a);
-    launch_decode_reduce(a, stream);
+      err = mantle_launch_pdl(stream, grid, block, shmem,
+                              attention_decode_partial_kernel<32, 0>, a);
+    if (err != cudaSuccess)
+      return err;
+    return launch_decode_reduce(a, stream);
   }
 
   // Decode attention, f16 cache. One warp per (query head, KV chunk); the
@@ -2620,8 +2668,7 @@ extern "C"
     a.ring = ring;
     a.pos_ptr = posPtr;
     a.window = window;
-    attention_decode_launch(a, stream);
-    return (int)cudaGetLastError();
+    return (int)attention_decode_launch(a, stream);
   }
 
   int mantleCudaAttentionInnerF16CacheF32(
@@ -2652,15 +2699,17 @@ extern "C"
 
   __global__ void set_u8_at_kernel(uint8_t *buf, int idx, uint8_t val)
   {
+    MANTLE_PDL_WAIT();
     buf[idx] = val;
+    MANTLE_PDL_TRIGGER();
   }
 
   int mantleCudaSetU8At(uint8_t *buf, int idx, uint8_t val, cudaStream_t stream)
   {
     if (!buf || idx < 0)
       return cudaErrorInvalidValue;
-    set_u8_at_kernel<<<1, 1, 0, stream>>>(buf, idx, val);
-    return (int)cudaGetLastError();
+    return (int)mantle_launch_pdl(stream, 1, 1, 0, set_u8_at_kernel, buf, idx,
+                                  val);
   }
 
   // Decode attention, mixed f16/Q8 cache, with optional sinks and relative-position bias.
@@ -2749,8 +2798,7 @@ extern "C"
     a.pos_ptr = posPtr;
     a.window = window;
     a.key_valid = keyValid;
-    attention_decode_launch(a, stream);
-    return (int)cudaGetLastError();
+    return (int)attention_decode_launch(a, stream);
   }
 
   int mantleCudaAttentionDecodeMixedBiasedMaskedF32(
@@ -2888,8 +2936,7 @@ extern "C"
     }
     AttnDecodeArgs copy = a;
     copy.gqa = 0;
-    attention_decode_launch(copy, stream);
-    return (int)cudaGetLastError();
+    return (int)attention_decode_launch(copy, stream);
   }
 
   // Decode attention, mixed f16/Q8 cache. The Q8 sides are dequantized in the

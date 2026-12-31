@@ -426,6 +426,37 @@ __device__ __forceinline__ void stream_mix_cluster_quant_8(
 #endif
 }
 
+// 8-CTA Hopper cluster RHT-64 quantisation: each CTA owns 8 contiguous columns,
+// so an 8-CTA cluster owns one 64-element RHT-64 block (`b0 = (blockIdx.x >> 3) * 2`).
+// Matches `quant_decode_quantize_x_rht64_kernel` bit-for-bit via DSMEM.
+__device__ __forceinline__ void stream_mix_cluster_rht64_quant_8(
+    int8_t* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    int warp,
+    int lane,
+    const float* s_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __syncthreads();
+    auto cluster = cooperative_groups::this_cluster();
+    cluster.sync();
+    if (cluster.block_rank() == 0 && warp == 0) {
+        const int sub = lane >> 3;
+        const int idx = lane & 7;
+        const float* r0 = cluster.map_shared_rank(s_out, sub);
+        const float* r1 = cluster.map_shared_rank(s_out, sub + 4);
+        float v0 = r0[idx];
+        float v1 = r1[idx];
+        rht64_warp_forward(v0, v1, lane);
+        const int b0 = (static_cast<int>(blockIdx.x) >> 3) * 2;
+        mantle_quantize_block_32(v0, true, lane, out_xq, out_xs, b0);
+        mantle_quantize_block_32(v1, true, lane, out_xq, out_xs, b0 + 1);
+    }
+    cluster.sync();
+#else
+    (void)out_xq; (void)out_xs; (void)warp; (void)lane; (void)s_out;
+#endif
+}
+
 template <int WARPS_PER_ROW>
 __global__ void stream_mix_down_inject_dp4a_kernel(
     float* __restrict__ down_out,
@@ -857,8 +888,10 @@ __device__ __forceinline__ void stream_mix_quantize_low_smem(
 }
 
 // Coalesced 16-lane/row RawTable `up + sigmoid*normed + reduce + quant` for
-// `rank == 256, streams <= 4`. Applies RHT-64 in shared memory for tc2/tc3.
-template <typename Format, int STREAMS, int COLS_PER_CTA = 32, bool CLUSTER_QUANT = false>
+// `rank == 256, streams <= 4`. Applies RHT-64 in shared memory for tc2/tc3
+// inputs and optionally rotates the mixed output with block-64 RHT.
+template <typename Format, int STREAMS, int COLS_PER_CTA = 32, bool CLUSTER_QUANT = false,
+          bool OUT_RHT64 = false>
 __global__ void __launch_bounds__(COLS_PER_CTA * 16, (COLS_PER_CTA == 32) ? 3 : 8)
 stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     float* __restrict__ mixed,
@@ -874,18 +907,21 @@ stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     int streams) {
     static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8, "unsupported COLS_PER_CTA");
     static_assert(!CLUSTER_QUANT || COLS_PER_CTA == 8, "CLUSTER_QUANT requires COLS_PER_CTA == 8");
+    static_assert(!OUT_RHT64 || COLS_PER_CTA == 32 || CLUSTER_QUANT,
+                  "OUT_RHT64 requires COLS_PER_CTA == 32 or CLUSTER_QUANT");
     constexpr int NWARPS = COLS_PER_CTA / 2;
+    constexpr int CHUNKS = (COLS_PER_CTA == 32 && OUT_RHT64) ? 2 : 1;
     __shared__ TableLutStorage<Format> s_lut;
     const auto lut = s_lut.init();
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
-    __shared__ float s_out[(COLS_PER_CTA == 32) ? 32 : (CLUSTER_QUANT ? 8 : 1)];
+    __shared__ float s_out[(COLS_PER_CTA == 32) ? (OUT_RHT64 ? 64 : 32) : (CLUSTER_QUANT ? 8 : 1)];
     __shared__ float s_amax;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col_base = static_cast<int>(blockIdx.x) * COLS_PER_CTA;
+    const int col_base = static_cast<int>(blockIdx.x) * (COLS_PER_CTA * CHUNKS);
 
     MANTLE_PDL_WAIT();
     stream_mix_quantize_low_smem<Format>(low, s_low_q, s_low_s, 256, warp, lane, NWARPS);
@@ -901,81 +937,102 @@ stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     const int tc2_next = (lane & ~3) | ((lane + 1) & 3);
     const int base_lane = lane & ~15;
 
-    const int c = warp * 2 + pair;
-    const int col = col_base + c;
-    float acc = 0.0f;
     const int s_count = (STREAMS == 4) ? 4 : streams;
-    for (int idx = 0; idx < s_count; ++idx) {
-        const int s = (STREAMS == 4) ? ((idx + warp) & 3) : idx;
-        const size_t row = static_cast<size_t>(s) * hidden + col;
-        const uint8_t* wrow = up_q + row * row_bytes;
-        uint4 w;
-        if constexpr (Format::kIsTc2) {
-            const uint32_t lo = __ldg(reinterpret_cast<const uint32_t*>(wrow) + sub_lane);
-            const uint32_t hi = __shfl_sync(0xffffffffu, lo, tc2_next);
-            w = tc2_weights16_pair(lo, hi, lut);
-        } else if constexpr (Format::kWantsRht64) {
-            // Coalesced half-warp load for 4 x 24-byte tc3 blocks (24 uint32 words).
-            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(wrow);
-            const uint32_t w0 = __ldg(p32 + sub_lane);
-            const uint32_t w1 = (sub_lane < 8) ? __ldg(p32 + 16 + sub_lane) : 0u;
-            const int g = sub_lane >> 2;
-            const int q = sub_lane & 3;
-            const int idx0 = g * 6 + ((q * 3) >> 1);
-            const int idx1 = idx0 + 1;
-            const int idx2 = g * 6 + ((q == 1) ? 3 : 0);
-            const uint32_t u0_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx0 & 15));
-            const uint32_t u0_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx0 & 15));
-            const uint32_t u0 = (idx0 < 16) ? u0_a : u0_b;
-            const uint32_t u1_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx1 & 15));
-            const uint32_t u1_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx1 & 15));
-            const uint32_t u1 = (idx1 < 16) ? u1_a : u1_b;
-            const uint32_t u2_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx2 & 15));
-            const uint32_t u2_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx2 & 15));
-            const uint32_t u2 = (idx2 < 16) ? u2_a : u2_b;
-            const uint32_t lo = (q & 1) ? __funnelshift_r(u0, u1, 16) : u0;
-            const uint32_t hi = (q & 1) ? __funnelshift_r(u1, u2, 16) : u1;
-            w = tc3_weights16_pair(lo, hi, lut);
-        } else {
-            w = Format::half16(wrow, b, half, lut);
+#pragma unroll
+    for (int ch = 0; ch < CHUNKS; ++ch) {
+        const int c = ch * COLS_PER_CTA + warp * 2 + pair;
+        const int col = col_base + c;
+        float acc = 0.0f;
+        for (int idx = 0; idx < s_count; ++idx) {
+            const int s = (STREAMS == 4) ? ((idx + warp) & 3) : idx;
+            const size_t row = static_cast<size_t>(s) * hidden + col;
+            const uint8_t* wrow = up_q + row * row_bytes;
+            uint4 w;
+            if constexpr (Format::kIsTc2) {
+                const uint32_t lo = __ldg(reinterpret_cast<const uint32_t*>(wrow) + sub_lane);
+                const uint32_t hi = __shfl_sync(0xffffffffu, lo, tc2_next);
+                w = tc2_weights16_pair(lo, hi, lut);
+            } else if constexpr (Format::kWantsRht64) {
+                // Coalesced half-warp load for 4 x 24-byte tc3 blocks (24 uint32 words).
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(wrow);
+                const uint32_t w0 = __ldg(p32 + sub_lane);
+                const uint32_t w1 = (sub_lane < 8) ? __ldg(p32 + 16 + sub_lane) : 0u;
+                const int g = sub_lane >> 2;
+                const int q = sub_lane & 3;
+                const int idx0 = g * 6 + ((q * 3) >> 1);
+                const int idx1 = idx0 + 1;
+                const int idx2 = g * 6 + ((q == 1) ? 3 : 0);
+                const uint32_t u0_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx0 & 15));
+                const uint32_t u0_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx0 & 15));
+                const uint32_t u0 = (idx0 < 16) ? u0_a : u0_b;
+                const uint32_t u1_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx1 & 15));
+                const uint32_t u1_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx1 & 15));
+                const uint32_t u1 = (idx1 < 16) ? u1_a : u1_b;
+                const uint32_t u2_a = __shfl_sync(0xffffffffu, w0, base_lane + (idx2 & 15));
+                const uint32_t u2_b = __shfl_sync(0xffffffffu, w1, base_lane + (idx2 & 15));
+                const uint32_t u2 = (idx2 < 16) ? u2_a : u2_b;
+                const uint32_t lo = (q & 1) ? __funnelshift_r(u0, u1, 16) : u0;
+                const uint32_t hi = (q & 1) ? __funnelshift_r(u1, u2, 16) : u1;
+                w = tc3_weights16_pair(lo, hi, lut);
+            } else {
+                w = Format::half16(wrow, b, half, lut);
+            }
+            const float wsc = Format::scale_f32(__ldg(up_s + row * up_gpr + (b >> up_gshift)));
+            float p = (wsc * xsc) * static_cast<float>(qd_dot16(w, xq4));
+            p += __shfl_xor_sync(0xffffffffu, p, 8);
+            p += __shfl_xor_sync(0xffffffffu, p, 4);
+            p += __shfl_xor_sync(0xffffffffu, p, 2);
+            p += __shfl_xor_sync(0xffffffffu, p, 1);
+            if (sub_lane == 0) {
+                const float gate = 1.0f / (1.0f + expf(-p));
+                acc += gate * __ldg(normed + row);
+            }
         }
-        const float wsc = Format::scale_f32(__ldg(up_s + row * up_gpr + (b >> up_gshift)));
-        float p = (wsc * xsc) * static_cast<float>(qd_dot16(w, xq4));
-        p += __shfl_xor_sync(0xffffffffu, p, 8);
-        p += __shfl_xor_sync(0xffffffffu, p, 4);
-        p += __shfl_xor_sync(0xffffffffu, p, 2);
-        p += __shfl_xor_sync(0xffffffffu, p, 1);
         if (sub_lane == 0) {
-            const float gate = 1.0f / (1.0f + expf(-p));
-            acc += gate * __ldg(normed + row);
-        }
-    }
-    if (sub_lane == 0) {
-        const float out_val = (STREAMS == 4) ? (acc * 0.25f) : (acc / static_cast<float>(streams));
-        if constexpr (COLS_PER_CTA == 32) {
-            s_out[c] = out_val;
-        } else {
-            mixed[col] = out_val;
-            if constexpr (CLUSTER_QUANT) s_out[c] = out_val;
+            const float out_val =
+                (STREAMS == 4) ? (acc * 0.25f) : (acc / static_cast<float>(streams));
+            if constexpr (COLS_PER_CTA == 32) {
+                s_out[c] = out_val;
+            } else {
+                mixed[col] = out_val;
+                if constexpr (CLUSTER_QUANT) s_out[c] = out_val;
+            }
         }
     }
     if constexpr (COLS_PER_CTA == 32) {
         __syncthreads();
 
         if (warp == 0) {
-            const float out_val = s_out[lane];
-            mixed[col_base + lane] = out_val;
-            if (out_xq != nullptr) {
-                mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+            if constexpr (OUT_RHT64) {
+                float v0 = s_out[lane];
+                float v1 = s_out[32 + lane];
+                mixed[col_base + lane] = v0;
+                mixed[col_base + 32 + lane] = v1;
+                if (out_xq != nullptr) {
+                    rht64_warp_forward(v0, v1, lane);
+                    const int b0 = static_cast<int>(blockIdx.x) * 2;
+                    mantle_quantize_block_32(v0, true, lane, out_xq, out_xs, b0);
+                    mantle_quantize_block_32(v1, true, lane, out_xq, out_xs, b0 + 1);
+                }
+            } else {
+                const float out_val = s_out[lane];
+                mixed[col_base + lane] = out_val;
+                if (out_xq != nullptr) {
+                    mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+                }
             }
         }
     } else if constexpr (CLUSTER_QUANT) {
-        stream_mix_cluster_quant_8<true>(col_base, out_xq, out_xs, warp, lane, s_out, &s_amax);
+        if constexpr (OUT_RHT64) {
+            stream_mix_cluster_rht64_quant_8(out_xq, out_xs, warp, lane, s_out);
+        } else {
+            stream_mix_cluster_quant_8<true>(col_base, out_xq, out_xs, warp, lane, s_out, &s_amax);
+        }
     }
     MANTLE_PDL_TRIGGER();
 }
 
-template <typename Format>
+template <typename Format, bool OUT_RHT64 = false>
 __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
     float* __restrict__ mixed,
     int8_t* __restrict__ out_xq,
@@ -990,17 +1047,18 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
     int up_gpr,
     int up_gshift,
     int streams) {
+    constexpr int COLS = OUT_RHT64 ? 64 : 32;
     __shared__ TableLutStorage<Format> s_lut;
     const auto lut = s_lut.init();
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col_base = static_cast<int>(blockIdx.x) * 32;
+    const int col_base = static_cast<int>(blockIdx.x) * COLS;
 
     __shared__ alignas(16) int8_t s_low_q[512];
     __shared__ float s_low_s[16];
-    __shared__ float s_out[32];
+    __shared__ float s_out[COLS];
 
     MANTLE_PDL_WAIT();
     stream_mix_quantize_low_smem<Format>(low, s_low_q, s_low_s, rank, warp, lane, 8);
@@ -1009,7 +1067,7 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
     const int n_halves = up_bpr * 2;
     const size_t row_bytes = Format::row_bytes(up_bpr);
 
-    for (int c = warp; c < 32; c += 8) {
+    for (int c = warp; c < COLS; c += 8) {
         const int col = col_base + c;
         float acc = 0.0f;
         for (int s = 0; s < streams; ++s) {
@@ -1039,10 +1097,23 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        const float out_val = s_out[lane];
-        mixed[col_base + lane] = out_val;
-        if (out_xq != nullptr) {
-            mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+        if constexpr (OUT_RHT64) {
+            float v0 = s_out[lane];
+            float v1 = s_out[32 + lane];
+            mixed[col_base + lane] = v0;
+            mixed[col_base + 32 + lane] = v1;
+            if (out_xq != nullptr) {
+                rht64_warp_forward(v0, v1, lane);
+                const int b0 = static_cast<int>(blockIdx.x) * 2;
+                mantle_quantize_block_32(v0, true, lane, out_xq, out_xs, b0);
+                mantle_quantize_block_32(v1, true, lane, out_xq, out_xs, b0 + 1);
+            }
+        } else {
+            const float out_val = s_out[lane];
+            mixed[col_base + lane] = out_val;
+            if (out_xq != nullptr) {
+                mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+            }
         }
     }
     MANTLE_PDL_TRIGGER();
@@ -1724,13 +1795,46 @@ static int launch_stream_mix_up_reduce_quant_table(
     int up_gpr,
     int up_gshift,
     int streams,
+    int out_rht64,
     cudaStream_t stream) {
     if constexpr (Format::kWantsRht64) {
         if ((rank & 63) != 0) return cudaErrorInvalidValue;
     }
+    const bool do_rht64 = (out_xq != nullptr) && (out_rht64 != 0);
+    if (do_rht64 && (hidden % 64) != 0) return cudaErrorInvalidValue;
     const int grid = hidden / 32;
     const int sms = stream_mix_sm_count();
     if (rank == 256 && streams <= 4) {
+        if (do_rht64) {
+            if (mantle_device_cc_at_least<9>() && grid < sms) {
+                const int grid8 = hidden / 8;
+                if (streams == 4) {
+                    return static_cast<int>(launch_cluster_pdl<8>(
+                        stream, dim3(grid8), dim3(128), 0,
+                        stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4, 8, true, true>,
+                        mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                        streams));
+                }
+                return static_cast<int>(launch_cluster_pdl<8>(
+                    stream, dim3(grid8), dim3(128), 0,
+                    stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 8, true, true>,
+                    mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                    streams));
+            }
+            const int grid64 = hidden / 64;
+            if (streams == 4) {
+                return static_cast<int>(mantle_launch_pdl(
+                    stream, dim3(grid64), dim3(512), 0,
+                    stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4, 32, false, true>,
+                    mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                    streams));
+            }
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid64), dim3(512), 0,
+                stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 32, false, true>,
+                mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                streams));
+        }
         if (out_xq != nullptr && mantle_device_cc_at_least<9>() && grid < sms &&
             (hidden % 32) == 0) {
             const int grid8 = hidden / 8;
@@ -1774,9 +1878,16 @@ static int launch_stream_mix_up_reduce_quant_table(
             stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 32>,
             mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift, streams));
     }
+    if (do_rht64) {
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(hidden / 64), dim3(256), 0,
+            stream_mix_up_reduce_quant_table_dp4a_kernel<Format, true>,
+            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
+            up_gshift, streams));
+    }
     return static_cast<int>(mantle_launch_pdl(
         stream, dim3(grid), dim3(256), 0,
-        stream_mix_up_reduce_quant_table_dp4a_kernel<Format>,
+        stream_mix_up_reduce_quant_table_dp4a_kernel<Format, false>,
         mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr, up_gshift,
         streams));
 }
@@ -2268,6 +2379,7 @@ int mantleCudaStreamMixUpReduceQuantTableDp4aF32(
     int rank,
     int up_bpr,
     int streams,
+    int out_rht64,
     cudaStream_t stream) {
     if (!mixed || !low || !normed || !up_q || !up_s || !table_group_valid(format, group) ||
         hidden <= 0 || (hidden % 32) != 0 || rank <= 0 || rank > 512 || (rank % 32) != 0 ||
@@ -2275,29 +2387,30 @@ int mantleCudaStreamMixUpReduceQuantTableDp4aF32(
         return cudaErrorInvalidValue;
     }
     if (out_xq && !out_xs) return cudaErrorInvalidValue;
+    if (out_xq && out_rht64 && (hidden % 64) != 0) return cudaErrorInvalidValue;
     const int up_gpr = (rank + group - 1) / group;
     const int up_gshift = __builtin_ctz(group >> 5);
     switch (format) {
         case TABLE_Q8:
             return launch_stream_mix_up_reduce_quant_table<Q8Format>(
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
-                up_gshift, streams, stream);
+                up_gshift, streams, out_rht64, stream);
         case TABLE_NQ4:
             return launch_stream_mix_up_reduce_quant_table<Nq4Format>(
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
-                up_gshift, streams, stream);
+                up_gshift, streams, out_rht64, stream);
         case TABLE_TC2:
             return launch_stream_mix_up_reduce_quant_table<TcFormat<2>>(
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
-                up_gshift, streams, stream);
+                up_gshift, streams, out_rht64, stream);
         case TABLE_TC3:
             return launch_stream_mix_up_reduce_quant_table<TcFormat<3>>(
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
-                up_gshift, streams, stream);
+                up_gshift, streams, out_rht64, stream);
         case TABLE_TQ:
             return launch_stream_mix_up_reduce_quant_table<TqFormat>(
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, up_gpr,
-                up_gshift, streams, stream);
+                up_gshift, streams, out_rht64, stream);
         default:
             return cudaErrorInvalidValue;
     }

@@ -375,6 +375,7 @@ unsafe extern "C" {
         rank: i32,
         up_bpr: i32,
         streams: i32,
+        out_rht64: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

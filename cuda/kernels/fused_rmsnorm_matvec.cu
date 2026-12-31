@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include "pdl.h"
 
 extern "C" {
 
@@ -27,6 +28,7 @@ __global__ void fusedRMSNormMatVecBF16(
     float sum_sq = 0.0f;
 
     // Each thread computes partial sum
+    MANTLE_PDL_WAIT();
     for (size_t i = threadIdx.x; i < (size_t)cols; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
@@ -68,6 +70,7 @@ __global__ void fusedRMSNormMatVecBF16(
     }
 
     out[row] = acc;
+    MANTLE_PDL_TRIGGER();
 }
 
 // Fused RMSNorm + MatVec for F32 weights
@@ -87,6 +90,7 @@ __global__ void fusedRMSNormMatVecF32(
     __shared__ float shmem[256];
     float sum_sq = 0.0f;
 
+    MANTLE_PDL_WAIT();
     for (size_t i = threadIdx.x; i < (size_t)cols; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
@@ -122,7 +126,31 @@ __global__ void fusedRMSNormMatVecF32(
     }
 
     out[row] = acc;
+    MANTLE_PDL_TRIGGER();
 }
+
+} // extern "C"
+
+template <typename WeightT, typename Kernel>
+static inline int launch_fused_rmsnorm_matvec(
+    Kernel kernel,
+    float* out,
+    const WeightT* W,
+    const float* x,
+    const float* normWeight,
+    float eps,
+    int rows,
+    int cols,
+    cudaStream_t stream
+) {
+    int blockSize = 256;
+    unsigned gridSize = (unsigned)(((size_t)rows + blockSize - 1) / blockSize);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, gridSize, blockSize, 0, kernel,
+        out, W, x, normWeight, eps, rows, cols));
+}
+
+extern "C" {
 
 // Launch wrappers
 int launchFusedRMSNormMatVecBF16(
@@ -135,10 +163,8 @@ int launchFusedRMSNormMatVecBF16(
     int cols,
     cudaStream_t stream
 ) {
-    int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)rows + blockSize - 1) / blockSize);
-    fusedRMSNormMatVecBF16<<<gridSize, blockSize, 0, stream>>>(out, W, x, normWeight, eps, rows, cols);
-    return cudaGetLastError();
+    return launch_fused_rmsnorm_matvec(
+        fusedRMSNormMatVecBF16, out, W, x, normWeight, eps, rows, cols, stream);
 }
 
 int launchFusedRMSNormMatVecF32(
@@ -151,10 +177,8 @@ int launchFusedRMSNormMatVecF32(
     int cols,
     cudaStream_t stream
 ) {
-    int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)rows + blockSize - 1) / blockSize);
-    fusedRMSNormMatVecF32<<<gridSize, blockSize, 0, stream>>>(out, W, x, normWeight, eps, rows, cols);
-    return cudaGetLastError();
+    return launch_fused_rmsnorm_matvec(
+        fusedRMSNormMatVecF32, out, W, x, normWeight, eps, rows, cols, stream);
 }
 
 } // extern "C"
