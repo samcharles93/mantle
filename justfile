@@ -272,6 +272,7 @@ check-layering:
 
 [private]
 check-dupes:
+    {{ python }} scripts/dupcheck.py --self-test
     {{ python }} scripts/dupcheck.py
 
 [private]
