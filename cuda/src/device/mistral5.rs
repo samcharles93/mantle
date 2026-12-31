@@ -18,20 +18,23 @@ use mantle_engine::runtime::{
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch, QuantReuse};
 use super::{
-    DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
-    DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, MoePlacement, Resident,
-    Scratch, WeightCache, WeightSeen, account_weight, allocate_kv_storage, attend_kv_storage,
-    check_weight_shape, ensure_prefill_headroom, granule_round, host_embedding_row,
-    lm_head_quantised_width_for_screen, matvec_selected_ready, push_kv_park_slices,
-    quantised_width, require_device_embedding, require_device_weight, run_lm_head, shape,
-    try_dp4a_group, unsupported, upload_conv_kernel, upload_values, upload_weight,
-    weight_seen_footprint,
+    ColdExpertStageSlot, ColdStageAction, DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType,
+    DeviceModel, DeviceSequenceState, DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode,
+    LmHeadScreen, MoePlacement, Resident, Scratch, WeightCache, WeightSeen, account_weight,
+    allocate_kv_storage, attend_kv_storage, check_weight_shape, ensure_prefill_headroom,
+    granule_round, host_embedding_row, lm_head_quantised_width_for_screen, matvec_selected_ready,
+    push_kv_park_slices, quantised_width, require_device_embedding, require_device_weight,
+    run_lm_head, shape, try_dp4a_group, unsupported, upload_conv_kernel, upload_values,
+    upload_weight, weight_seen_footprint,
 };
-use crate::moe::{NativeExpertWeights, TableExpertMatrix, table_mat_regions};
+use crate::moe::{
+    NativeExpertWeights, TableColdLatentStage, TableExpertMatrix, TableLatentStreamScratch,
+    routed_table_latent_batch_streamed, table_mat_regions,
+};
 use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
-    AttentionSplits, Blas, Cuda, DeviceBuffer, PrefillBias, QuantTarget, add_vectors_n,
-    attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_fp4,
+    AttentionSplits, Blas, Cuda, DeviceBuffer, PrefillBias, QuantTarget, TableFormat,
+    add_vectors_n, attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_fp4,
     attention_prefill_q8, clamped_relu2_in_place, concat_3_rows, decode_chunks, decode_head_warps,
     deltanet_conv_silu_batch, dsa_score_select, gather_kv_f16, gather_kv_fp4, gather_kv_q8,
     gdp_recurrent_clamped, group_rmsnorm_gated, group_rmsnorm_gated_in_place, hadamard_heads,
@@ -1268,6 +1271,8 @@ pub(super) struct Mistral5DeviceScratch {
     moe_latent_acc: DeviceBuffer,
     moe_latent_ex: DeviceBuffer,
     moe_expert_act: DeviceBuffer,
+    cold_stage: ColdExpertStageSlot,
+    cold_latent_stage: Option<TableColdLatentStage>,
 }
 
 #[derive(Clone, Copy)]
@@ -1417,6 +1422,8 @@ impl Mistral5DeviceScratch {
             moe_latent_acc: cuda.alloc_f32(s.max_latent)?,
             moe_latent_ex: cuda.alloc_f32(s.max_latent)?,
             moe_expert_act: cuda.alloc_f32(s.max_expert_hidden)?,
+            cold_stage: ColdExpertStageSlot::from_env(),
+            cold_latent_stage: None,
         })
     }
 
@@ -3328,6 +3335,41 @@ fn run_full_attn_decode(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_host_latent_experts_cpu(
+    cuda: &Cuda,
+    experts: &LatentMoeExperts,
+    host_idx: &[i32],
+    host_w: &[f32],
+    top_k: usize,
+    latent_dim: usize,
+    clamp_scale: f32,
+    lat_in: &DeviceBuffer,
+    lat_acc: &mut DeviceBuffer,
+    m5h: &mut Mistral5HostScratch,
+) -> Result<(), DeviceError> {
+    let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "m5_host_experts");
+    lat_in.download_f32_prefix(cuda, &mut m5h.lat_in[..latent_dim])?;
+    for slot_i in 0..top_k {
+        m5h.indices_usize[slot_i] = usize::try_from(host_idx[slot_i]).unwrap_or(usize::MAX);
+    }
+    mantle_engine::forward::run_mistral5_host_experts(
+        experts,
+        &m5h.indices_usize[..top_k],
+        &host_w[..top_k],
+        &m5h.lat_in[..latent_dim],
+        &mut m5h.lat_acc[..latent_dim],
+        &mut m5h.expert_act,
+        &mut m5h.latent_expert[..latent_dim],
+        &mut m5h.quant_q16,
+        &mut m5h.quant_scales,
+        clamp_scale,
+    )
+    .map_err(|e| unsupported(format!("mistral5 host experts: {e}")))?;
+    lat_acc.upload_f32_at(cuda, 0, &m5h.lat_acc[..latent_dim])?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_latent_experts_token(
     cuda: &Cuda,
     blas: &Blas,
@@ -3345,28 +3387,129 @@ fn eval_latent_experts_token(
     expert_act: &mut DeviceBuffer,
     scratch: &mut Scratch,
     m5h: &mut Mistral5HostScratch,
+    cold: Option<(&mut ColdExpertStageSlot, &mut Option<TableColdLatentStage>)>,
 ) -> Result<(), DeviceError> {
     if let DeviceLatentExperts::Host { experts, .. } = experts {
-        let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "m5_host_experts");
-        lat_in.download_f32_prefix(cuda, &mut m5h.lat_in[..latent_dim])?;
-        for slot in 0..top_k {
-            m5h.indices_usize[slot] = usize::try_from(host_idx[slot]).unwrap_or(usize::MAX);
+        if let LatentMoeExperts::Stacked(s) = experts
+            && let (StackedMat::Quant(w1), StackedMat::Quant(w2)) = (&s.w1, &s.w2)
+            && TableFormat::for_dtype(w1.dtype).is_some()
+            && TableFormat::for_dtype(w2.dtype).is_some()
+            && let Some((slot, stage_slot)) = cold
+        {
+            let action = slot.next_action();
+            if matches!(action, ColdStageAction::Gpu | ColdStageAction::GpuProbe) {
+                let mut cold_ids = Vec::with_capacity(top_k);
+                let mut cold_ws = Vec::with_capacity(top_k);
+                for k in 0..top_k {
+                    let Ok(e) = usize::try_from(host_idx[k]) else {
+                        continue;
+                    };
+                    let w = host_w[k];
+                    if w != 0.0 && e < num_experts {
+                        cold_ids.push(e);
+                        cold_ws.push(w);
+                    }
+                }
+                let need_new = stage_slot.as_ref().is_none_or(|st| {
+                    !st.matches_stacked(w1, w2, s.experts, s.expert_hidden, s.latent, top_k)
+                });
+                let ready = if need_new {
+                    match TableColdLatentStage::new_stacked(
+                        cuda,
+                        w1,
+                        w2,
+                        s.experts,
+                        s.expert_hidden,
+                        s.latent,
+                        top_k,
+                    ) {
+                        Ok(st) => {
+                            *stage_slot = Some(st);
+                            true
+                        }
+                        Err(_) => {
+                            slot.record_gpu_failed();
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if ready && let Some(st) = stage_slot.as_mut() {
+                    let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "m5_cold_latent");
+                    let outcome = if action == ColdStageAction::GpuProbe {
+                        cuda.synchronize()?;
+                        let t0 = std::time::Instant::now();
+                        let res = st.run_cold_latent(
+                            cuda,
+                            w1,
+                            w2,
+                            &cold_ids,
+                            &cold_ws,
+                            lat_in,
+                            lat_acc,
+                            lat_ex,
+                            expert_act,
+                            clamp_scale,
+                        );
+                        cuda.synchronize()?;
+                        res.map(|()| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
+                    } else {
+                        st.run_cold_latent(
+                            cuda,
+                            w1,
+                            w2,
+                            &cold_ids,
+                            &cold_ws,
+                            lat_in,
+                            lat_acc,
+                            lat_ex,
+                            expert_act,
+                            clamp_scale,
+                        )
+                        .map(|()| 0)
+                    };
+                    match outcome {
+                        Ok(elapsed_ns) => {
+                            slot.record_gpu(elapsed_ns);
+                            return Ok(());
+                        }
+                        Err(_) => slot.record_gpu_failed(),
+                    }
+                }
+            } else {
+                let probe_t0 = (action == ColdStageAction::CpuProbe).then(std::time::Instant::now);
+                run_host_latent_experts_cpu(
+                    cuda,
+                    experts,
+                    host_idx,
+                    host_w,
+                    top_k,
+                    latent_dim,
+                    clamp_scale,
+                    lat_in,
+                    lat_acc,
+                    m5h,
+                )?;
+                let elapsed_ns = probe_t0
+                    .map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                slot.record_cpu(elapsed_ns);
+                return Ok(());
+            }
         }
-        mantle_engine::forward::run_mistral5_host_experts(
+        return run_host_latent_experts_cpu(
+            cuda,
             experts,
-            &m5h.indices_usize[..top_k],
-            &host_w[..top_k],
-            &m5h.lat_in[..latent_dim],
-            &mut m5h.lat_acc[..latent_dim],
-            &mut m5h.expert_act,
-            &mut m5h.latent_expert[..latent_dim],
-            &mut m5h.quant_q16,
-            &mut m5h.quant_scales,
+            host_idx,
+            host_w,
+            top_k,
+            latent_dim,
             clamp_scale,
-        )
-        .map_err(|e| unsupported(format!("mistral5 host experts: {e}")))?;
-        lat_acc.upload_f32_at(cuda, 0, &m5h.lat_acc[..latent_dim])?;
-        return Ok(());
+            lat_in,
+            lat_acc,
+            m5h,
+        );
     }
 
     let _span = span!(cuda, Op::RoutedFfn, Cost::traffic(0), "m5_routed_experts");
@@ -3557,6 +3700,7 @@ fn run_latent_moe_decode(
         &mut m5s.moe_expert_act,
         scratch,
         m5h,
+        Some((&mut m5s.cold_stage, &mut m5s.cold_latent_stage)),
     )?;
 
     if let Some(ln) = &moe.latent_norm {
@@ -3764,6 +3908,7 @@ struct Mistral5BatchScratch {
     moe_latent_acc: DeviceBuffer,
     moe_latent_ex: DeviceBuffer,
     moe_expert_act: DeviceBuffer,
+    latent_stream: TableLatentStreamScratch,
 }
 
 impl Mistral5BatchScratch {
@@ -3901,6 +4046,7 @@ impl Mistral5BatchScratch {
             moe_latent_acc: cuda.alloc_f32(max_rows * max_latent)?,
             moe_latent_ex: cuda.alloc_f32(max_latent)?,
             moe_expert_act: cuda.alloc_f32(max_expert_hidden)?,
+            latent_stream: TableLatentStreamScratch::default(),
         })
     }
 }
@@ -4799,6 +4945,38 @@ fn run_mistral5_layer_batch(
                 if n > 1
                     && let DeviceLatentExperts::Host { experts, .. } = &moe.experts
                 {
+                    if let LatentMoeExperts::Stacked(s) = experts
+                        && let (StackedMat::Quant(w1), StackedMat::Quant(w2)) = (&s.w1, &s.w2)
+                        && TableFormat::for_dtype(w1.dtype).is_some()
+                        && TableFormat::for_dtype(w2.dtype).is_some()
+                    {
+                        let _span = span!(
+                            cuda,
+                            Op::MoeStream,
+                            Cost::traffic(0),
+                            "L{index} m5_moe_latent_stream"
+                        );
+                        if routed_table_latent_batch_streamed(
+                            cuda,
+                            w1,
+                            w2,
+                            s.experts,
+                            s.expert_hidden,
+                            s.latent,
+                            moe.top_k,
+                            n,
+                            &batch_idx[..n * moe.top_k],
+                            &batch_w[..n * moe.top_k],
+                            &batch.moe_latent_in,
+                            &mut batch.moe_latent_acc,
+                            clamp_scale,
+                            &mut batch.latent_stream,
+                        )
+                        .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
                     let _span = span!(
                         cuda,
                         Op::MoeHostSplit,
@@ -4863,6 +5041,7 @@ fn run_mistral5_layer_batch(
                         &mut batch.moe_expert_act,
                         scratch,
                         m5h,
+                        None,
                     )?;
                 }
                 Ok(())

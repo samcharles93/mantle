@@ -856,6 +856,29 @@ fn assign_preserving_slots(resident: &[usize], ids: &[usize]) -> Vec<(usize, usi
     assigned
 }
 
+/// Enqueues `(dst_off, src_off, len)` transfers for one role's `(q, scales)`
+/// buffers from a pinned staging slab onto `stream`.
+fn upload_role_ops(
+    stream: &CopyStream,
+    dst_q: &DeviceBuffer,
+    dst_s: &DeviceBuffer,
+    stage_ptr: *const u8,
+    q_ops: &[(usize, usize, usize)],
+    s_ops: &[(usize, usize, usize)],
+) -> Result<(), CudaError> {
+    for &(dst_off, src_off, len) in q_ops {
+        // SAFETY: callers validate `src_off + len <= stage.len` and keep `stage` pinned.
+        let src = unsafe { stage_ptr.add(src_off) };
+        stream.upload_u8_at(dst_q, dst_off, src, len)?;
+    }
+    for &(dst_off, src_off, len) in s_ops {
+        // SAFETY: callers validate `src_off + len <= stage.len` and keep `stage` pinned.
+        let src = unsafe { stage_ptr.add(src_off) };
+        stream.upload_u16_at(dst_s, dst_off, src, len)?;
+    }
+    Ok(())
+}
+
 /// Shared single-token PCIe DMA staging pool for executing cold MoE misses on
 /// the GPU without evicting the per-layer hot expert pool.
 ///
@@ -1065,30 +1088,22 @@ impl TableColdExpertStage {
             self.compute_done.wait_on(self.copy_stream.raw)?;
         }
         let stage_ptr = self.stage.as_ptr();
-        for &(dst_off, src_off, len) in &self.gu_q_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            self.copy_stream
-                .upload_u8_at(&gu_mat.q, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &self.gu_s_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            self.copy_stream
-                .upload_u16_at(&gu_mat.scales, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &self.dn_q_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            self.copy_stream
-                .upload_u8_at(&dn_mat.q, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &self.dn_s_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            self.copy_stream
-                .upload_u16_at(&dn_mat.scales, dst_off, src, len)?;
-        }
+        upload_role_ops(
+            &self.copy_stream,
+            &gu_mat.q,
+            &gu_mat.scales,
+            stage_ptr,
+            &self.gu_q_ops,
+            &self.gu_s_ops,
+        )?;
+        upload_role_ops(
+            &self.copy_stream,
+            &dn_mat.q,
+            &dn_mat.scales,
+            stage_ptr,
+            &self.dn_q_ops,
+            &self.dn_s_ops,
+        )?;
         self.h2d_done.record(self.copy_stream.raw)?;
         self.h2d_pending = true;
 
@@ -1114,6 +1129,239 @@ impl TableColdExpertStage {
             accumulate,
             pre_quant,
         )?;
+        self.compute_done.record(cuda.stream)?;
+        self.compute_pending = true;
+        Ok(())
+    }
+}
+
+/// Shared single-token PCIe DMA staging pool for executing cold Mistral 5
+/// Latent Shortcut MoE experts (`w1 -> clamped_relu2 -> w2`) on the GPU.
+///
+/// Uses [`TableExpertMatrix::matvec`] (`mantleCudaQuantMatVecTableF32`), which
+/// applies block-64 RHT in registers for `tc2`/`tc3` formats on both `w1` and
+/// `w2`.
+pub struct TableColdLatentStage {
+    w1: TableExpertMatrix,
+    w2: TableExpertMatrix,
+    w1_geo: StackedPoolGeometry,
+    w2_geo: StackedPoolGeometry,
+    experts: usize,
+    expert_hidden: usize,
+    latent: usize,
+    cap: usize,
+    copy_stream: CopyStream,
+    stage: PinnedByteBuffer,
+    h2d_done: AsyncEvent,
+    compute_done: AsyncEvent,
+    h2d_pending: bool,
+    compute_pending: bool,
+    w1_q_ops: Vec<(usize, usize, usize)>,
+    w1_s_ops: Vec<(usize, usize, usize)>,
+    w2_q_ops: Vec<(usize, usize, usize)>,
+    w2_s_ops: Vec<(usize, usize, usize)>,
+}
+
+impl Drop for TableColdLatentStage {
+    fn drop(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_done.synchronize();
+        }
+        if self.compute_pending {
+            let _ = self.compute_done.synchronize();
+        }
+    }
+}
+
+impl TableColdLatentStage {
+    /// Allocates a cold-expert staging pool for stacked level-table Latent MoE
+    /// matrices `w1: [experts * expert_hidden, latent]` and
+    /// `w2: [experts * latent, expert_hidden]`.
+    pub fn new_stacked(
+        cuda: &Cuda,
+        w1: &Mat,
+        w2: &Mat,
+        experts: usize,
+        expert_hidden: usize,
+        latent: usize,
+        cap: usize,
+    ) -> Result<Self, CudaError> {
+        const OP: &str = "TableColdLatentStage::new_stacked";
+        if experts == 0 || expert_hidden == 0 || latent == 0 || cap == 0 || cap > experts {
+            return Err(CudaError::invalid(
+                OP,
+                "invalid cold latent expert stage shape",
+            ));
+        }
+        let (w1_mat, w1_geo) =
+            TableExpertMatrix::pool_stacked(cuda, w1, experts, expert_hidden, cap)?;
+        let (w2_mat, w2_geo) = TableExpertMatrix::pool_stacked(cuda, w2, experts, latent, cap)?;
+        let per_expert_bytes = w1_geo
+            .expert_q_bytes
+            .saturating_add(w1_geo.expert_scale_elems.saturating_mul(2))
+            .saturating_add(w2_geo.expert_q_bytes)
+            .saturating_add(w2_geo.expert_scale_elems.saturating_mul(2));
+        let stage_bytes = cap
+            .checked_mul(per_expert_bytes)
+            .filter(|&b| b > 0)
+            .ok_or_else(|| CudaError::invalid(OP, "cold latent stage pinned size overflows"))?;
+        Ok(Self {
+            w1: w1_mat,
+            w2: w2_mat,
+            w1_geo,
+            w2_geo,
+            experts,
+            expert_hidden,
+            latent,
+            cap,
+            copy_stream: CopyStream::new()?,
+            stage: PinnedByteBuffer::alloc(stage_bytes)?,
+            h2d_done: AsyncEvent::new()?,
+            compute_done: AsyncEvent::new()?,
+            h2d_pending: false,
+            compute_pending: false,
+            w1_q_ops: Vec::with_capacity(cap),
+            w1_s_ops: Vec::with_capacity(cap),
+            w2_q_ops: Vec::with_capacity(cap),
+            w2_s_ops: Vec::with_capacity(cap),
+        })
+    }
+
+    /// True when this stage matches the stacked latent layer's geometry and
+    /// can hold at least `need_slots` active experts.
+    pub fn matches_stacked(
+        &self,
+        w1: &Mat,
+        w2: &Mat,
+        experts: usize,
+        expert_hidden: usize,
+        latent: usize,
+        need_slots: usize,
+    ) -> bool {
+        if self.experts != experts
+            || self.expert_hidden != expert_hidden
+            || self.latent != latent
+            || need_slots > self.cap
+        {
+            return false;
+        }
+        let Ok(g1) = stacked_pool_geometry(w1, experts, expert_hidden) else {
+            return false;
+        };
+        let Ok(g2) = stacked_pool_geometry(w2, experts, latent) else {
+            return false;
+        };
+        g1.expert_q_bytes == self.w1_geo.expert_q_bytes
+            && g1.expert_scale_elems == self.w1_geo.expert_scale_elems
+            && g1.format == self.w1_geo.format
+            && g2.expert_q_bytes == self.w2_geo.expert_q_bytes
+            && g2.expert_scale_elems == self.w2_geo.expert_scale_elems
+            && g2.format == self.w2_geo.format
+    }
+
+    /// Stages `cold_experts` via coalesced pinned async DMA and writes their
+    /// weighted `w2(clamped_relu2(w1(lat_in)))` sum into `lat_acc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cold_latent(
+        &mut self,
+        cuda: &Cuda,
+        w1: &Mat,
+        w2: &Mat,
+        cold_experts: &[usize],
+        cold_weights: &[f32],
+        lat_in: &DeviceBuffer,
+        lat_acc: &mut DeviceBuffer,
+        lat_ex: &mut DeviceBuffer,
+        expert_act: &mut DeviceBuffer,
+        clamp_scale: f32,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableColdLatentStage::run_cold_latent";
+        let m = cold_experts.len();
+        if m == 0 {
+            return crate::scale_f32_in_place(cuda, lat_acc, 0.0);
+        }
+        if m != cold_weights.len() || m > self.cap {
+            return Err(CudaError::invalid(
+                OP,
+                "cold latent expert count exceeds staging capacity",
+            ));
+        }
+        if self.h2d_pending {
+            self.h2d_done.synchronize()?;
+            self.h2d_pending = false;
+        }
+        let pairs: Vec<(usize, usize)> = cold_experts
+            .iter()
+            .enumerate()
+            .map(|(slot, &expert)| (expert, slot))
+            .collect();
+        let runs = contiguous_runs(&pairs);
+        self.w1_q_ops.clear();
+        self.w1_s_ops.clear();
+        self.w2_q_ops.clear();
+        self.w2_s_ops.clear();
+        let mut cursor = 0usize;
+        {
+            let stage_slice = self.stage.as_mut_slice();
+            TableExpertMatrix::pack_runs_into_stage(
+                w1,
+                &self.w1_geo,
+                &runs,
+                stage_slice,
+                &mut cursor,
+                &mut self.w1_q_ops,
+                &mut self.w1_s_ops,
+            )?;
+            TableExpertMatrix::pack_runs_into_stage(
+                w2,
+                &self.w2_geo,
+                &runs,
+                stage_slice,
+                &mut cursor,
+                &mut self.w2_q_ops,
+                &mut self.w2_s_ops,
+            )?;
+        }
+        if self.compute_pending {
+            self.compute_done.wait_on(self.copy_stream.raw)?;
+        }
+        let stage_ptr = self.stage.as_ptr();
+        upload_role_ops(
+            &self.copy_stream,
+            &self.w1.q,
+            &self.w1.scales,
+            stage_ptr,
+            &self.w1_q_ops,
+            &self.w1_s_ops,
+        )?;
+        upload_role_ops(
+            &self.copy_stream,
+            &self.w2.q,
+            &self.w2.scales,
+            stage_ptr,
+            &self.w2_q_ops,
+            &self.w2_s_ops,
+        )?;
+        self.h2d_done.record(self.copy_stream.raw)?;
+        self.h2d_pending = true;
+
+        // Zero `lat_acc` on the compute stream while PCIe DMA fills the slots.
+        crate::scale_f32_in_place(cuda, lat_acc, 0.0)?;
+        self.h2d_done.wait_on(cuda.stream)?;
+        for (slot, &w) in cold_weights.iter().enumerate() {
+            if w == 0.0 {
+                continue;
+            }
+            self.w1.matvec(cuda, slot, lat_in, expert_act)?;
+            crate::mistral5::clamped_relu2_in_place(
+                cuda,
+                expert_act,
+                self.expert_hidden,
+                clamp_scale,
+            )?;
+            self.w2.matvec(cuda, slot, expert_act, lat_ex)?;
+            crate::mistral5::weighted_accum_f32(cuda, lat_acc, lat_ex, w, self.latent)?;
+        }
         self.compute_done.record(cuda.stream)?;
         self.compute_pending = true;
         Ok(())

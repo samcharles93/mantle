@@ -23,7 +23,7 @@ use mcf::DType as ModelDType;
 use super::cost;
 use super::graphs::{GdpGraphKey, GraphCache};
 use super::looped::copy_d2d;
-use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse};
+use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse, weight_wants_rht64};
 use super::{
     DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
     DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident,
@@ -4355,7 +4355,32 @@ fn run_latent_loop_layer_batch(
                 &mut batch.mlp_up,
                 n,
             )?;
-            relu2_in_place(cuda, &mut batch.mlp_up, n * up.rows)?;
+            let width = up.rows;
+            // `relu2_quant` quantises the flat `[n, width]` activation, which
+            // matches the MMA kernels' `[n, width]` / `[n, width / 32]` layout
+            // when `width` is a whole number of blocks.
+            let fuse_down_quant = width == down.cols
+                && width.is_multiple_of(32)
+                && !weight_wants_rht64(down)
+                && gemm.can_reuse_single_term(down, &batch.gemm, n)
+                && batch.gemm.xq.len() >= n * width
+                && batch.gemm.xsc.len() >= n * (width / 32);
+            if fuse_down_quant {
+                relu2_quant(
+                    cuda,
+                    None,
+                    &batch.mlp_up,
+                    n * width,
+                    Some(QuantTarget {
+                        xq: &mut batch.gemm.xq,
+                        xs: &mut batch.gemm.xsc,
+                        cols: n * width,
+                    }),
+                )?;
+                gemm.arm_prequantised(&mut batch.gemm, &batch.mlp_up, n, width, false);
+            } else {
+                relu2_in_place(cuda, &mut batch.mlp_up, n * width)?;
+            }
             gemm.project(
                 Op::Down,
                 &mut batch.gemm,

@@ -4366,7 +4366,8 @@ pub(super) struct QuantReuse {
     pub(super) held: Option<(usize, usize, usize, bool)>,
     /// Staging address, input address, rows, and columns of the input the BF16 buffer holds.
     held_bf16: Option<(usize, usize, usize, usize)>,
-    /// Set by `Gemm::project_again` for the next projection only.
+    /// Set by `Gemm::project_again` or `Gemm::arm_prequantised` for the next
+    /// projection only.
     requested: bool,
 }
 
@@ -5235,10 +5236,7 @@ impl<'a> Gemm<'a> {
             reuse,
         } = scratch;
         let (rows, cols) = (weight.rows, weight.cols);
-        let wants_rht64 = matches!(
-            weight.layout,
-            ResidentLayout::RawTable { format, .. } if format.wants_rht64()
-        );
+        let wants_rht64 = weight_wants_rht64(weight);
         let key = (x.address(), n, cols, wants_rht64);
         let reuse_requested = std::mem::take(&mut reuse.requested);
         let prev_held = reuse.held;
@@ -5906,6 +5904,24 @@ impl<'a> Gemm<'a> {
         self.project(op, scratch, weight, x, out, n)
     }
 
+    /// Tell the next `project` that `(xq, xsc)` already hold `x` in the
+    /// `[n, cols]` / `[n, cols / 32]` layout its MMA kernels read, so it skips
+    /// quantising the activation. The caller guarantees `xq` and `xsc` cover
+    /// `n * cols` and `n * (cols / 32)` elements and that `wants_rht64` matches
+    /// the weight the projection consumes.
+    pub(super) fn arm_prequantised(
+        &self,
+        scratch: &mut GemmScratch,
+        x: &DeviceBuffer,
+        n: usize,
+        cols: usize,
+        wants_rht64: bool,
+    ) {
+        scratch.reuse.held = Some((x.address(), n, cols, wants_rht64));
+        scratch.reuse.requested = true;
+        scratch.reuse.held_bf16 = None;
+    }
+
     /// The reference's `tiled && quantBatchHiloAligned(...)`: a tensor-core
     /// batch of at least 16 rows over whole blocks, with 16-byte aligned
     /// weight and scratch buffers.
@@ -5955,6 +5971,15 @@ impl<'a> Gemm<'a> {
             ],
         )
     }
+}
+
+/// Whether the weight's table format applies the block-64 RHT to activations
+/// before quantising them.
+pub(super) fn weight_wants_rht64(weight: &Resident) -> bool {
+    matches!(
+        weight.layout,
+        ResidentLayout::RawTable { format, .. } if format.wants_rht64()
+    )
 }
 
 fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
