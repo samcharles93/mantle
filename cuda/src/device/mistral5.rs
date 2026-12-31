@@ -4840,6 +4840,47 @@ fn run_mistral5_layer_batch(
             let batch_idx = std::mem::take(&mut m5h.batch_idx);
             let batch_w = std::mem::take(&mut m5h.batch_w);
             let res = (|| -> Result<(), DeviceError> {
+                if n > 1
+                    && let DeviceLatentExperts::Host { experts, .. } = &moe.experts
+                {
+                    let _span = span!(
+                        cuda,
+                        Op::MoeHostSplit,
+                        Cost::traffic(0),
+                        "L{index} m5_moe_host_batch"
+                    );
+                    let elems = n * moe.latent_dim;
+                    if m5h.batch_in.len() < elems {
+                        m5h.batch_in.resize(elems, 0.0);
+                    }
+                    if m5h.batch_out.len() < elems {
+                        m5h.batch_out.resize(elems, 0.0);
+                    }
+                    batch
+                        .moe_latent_in
+                        .download_f32_prefix(cuda, &mut m5h.batch_in[..elems])?;
+                    let route_len = n * moe.top_k;
+                    let idx_usize: Vec<usize> = batch_idx[..route_len]
+                        .iter()
+                        .map(|&id| usize::try_from(id).unwrap_or(usize::MAX))
+                        .collect();
+                    mantle_engine::prefill::mistral5_host_experts_batch(
+                        experts,
+                        &idx_usize,
+                        &batch_w[..route_len],
+                        n,
+                        moe.top_k,
+                        &m5h.batch_in[..elems],
+                        &mut m5h.batch_out[..elems],
+                        moe.latent_dim,
+                        clamp_scale,
+                    )
+                    .map_err(|e| unsupported(format!("mistral5 host experts batch: {e}")))?;
+                    batch
+                        .moe_latent_acc
+                        .upload_f32_at(cuda, 0, &m5h.batch_out[..elems])?;
+                    return Ok(());
+                }
                 for row in 0..n {
                     let lat_in = batch
                         .moe_latent_in

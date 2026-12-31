@@ -120,7 +120,7 @@ pub(super) fn account(
     Ok(())
 }
 
-pub(super) struct DeviceAudio {
+pub(super) struct DeviceAudioTower {
     cfg: AudioConfig,
     weights: Weights<Resident, DeviceBuffer>,
     inv_freq: DeviceBuffer,
@@ -128,7 +128,7 @@ pub(super) struct DeviceAudio {
     pub(super) aux_count: usize,
 }
 
-impl DeviceAudio {
+impl DeviceAudioTower {
     pub(super) fn config(&self) -> &AudioConfig {
         &self.cfg
     }
@@ -390,6 +390,65 @@ impl DeviceAudio {
     }
 }
 
+pub(super) enum DeviceAudio {
+    Gpu(Box<DeviceAudioTower>),
+    Host(Box<AudioTower>),
+}
+
+impl DeviceAudio {
+    pub(super) fn config(&self) -> &AudioConfig {
+        match self {
+            Self::Gpu(tower) => tower.config(),
+            Self::Host(tower) => tower.config(),
+        }
+    }
+
+    pub(super) fn upload(
+        cuda: &Cuda,
+        tower: &AudioTower,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        DeviceAudioTower::upload(cuda, tower, cache).map(|tower| Self::Gpu(Box::new(tower)))
+    }
+
+    pub(super) fn host(tower: AudioTower) -> Self {
+        Self::Host(Box::new(tower))
+    }
+
+    fn gpu(&self) -> Option<&DeviceAudioTower> {
+        match self {
+            Self::Gpu(tower) => Some(tower),
+            Self::Host(_) => None,
+        }
+    }
+
+    pub(super) fn aux_bytes(&self) -> usize {
+        self.gpu().map_or(0, |tower| tower.aux_bytes)
+    }
+
+    pub(super) fn aux_count(&self) -> usize {
+        self.gpu().map_or(0, |tower| tower.aux_count)
+    }
+
+    pub(super) fn encode(
+        &self,
+        gemm: &Gemm<'_>,
+        mel: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            Self::Gpu(tower) => tower.encode(gemm, mel).map_err(|err| err.to_string()),
+            Self::Host(tower) => {
+                let mut clips = tower
+                    .encode(std::slice::from_ref(&mel.to_vec()))
+                    .map_err(|err| err.to_string())?;
+                clips
+                    .pop()
+                    .ok_or_else(|| "audio: host tower returned no clips".to_string())
+            }
+        }
+    }
+}
+
 pub(super) fn extent(what: &str, rows: usize, cols: usize) -> Result<usize, DeviceError> {
     rows.checked_mul(cols)
         .filter(|&n| n > 0 && n <= i32::MAX as usize)
@@ -543,7 +602,7 @@ mod tests {
             ..DeviceOptions::default()
         };
         let mut model = DeviceModel::load(cuda, path, &opts).unwrap();
-        let cfg = &model.audio.as_ref().unwrap().cfg;
+        let cfg = model.audio.as_ref().unwrap().config();
         let token = cfg.audio_token_id;
         let width = cfg.text_hidden_size;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/audio");

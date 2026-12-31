@@ -21,6 +21,7 @@ use mantle_kernels::gemm::quant::matmat_quant;
 use mcf::DType as ModelDType;
 
 use super::cost;
+use super::graphs::{GdpGraphKey, GraphCache};
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse};
 use super::{
@@ -1894,6 +1895,43 @@ pub(super) fn run_latent_loop_core_layers(
     pos: usize,
     dev_meta: Option<&DeviceBuffer>,
 ) -> Result<bool, DeviceError> {
+    // Whole-token graph capture reaches this entry point, so per-GDP graphs
+    // stay off here: a nested capture attempt would fail and disable replay.
+    run_latent_loop_core_layers_inner(
+        cuda,
+        blas,
+        scratch,
+        output,
+        screen,
+        output_norm,
+        ll,
+        rms_epsilon,
+        lm_head_multiplier,
+        final_logit_softcap,
+        mode,
+        pos,
+        dev_meta,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_latent_loop_core_layers_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    output: &Resident,
+    screen: Option<(&LmHeadScreen, bool)>,
+    output_norm: &DeviceBuffer,
+    ll: &mut DeviceLatentLoop,
+    rms_epsilon: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    mode: Int8Decode,
+    pos: usize,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
+) -> Result<bool, DeviceError> {
     let _token = PhaseScope::new(cuda, Phase::Token);
     let hidden = ll.hidden;
     let n_in = ll.cfg.n_input_layers;
@@ -1901,11 +1939,12 @@ pub(super) fn run_latent_loop_core_layers(
     let passes = ll.passes;
     let kv_mode = ll.cfg.kv_mode;
 
-    for layer in &mut ll.layers[..n_in] {
+    for (layer_index, layer) in ll.layers[..n_in].iter_mut().enumerate() {
         run_latent_loop_layer_decode(
             cuda,
             blas,
             layer,
+            layer_index,
             0,
             0,
             pos,
@@ -1915,6 +1954,7 @@ pub(super) fn run_latent_loop_core_layers(
             mode,
             scratch,
             &mut ll.scratch,
+            graphs.as_deref_mut(),
         )?;
     }
 
@@ -1951,7 +1991,7 @@ pub(super) fn run_latent_loop_core_layers(
             )?;
         }
 
-        for layer in &mut ll.layers[n_in..rec_end] {
+        for (offset, layer) in ll.layers[n_in..rec_end].iter_mut().enumerate() {
             let kv_slot = match (&layer.mixer, kv_mode) {
                 (DeviceLatentLoopMixer::FullAttn(_), LoopKvMode::LastLoop) => 0,
                 _ => t,
@@ -1960,6 +2000,7 @@ pub(super) fn run_latent_loop_core_layers(
                 cuda,
                 blas,
                 layer,
+                n_in + offset,
                 t,
                 kv_slot,
                 pos,
@@ -1969,6 +2010,7 @@ pub(super) fn run_latent_loop_core_layers(
                 mode,
                 scratch,
                 &mut ll.scratch,
+                graphs.as_deref_mut(),
             )?;
         }
 
@@ -1998,11 +2040,12 @@ pub(super) fn run_latent_loop_core_layers(
 
     copy_d2d(cuda, &scratch.x, 0, &ll.scratch.state, 0, hidden)?;
 
-    for layer in &mut ll.layers[rec_end..] {
+    for (offset, layer) in ll.layers[rec_end..].iter_mut().enumerate() {
         run_latent_loop_layer_decode(
             cuda,
             blas,
             layer,
+            rec_end + offset,
             0,
             0,
             pos,
@@ -2012,6 +2055,7 @@ pub(super) fn run_latent_loop_core_layers(
             mode,
             scratch,
             &mut ll.scratch,
+            graphs.as_deref_mut(),
         )?;
     }
 
@@ -2082,6 +2126,7 @@ fn run_latent_loop_layer_decode(
     cuda: &Cuda,
     blas: &Blas,
     layer: &mut DeviceLatentLoopLayer,
+    layer_index: usize,
     cond_slot: usize,
     visit_slot: usize,
     pos: usize,
@@ -2091,6 +2136,7 @@ fn run_latent_loop_layer_decode(
     mode: Int8Decode,
     scratch: &mut Scratch,
     lls: &mut LatentLoopDeviceScratch,
+    graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
     let mixer_quant = mixer_wants_quant_input(&layer.mixer, mode, hidden);
     let mut y_ready: Option<usize> = None;
@@ -2232,9 +2278,35 @@ fn run_latent_loop_layer_decode(
 
     match &mut layer.mixer {
         DeviceLatentLoopMixer::Gdp(gdp) => {
-            run_gdp_decode(
-                cuda, blas, gdp, visit_slot, eps, mode, y_ready, scratch, lls,
-            )?;
+            if cuda.profile_handle().is_none()
+                && !mantle_engine::profile::enabled()
+                && let Some(graphs) = graphs
+            {
+                // Every buffer `run_gdp_decode` touches is either static for
+                // the model's lifetime (weights, `scratch`, `lls`) or named in
+                // the key (per-visit recurrent state, `y`, `mixer_out`), so
+                // the captured graph replays while the addresses stay put.
+                let visit = &gdp.visits[visit_slot];
+                let key = GdpGraphKey {
+                    layer_index,
+                    visit_slot,
+                    state: visit.ssm_state.address(),
+                    conv_state: visit.conv_state.address(),
+                    y: lls.y.address(),
+                    y_ready,
+                    out: lls.mixer_out.address(),
+                    mode,
+                };
+                graphs.run_gdp(cuda, key, |cuda| {
+                    run_gdp_decode(
+                        cuda, blas, gdp, visit_slot, eps, mode, y_ready, scratch, lls,
+                    )
+                })?;
+            } else {
+                run_gdp_decode(
+                    cuda, blas, gdp, visit_slot, eps, mode, y_ready, scratch, lls,
+                )?;
+            }
         }
         DeviceLatentLoopMixer::FullAttn(attn) => {
             run_full_attn_decode(
@@ -2991,7 +3063,7 @@ impl DeviceModel {
             HeadOutput::Argmax => self.lm_head_screen.as_ref().map(|s| (s, false)),
             HeadOutput::ScreenedTopK => self.lm_head_screen.as_ref().map(|s| (s, true)),
         };
-        let screened = run_latent_loop_core_layers(
+        let screened = run_latent_loop_core_layers_inner(
             &self.cuda,
             &self.blas,
             &mut self.scratch,
@@ -3005,6 +3077,7 @@ impl DeviceModel {
             self.int8_decode,
             self.pos,
             None,
+            Some(&mut self.graphs),
         )?;
         self.pos += 1;
         Ok(screened)

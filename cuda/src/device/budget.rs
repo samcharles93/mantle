@@ -318,6 +318,7 @@ pub(super) fn planned_weight_bytes_inner(
     .0)
 }
 
+#[cfg(test)]
 pub(super) fn planned_weight_footprint_inner(
     instance: &Instance,
     resident_embedding: bool,
@@ -348,11 +349,35 @@ pub(super) fn planned_weight_bytes_and_footprint_inner(
     shared_on_device: &[bool],
     dense_ffn_on_device: Option<&[bool]>,
 ) -> Result<(usize, usize), DeviceError> {
+    planned_weight_bytes_and_footprint_with_audio(
+        instance,
+        resident_embedding,
+        resident_markov_w1,
+        resident_vision,
+        true,
+        moe_on_device,
+        shared_on_device,
+        dense_ffn_on_device,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn planned_weight_bytes_and_footprint_with_audio(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    resident_vision: bool,
+    resident_audio: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
+) -> Result<(usize, usize), DeviceError> {
     let (total, seen) = collect_planned_weights(
         instance,
         resident_embedding,
         resident_markov_w1,
         resident_vision,
+        resident_audio,
         moe_on_device,
         shared_on_device,
         dense_ffn_on_device,
@@ -371,6 +396,7 @@ pub(super) fn planned_weight_slab_sizes(
         false,
         false,
         false,
+        false,
         moe_on_device,
         shared_on_device,
         dense_ffn_on_device,
@@ -378,11 +404,13 @@ pub(super) fn planned_weight_slab_sizes(
     Ok(super::resident::collect_slab_eligible_sizes(&seen))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_planned_weights(
     instance: &Instance,
     resident_embedding: bool,
     resident_markov_w1: bool,
     resident_vision: bool,
+    resident_audio: bool,
     moe_on_device: &[bool],
     shared_on_device: &[bool],
     dense_ffn_on_device: Option<&[bool]>,
@@ -390,7 +418,7 @@ fn collect_planned_weights(
     let mut seen = WeightSeen::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
-    if let Some(tower) = &instance.audio {
+    if resident_audio && let Some(tower) = &instance.audio {
         audio::account(tower, &mut seen, &mut total)?;
     }
     if resident_vision && let Some(tower) = &instance.vision {

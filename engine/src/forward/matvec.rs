@@ -706,7 +706,7 @@ pub(super) fn dense_matvec(
     }
 }
 
-pub(super) fn stacked_matvec(
+pub(crate) fn stacked_matvec(
     dst: &mut [f32],
     mat: &StackedMat,
     expert: usize,

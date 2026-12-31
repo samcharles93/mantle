@@ -5000,6 +5000,262 @@ pub fn mistral5_host_shared_ffn_batch(
     Ok(())
 }
 
+/// A zero-copy dense weight view over one expert's row range in a stacked
+/// matrix, when the stack is dense and at least two tokens share the expert.
+///
+/// Quantised stacks have no contiguous per-expert byte range: the grouped
+/// layouts store every row's scales before every row's codes. Those, and
+/// native stacks, stay on the per-row stacked matvec while the expert's rows
+/// are hot in cache.
+fn stacked_dense_expert_weight(
+    mat: &crate::runtime::StackedMat,
+    name: &str,
+    row0: usize,
+    rows: usize,
+    m: usize,
+) -> Option<Weight> {
+    if m < 2 {
+        return None;
+    }
+    let crate::runtime::StackedMat::Dense(dense) = mat else {
+        return None;
+    };
+    let end = row0.checked_add(rows)?;
+    let view = dense.slice_rows(row0, end).ok()?;
+    Some(Weight::Dense {
+        name: name.to_string(),
+        mat: view,
+    })
+}
+
+/// Evaluates routed Mistral 5 latent-space experts for a batch of tokens.
+///
+/// Routing slots are bucketed by expert id so each active expert's weights
+/// stream once per batch chunk rather than once per token, and every active
+/// expert runs its projection over all its tokens together where the weight
+/// layout supports it. Outputs scatter-accumulate into `latent_acc` in
+/// expert-id order with the same clamp and weighting as
+/// [`crate::forward::run_mistral5_host_experts`].
+#[allow(clippy::too_many_arguments)]
+pub fn mistral5_host_experts_batch(
+    experts: &crate::runtime::LatentMoeExperts,
+    indices: &[usize],
+    weights: &[f32],
+    rows: usize,
+    top_k: usize,
+    latent_in: &[f32],
+    latent_acc: &mut [f32],
+    latent_dim: usize,
+    clamp_scale: f32,
+) -> Result<(), ForwardError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let label = "mistral5 host experts";
+    let slots = rows
+        .checked_mul(top_k)
+        .ok_or_else(|| shape_error(label, "routing slot count overflows"))?;
+    let elems = rows
+        .checked_mul(latent_dim)
+        .ok_or_else(|| shape_error(label, "batch element count overflows"))?;
+    if indices.len() < slots {
+        return Err(shape_error(
+            label,
+            format!(
+                "needs {slots} routing indices, slice holds {}",
+                indices.len()
+            ),
+        ));
+    }
+    if weights.len() < slots {
+        return Err(shape_error(
+            label,
+            format!(
+                "needs {slots} routing weights, slice holds {}",
+                weights.len()
+            ),
+        ));
+    }
+    if latent_in.len() < elems {
+        return Err(shape_error(
+            label,
+            format!(
+                "needs {elems} latent inputs, slice holds {}",
+                latent_in.len()
+            ),
+        ));
+    }
+    if latent_acc.len() < elems {
+        return Err(shape_error(
+            label,
+            format!(
+                "needs {elems} latent outputs, slice holds {}",
+                latent_acc.len()
+            ),
+        ));
+    }
+    latent_acc[..elems].fill(0.0);
+    let num_experts = experts.len();
+    let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+    for row in 0..rows {
+        for slot in 0..top_k {
+            let i = row * top_k + slot;
+            let eid = indices[i];
+            let w = weights[i];
+            if w != 0.0 && eid < num_experts {
+                buckets[eid].push((row, w));
+            }
+        }
+    }
+    let inter_max = match experts {
+        crate::runtime::LatentMoeExperts::Separate(list) => {
+            list.iter().map(|e| e.w1.rows()).max().unwrap_or(0)
+        }
+        crate::runtime::LatentMoeExperts::Stacked(stacked) => stacked.expert_hidden,
+    };
+    let blocks = mistral5_ffn_quant_blocks(latent_dim, inter_max);
+    let mut quant_q16 = vec![0i16; blocks * 32];
+    let mut quant_scales = vec![0.0f32; blocks];
+    let mut in_buf: Vec<f32> = Vec::new();
+    let mut act: Vec<f32> = Vec::new();
+    let mut out_buf: Vec<f32> = Vec::new();
+    for (eid, bucket) in buckets.iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
+        let m = bucket.len();
+        in_buf.resize(m * latent_dim, 0.0);
+        for (r, &(tok, _)) in bucket.iter().enumerate() {
+            let src = &latent_in[tok * latent_dim..(tok + 1) * latent_dim];
+            in_buf[r * latent_dim..(r + 1) * latent_dim].copy_from_slice(src);
+        }
+        match experts {
+            crate::runtime::LatentMoeExperts::Separate(list) => {
+                let expert = &list[eid];
+                let eh = expert.w1.rows();
+                if expert.w1.cols() != latent_dim
+                    || expert.w2.rows() != latent_dim
+                    || expert.w2.cols() != eh
+                {
+                    return Err(shape_error(
+                        expert.w1.name(),
+                        format!(
+                            "expert {eid} needs w1 [*, {latent_dim}] and w2 [{latent_dim}, *],                              got w1 [{}, {}] and w2 [{}, {}]",
+                            expert.w1.rows(),
+                            expert.w1.cols(),
+                            expert.w2.rows(),
+                            expert.w2.cols()
+                        ),
+                    ));
+                }
+                act.resize(m * eh, 0.0);
+                out_buf.resize(m * latent_dim, 0.0);
+                project_rows(
+                    &mut act[..m * eh],
+                    &expert.w1,
+                    &in_buf[..m * latent_dim],
+                    m,
+                    &mut quant_q16,
+                    &mut quant_scales,
+                )?;
+                crate::forward::mistral5::clamped_relu2_in_place(&mut act[..m * eh], clamp_scale);
+                project_rows(
+                    &mut out_buf[..m * latent_dim],
+                    &expert.w2,
+                    &act[..m * eh],
+                    m,
+                    &mut quant_q16,
+                    &mut quant_scales,
+                )?;
+            }
+            crate::runtime::LatentMoeExperts::Stacked(stacked) => {
+                let eh = stacked.expert_hidden;
+                if stacked.latent != latent_dim
+                    || stacked.w1.cols() != latent_dim
+                    || stacked.w2.cols() != eh
+                    || stacked.w1.rows() < num_experts.saturating_mul(eh)
+                    || stacked.w2.rows() < num_experts.saturating_mul(latent_dim)
+                {
+                    return Err(shape_error(
+                        &stacked.w1_name,
+                        format!(
+                            "stacked experts need [latent = {latent_dim}, hidden = {eh}] for                              {num_experts} experts, got w1 [{}, {}] and w2 [{}, {}]",
+                            stacked.w1.rows(),
+                            stacked.w1.cols(),
+                            stacked.w2.rows(),
+                            stacked.w2.cols()
+                        ),
+                    ));
+                }
+                act.resize(m * eh, 0.0);
+                out_buf.resize(m * latent_dim, 0.0);
+                let w1_weight =
+                    stacked_dense_expert_weight(&stacked.w1, &stacked.w1_name, eid * eh, eh, m);
+                if let Some(weight) = &w1_weight {
+                    project_rows(
+                        &mut act[..m * eh],
+                        weight,
+                        &in_buf[..m * latent_dim],
+                        m,
+                        &mut quant_q16,
+                        &mut quant_scales,
+                    )?;
+                } else {
+                    for r in 0..m {
+                        crate::forward::stacked_matvec(
+                            &mut act[r * eh..(r + 1) * eh],
+                            &stacked.w1,
+                            eid,
+                            &in_buf[r * latent_dim..(r + 1) * latent_dim],
+                            &stacked.w1_name,
+                            &mut quant_q16,
+                            &mut quant_scales,
+                        )?;
+                    }
+                }
+                crate::forward::mistral5::clamped_relu2_in_place(&mut act[..m * eh], clamp_scale);
+                let w2_weight = stacked_dense_expert_weight(
+                    &stacked.w2,
+                    &stacked.w2_name,
+                    eid * latent_dim,
+                    latent_dim,
+                    m,
+                );
+                if let Some(weight) = &w2_weight {
+                    project_rows(
+                        &mut out_buf[..m * latent_dim],
+                        weight,
+                        &act[..m * eh],
+                        m,
+                        &mut quant_q16,
+                        &mut quant_scales,
+                    )?;
+                } else {
+                    for r in 0..m {
+                        crate::forward::stacked_matvec(
+                            &mut out_buf[r * latent_dim..(r + 1) * latent_dim],
+                            &stacked.w2,
+                            eid,
+                            &act[r * eh..(r + 1) * eh],
+                            &stacked.w2_name,
+                            &mut quant_q16,
+                            &mut quant_scales,
+                        )?;
+                    }
+                }
+            }
+        }
+        for (r, &(tok, w)) in bucket.iter().enumerate() {
+            let acc = &mut latent_acc[tok * latent_dim..(tok + 1) * latent_dim];
+            let out = &out_buf[r * latent_dim..(r + 1) * latent_dim];
+            for (dst, &v) in acc.iter_mut().zip(out) {
+                *dst += w * v;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Residual add
 // ---------------------------------------------------------------------------

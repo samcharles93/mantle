@@ -1405,27 +1405,17 @@ pub(super) fn plan_dense_ffn_residency(
     }
 
     let floor_kv = planned_kv_bytes_with(instance, kv_type, floor_context, loop_passes, specache)?;
-    let full_matrices = if custom_budget {
-        planned_weight_bytes_inner(
-            instance,
-            false,
-            false,
-            false,
-            moe_on_device,
-            shared_on_device,
-            Some(&all_device),
-        )?
-    } else {
-        planned_weight_footprint_inner(
-            instance,
-            false,
-            false,
-            false,
-            moe_on_device,
-            shared_on_device,
-            Some(&all_device),
-        )?
-    };
+    let (full_exact, full_fp) = planned_weight_bytes_and_footprint_with_audio(
+        instance,
+        false,
+        false,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        Some(&all_device),
+    )?;
+    let full_matrices = if custom_budget { full_exact } else { full_fp };
     let full_fixed = full_matrices
         .saturating_add(aux_bytes)
         .saturating_add(scratch_bytes);
@@ -1447,27 +1437,17 @@ pub(super) fn plan_dense_ffn_residency(
     }
 
     let none_device = vec![false; n];
-    let base_matrices = if custom_budget {
-        planned_weight_bytes_inner(
-            instance,
-            false,
-            false,
-            false,
-            moe_on_device,
-            shared_on_device,
-            Some(&none_device),
-        )?
-    } else {
-        planned_weight_footprint_inner(
-            instance,
-            false,
-            false,
-            false,
-            moe_on_device,
-            shared_on_device,
-            Some(&none_device),
-        )?
-    };
+    let (base_exact, base_fp) = planned_weight_bytes_and_footprint_with_audio(
+        instance,
+        false,
+        false,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        Some(&none_device),
+    )?;
+    let base_matrices = if custom_budget { base_exact } else { base_fp };
     let base_fixed = base_matrices
         .saturating_add(aux_bytes)
         .saturating_add(scratch_bytes);

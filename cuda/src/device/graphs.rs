@@ -132,6 +132,7 @@ pub(super) struct SegmentGraphKey {
 pub(super) const TOKEN_GRAPH_CAP: usize = 8;
 pub(super) const SEGMENT_GRAPH_CAP: usize = 128;
 pub(super) const DELTANET_GRAPH_CAP: usize = 128;
+pub(super) const GDP_GRAPH_CAP: usize = 128;
 
 /// True when a layer's GPU pre-FFN half (norms, mixers, DeltaNet/Attention)
 /// can be captured in a segment CUDA graph.
@@ -187,6 +188,18 @@ pub(super) struct DeltaNetGraphKey {
     pub(super) ready: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct GdpGraphKey {
+    pub(super) layer_index: usize,
+    pub(super) visit_slot: usize,
+    pub(super) state: usize,
+    pub(super) conv_state: usize,
+    pub(super) y: usize,
+    pub(super) y_ready: Option<usize>,
+    pub(super) out: usize,
+    pub(super) mode: Int8Decode,
+}
+
 /// Captured graphs keyed by `K`, evicting the oldest capture when full.
 ///
 /// Dropping one entry rather than the whole map keeps the live keys cached:
@@ -237,6 +250,8 @@ pub(super) struct GraphCache {
     pub(super) segment_execs: BoundedGraphs<SegmentGraphKey>,
     pub(super) deltanet_warmed: HashSet<usize>,
     pub(super) deltanet_execs: BoundedGraphs<DeltaNetGraphKey>,
+    pub(super) gdp_warmed: HashSet<(usize, usize)>,
+    pub(super) gdp_execs: BoundedGraphs<GdpGraphKey>,
     pub(super) stats: GraphStats,
 }
 
@@ -254,6 +269,8 @@ impl GraphCache {
             segment_execs: BoundedGraphs::new(SEGMENT_GRAPH_CAP),
             deltanet_warmed: HashSet::new(),
             deltanet_execs: BoundedGraphs::new(DELTANET_GRAPH_CAP),
+            gdp_warmed: HashSet::new(),
+            gdp_execs: BoundedGraphs::new(GDP_GRAPH_CAP),
             stats: GraphStats::default(),
         }
     }
@@ -268,6 +285,8 @@ impl GraphCache {
         self.segment_execs = BoundedGraphs::new(SEGMENT_GRAPH_CAP);
         self.deltanet_warmed.clear();
         self.deltanet_execs = BoundedGraphs::new(DELTANET_GRAPH_CAP);
+        self.gdp_warmed.clear();
+        self.gdp_execs = BoundedGraphs::new(GDP_GRAPH_CAP);
     }
 
     pub(super) fn run_delta_net<F>(
@@ -295,6 +314,32 @@ impl GraphCache {
             cuda,
             "deltanet",
             direct,
+        )
+    }
+
+    pub(super) fn run_gdp(
+        &mut self,
+        cuda: &Cuda,
+        key: GdpGraphKey,
+        body: impl FnOnce(&Cuda) -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        let visit = (key.layer_index, key.visit_slot);
+        let warmed = self.gdp_warmed.contains(&visit);
+        let mut body = Some(body);
+        Self::capture_or_launch_stateful(
+            &mut self.enabled,
+            warmed,
+            || {
+                self.gdp_warmed.insert(visit);
+            },
+            key,
+            &mut self.gdp_execs,
+            |execs, key| execs.get(key),
+            |execs, key, exec| execs.insert(key, exec),
+            &mut self.stats,
+            cuda,
+            "gdp",
+            |cuda| (body.take().expect("gdp graph body runs once"))(cuda),
         )
     }
 

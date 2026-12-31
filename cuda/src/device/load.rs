@@ -330,8 +330,9 @@ impl DeviceModel {
             requested,
         )?;
         let (planned_matrices, planned_matrices_footprint) =
-            planned_weight_bytes_and_footprint_inner(
+            planned_weight_bytes_and_footprint_with_audio(
                 &instance,
+                false,
                 false,
                 false,
                 false,
@@ -458,11 +459,6 @@ impl DeviceModel {
         let mut cache: WeightCache = HashMap::new();
         let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
         let output = upload_weight(&cuda, &instance.output, &mut cache)?;
-        let audio = instance
-            .audio
-            .as_ref()
-            .map(|tower| audio::DeviceAudio::upload(&cuda, tower, &mut cache).map(Box::new))
-            .transpose()?;
         let mrope_axis_map = match &instance.mrope {
             Some(spec) if !spec.axis_map.is_empty() => {
                 let buf = cuda.alloc_i32(spec.axis_map.len())?;
@@ -650,9 +646,10 @@ impl DeviceModel {
         let base_non_matrix = aux_bytes.saturating_add(scratch_bytes);
 
         let (embed_extra_exact, embed_extra_fp) = if embedding_gatherable(&instance.embeddings) {
-            let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+            let (exact, fp) = planned_weight_bytes_and_footprint_with_audio(
                 &instance,
                 true,
+                false,
                 false,
                 false,
                 &moe_on_device,
@@ -704,10 +701,11 @@ impl DeviceModel {
 
         let (markov_extra_exact, markov_extra_fp) = match instance.tap_drafter.as_deref() {
             Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
-                let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+                let (exact, fp) = planned_weight_bytes_and_footprint_with_audio(
                     &instance,
                     device_embedding,
                     true,
+                    false,
                     false,
                     &moe_on_device,
                     &shared_on_device,
@@ -763,13 +761,81 @@ impl DeviceModel {
             _ => None,
         };
 
+        let all_dense_ffn_on_device = dense_ffn_on_device.iter().all(|&on| on);
+        // `audio::account` already adds both the tower's matrices and its aux
+        // vector bytes to `exact`/`fp`, while `planned_aux_bytes_full` excludes
+        // audio (just like vision).
+        let (audio_extra_exact, audio_extra_fp) = match &instance.audio {
+            Some(_) if all_dense_ffn_on_device => {
+                let (exact, fp) = planned_weight_bytes_and_footprint_with_audio(
+                    &instance,
+                    device_embedding,
+                    device_markov_w1,
+                    false,
+                    true,
+                    &moe_on_device,
+                    &shared_on_device,
+                    Some(&dense_ffn_on_device),
+                )?;
+                (
+                    exact.saturating_sub(matrices_exact),
+                    fp.saturating_sub(matrices_fp),
+                )
+            }
+            _ => (usize::MAX, usize::MAX),
+        };
+        let device_audio = if audio_extra_exact == usize::MAX {
+            false
+        } else {
+            let plan_fits = if options.vram_budget.is_some() {
+                fixed
+                    .saturating_add(audio_extra_exact)
+                    .saturating_add(embed_plan_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= budget
+            } else {
+                matrices_fp
+                    .saturating_add(base_non_matrix)
+                    .saturating_add(audio_extra_fp)
+                    .saturating_add(embed_plan_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= budget
+            };
+            if plan_fits && options.vram_budget.is_none() {
+                let (free_opt, _) = cuda.mem_info()?;
+                audio_extra_fp
+                    .saturating_add(embed_live_reserve)
+                    .saturating_add(vision_screen_reserve)
+                    <= free_opt
+            } else {
+                plan_fits
+            }
+        };
+        let audio = if device_audio {
+            matrices_exact = matrices_exact.saturating_add(audio_extra_exact);
+            matrices_fp = matrices_fp.saturating_add(audio_extra_fp);
+            planned_weights = planned_weights.saturating_add(audio_extra_exact);
+            fixed = fixed.saturating_add(audio_extra_exact);
+            instance
+                .audio
+                .as_ref()
+                .map(|tower| audio::DeviceAudio::upload(&cuda, tower, &mut cache).map(Box::new))
+                .transpose()?
+        } else {
+            instance
+                .audio
+                .take()
+                .map(|tower| Box::new(audio::DeviceAudio::host(tower)))
+        };
+
         let (vision_extra_exact, vision_extra_fp) = match &instance.vision {
             Some(tower) if validate_vision(tower).is_ok() => {
-                let (exact, fp) = planned_weight_bytes_and_footprint_inner(
+                let (exact, fp) = planned_weight_bytes_and_footprint_with_audio(
                     &instance,
                     device_embedding,
                     device_markov_w1,
                     true,
+                    device_audio,
                     &moe_on_device,
                     &shared_on_device,
                     Some(&dense_ffn_on_device),
@@ -850,7 +916,7 @@ impl DeviceModel {
         debug_assert_eq!(aux_bytes, actual_aux_bytes);
         let weight_tensors = cache.len()
             + aux_tensors
-            + audio.as_ref().map_or(0, |a| a.aux_count)
+            + audio.as_ref().map_or(0, |a| a.aux_count())
             + vision.as_ref().map_or(0, vision::DeviceVision::aux_count);
         let weight_bytes = cache
             .values()
@@ -861,7 +927,7 @@ impl DeviceModel {
             })
             .sum::<usize>()
             + actual_aux_bytes
-            + audio.as_ref().map_or(0, |a| a.aux_bytes)
+            + audio.as_ref().map_or(0, |a| a.aux_bytes())
             + vision.as_ref().map_or(0, vision::DeviceVision::aux_bytes);
         let actual_scratch_bytes = scratch.byte_len()
             + step_meta.byte_len()

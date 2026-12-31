@@ -8,7 +8,8 @@ namespace {
 
 constexpr int SIGMA_ATTN_MAX_DPL = 16; // supports head_dim up to 512
 constexpr int SIGMA_ATTN_ROWS_PER_BLK = 4;
-constexpr int SIGMA_ATTN_TILE_K = 8;
+constexpr int SIGMA_ATTN_TILE_K_DEFAULT = 16;
+constexpr int SIGMA_ATTN_TILE_K_WIDE = 8; // keeps head_dim > 256 within 48 KiB default smem
 constexpr int SIGMA_PRIOR_Z_TILE = 32;
 constexpr int SIGMA_MAX_EMBED_DIM = 64;
 
@@ -74,16 +75,16 @@ struct Q8PrefixReader {
     }
 };
 
+template <int DPL>
 __device__ __forceinline__ void attend_shared_tile(
     const float* __restrict__ s_k,
     const float* __restrict__ s_v,
-    const float (&q_reg)[SIGMA_ATTN_MAX_DPL],
-    float (&acc)[SIGMA_ATTN_MAX_DPL],
+    const float (&q_reg)[DPL],
+    float (&acc)[DPL],
     float& m,
     float& l,
     int tile_len,
     int head_dim,
-    int dpl,
     int lane,
     float scale,
     float softcap,
@@ -96,7 +97,8 @@ __device__ __forceinline__ void attend_shared_tile(
         const float* tk = s_k + (size_t)ti * (size_t)head_dim;
         const float* tv = s_v + (size_t)ti * (size_t)head_dim;
         float dot = 0.0f;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 dot += q_reg[k] * tk[d];
@@ -114,7 +116,8 @@ __device__ __forceinline__ void attend_shared_tile(
         const float alpha = expf(m - m_new);
         const float p = expf(score - m_new);
         l = l * alpha + p;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 acc[k] = acc[k] * alpha + p * tv[d];
@@ -134,7 +137,7 @@ __device__ __forceinline__ void attend_shared_tile(
 //   - branch 1 (`block_len..2*block_len`) attends only to ephemeral block rows
 //     `block_len..2*block_len`.
 // When `causal_in_block != 0`, block row `b` attends only to block rows `j <= b`.
-template <typename PrefixReader>
+template <typename PrefixReader, int DPL, int TILE_K>
 __global__ void sigma_block_attn_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
@@ -163,7 +166,7 @@ __global__ void sigma_block_attn_kernel(
 {
     extern __shared__ float smem[];
     float* s_k = smem;
-    float* s_v = smem + (size_t)SIGMA_ATTN_TILE_K * (size_t)head_dim;
+    float* s_v = smem + (size_t)TILE_K * (size_t)head_dim;
 
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
@@ -181,18 +184,18 @@ __global__ void sigma_block_attn_kernel(
     const int kv_head = head / group;
     const int kv_off = kv_head * head_dim;
     prefix_reader.kv_off = kv_off;
-    const int dpl = (head_dim + 31) / 32;
 
-    float q_reg[SIGMA_ATTN_MAX_DPL];
-    float acc[SIGMA_ATTN_MAX_DPL];
+    float q_reg[DPL];
+    float acc[DPL];
 #pragma unroll
-    for (int k = 0; k < SIGMA_ATTN_MAX_DPL; ++k) {
+    for (int k = 0; k < DPL; ++k) {
         q_reg[k] = 0.0f;
         acc[k] = 0.0f;
     }
     if (active) {
         const float* q_ptr = q + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 q_reg[k] = q_ptr[d];
@@ -220,8 +223,8 @@ __global__ void sigma_block_attn_kernel(
         }
         const int prefix_count = use_sparse ? sparse_len : max(0, eff_prefix_len - ctx_start);
 
-        for (int t0 = 0; t0 < prefix_count; t0 += SIGMA_ATTN_TILE_K) {
-            const int tile_len = min(SIGMA_ATTN_TILE_K, prefix_count - t0);
+        for (int t0 = 0; t0 < prefix_count; t0 += TILE_K) {
+            const int tile_len = min(TILE_K, prefix_count - t0);
             const int elems = tile_len * head_dim;
             uint32_t valid_mask = 0u;
             for (int ti = 0; ti < tile_len; ++ti) {
@@ -255,7 +258,7 @@ __global__ void sigma_block_attn_kernel(
                     }
                 }
                 if (warp_mask != 0u) {
-                    attend_shared_tile(
+                    attend_shared_tile<DPL>(
                         s_k,
                         s_v,
                         q_reg,
@@ -264,7 +267,6 @@ __global__ void sigma_block_attn_kernel(
                         l,
                         tile_len,
                         head_dim,
-                        dpl,
                         lane,
                         scale,
                         softcap,
@@ -280,11 +282,11 @@ __global__ void sigma_block_attn_kernel(
         ? ((window > 0 && window < prefix_reader.cache_len) ? window : prefix_reader.cache_len)
         : window;
     const int max_row_in_cta = min(block_len - 1, blk_idx * SIGMA_ATTN_ROWS_PER_BLK + SIGMA_ATTN_ROWS_PER_BLK - 1);
-    for (int j0 = 0; j0 < block_len; j0 += SIGMA_ATTN_TILE_K) {
+    for (int j0 = 0; j0 < block_len; j0 += TILE_K) {
         if (causal_in_block != 0 && j0 > max_row_in_cta) {
             break;
         }
-        const int tile_len = min(SIGMA_ATTN_TILE_K, block_len - j0);
+        const int tile_len = min(TILE_K, block_len - j0);
         const int elems = tile_len * head_dim;
         for (int idx = tid; idx < elems; idx += nthreads) {
             const int ti = idx / head_dim;
@@ -299,7 +301,7 @@ __global__ void sigma_block_attn_kernel(
             const int warp_tile_len = causal_in_block != 0
                 ? max(0, min(tile_len, row_in_branch - j0 + 1))
                 : tile_len;
-            uint32_t blk_mask = 0xFFu;
+            uint32_t blk_mask = (1u << TILE_K) - 1u;
             if (causal_in_block != 0 && eff_block_window > 0) {
                 const int min_j = row_in_branch + 1 - eff_block_window;
                 for (int ti = 0; ti < warp_tile_len; ++ti) {
@@ -309,7 +311,7 @@ __global__ void sigma_block_attn_kernel(
                 }
             }
             if (warp_tile_len > 0 && blk_mask != 0u) {
-                attend_shared_tile(
+                attend_shared_tile<DPL>(
                     s_k,
                     s_v,
                     q_reg,
@@ -318,7 +320,6 @@ __global__ void sigma_block_attn_kernel(
                     l,
                     warp_tile_len,
                     head_dim,
-                    dpl,
                     lane,
                     scale,
                     softcap,
@@ -334,14 +335,16 @@ __global__ void sigma_block_attn_kernel(
             const float m_new = fmaxf(m, sink);
             const float alpha = expf(m - m_new);
             l = l * alpha + expf(sink - m_new);
-            for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) {
                 acc[k] *= alpha;
             }
             m = m_new;
         }
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         float* out_ptr = out + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 out_ptr[d] = acc[k] * inv_l;
@@ -400,35 +403,46 @@ __host__ int launch_sigma_block_attn(
     const int grid_x = guided ? (2 * blocks_per_half) : blocks_per_half;
     const dim3 grid((unsigned)grid_x, (unsigned)n_head);
     const dim3 block(32, SIGMA_ATTN_ROWS_PER_BLK);
-    const size_t smem_bytes =
-        2u * (size_t)SIGMA_ATTN_TILE_K * (size_t)head_dim * sizeof(float);
     const int group = n_head / kv_heads;
+    const int dpl = (head_dim + 31) / 32;
 
-    sigma_block_attn_kernel<<<grid, block, smem_bytes, stream>>>(
-        q,
-        k_blk,
-        v_blk,
-        reader,
-        out,
-        block_len,
-        prefix_len,
-        prefix_len_dev,
-        min_prefix_pos,
-        min_prefix_pos_dev,
-        sink_logits,
-        sparse_indices,
-        sparse_len,
-        blocks_per_half,
-        guided,
-        causal_in_block,
-        ring,
-        kv_stride,
-        head_dim,
-        n_head,
-        group,
-        scale,
-        softcap,
-        window);
+    if (dpl <= 2) {
+        const size_t smem_bytes =
+            2u * (size_t)SIGMA_ATTN_TILE_K_DEFAULT * (size_t)head_dim * sizeof(float);
+        sigma_block_attn_kernel<PrefixReader, 2, SIGMA_ATTN_TILE_K_DEFAULT>
+            <<<grid, block, smem_bytes, stream>>>(
+                q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+                min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len,
+                blocks_per_half, guided, causal_in_block, ring, kv_stride, head_dim, n_head,
+                group, scale, softcap, window);
+    } else if (dpl <= 4) {
+        const size_t smem_bytes =
+            2u * (size_t)SIGMA_ATTN_TILE_K_DEFAULT * (size_t)head_dim * sizeof(float);
+        sigma_block_attn_kernel<PrefixReader, 4, SIGMA_ATTN_TILE_K_DEFAULT>
+            <<<grid, block, smem_bytes, stream>>>(
+                q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+                min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len,
+                blocks_per_half, guided, causal_in_block, ring, kv_stride, head_dim, n_head,
+                group, scale, softcap, window);
+    } else if (dpl <= 8) {
+        const size_t smem_bytes =
+            2u * (size_t)SIGMA_ATTN_TILE_K_DEFAULT * (size_t)head_dim * sizeof(float);
+        sigma_block_attn_kernel<PrefixReader, 8, SIGMA_ATTN_TILE_K_DEFAULT>
+            <<<grid, block, smem_bytes, stream>>>(
+                q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+                min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len,
+                blocks_per_half, guided, causal_in_block, ring, kv_stride, head_dim, n_head,
+                group, scale, softcap, window);
+    } else {
+        const size_t smem_bytes =
+            2u * (size_t)SIGMA_ATTN_TILE_K_WIDE * (size_t)head_dim * sizeof(float);
+        sigma_block_attn_kernel<PrefixReader, 16, SIGMA_ATTN_TILE_K_WIDE>
+            <<<grid, block, smem_bytes, stream>>>(
+                q, k_blk, v_blk, reader, out, block_len, prefix_len, prefix_len_dev,
+                min_prefix_pos, min_prefix_pos_dev, sink_logits, sparse_indices, sparse_len,
+                blocks_per_half, guided, causal_in_block, ring, kv_stride, head_dim, n_head,
+                group, scale, softcap, window);
+    }
     return cudaGetLastError();
 }
 
@@ -465,10 +479,13 @@ __global__ void scale_rows_llama4_f32_kernel(
     }
 }
 
-// Output prior: `logits[r, v] += (float)(coef * dot_f64(z[r % z_rows], E[v]))`.
+// Output prior: `logits[r, v] += (float)(coef * dot(z[r % z_rows], E[v]))`.
+// Splits each FP64 `z` tile and `coef` into hi+lo FP32 pairs in shared memory
+// and uses TwoProd (`fmaf`) + TwoSum compensated accumulation so consumer GPUs
+// avoid 1:64 FP64 stalls while preserving ~48-bit accuracy across `embed_dim`.
 // Loads `E[v]` once per thread across all rows (and reuses the exact same delta
-// for both halves when `guided != 0`), cutting E reads by z_rows and FP64 math
-// by 2x during CFG.
+// for both halves when `guided != 0`), cutting E reads by z_rows and math by
+// 2x during CFG.
 template <int MAX_ED>
 __global__ void sigma_add_prior_f32_kernel(
     float* __restrict__ logits,
@@ -481,10 +498,12 @@ __global__ void sigma_add_prior_f32_kernel(
     int embed_dim,
     double coef)
 {
-    extern __shared__ double s_z[];
+    extern __shared__ float s_z[];
     const int tid = threadIdx.x;
     const int v = blockIdx.x * blockDim.x + tid;
     const bool valid = v < vocab;
+    const float coef_hi = (float)coef;
+    const float coef_lo = (float)(coef - (double)coef_hi);
 
     float e_reg[MAX_ED];
     if (valid) {
@@ -494,22 +513,38 @@ __global__ void sigma_add_prior_f32_kernel(
         }
     }
 
+    const int tile_stride = SIGMA_PRIOR_Z_TILE * embed_dim;
+    float* s_z_hi = s_z;
+    float* s_z_lo = s_z + (size_t)tile_stride;
+
     for (int r0 = 0; r0 < z_rows; r0 += SIGMA_PRIOR_Z_TILE) {
         const int tile_rows = min(SIGMA_PRIOR_Z_TILE, z_rows - r0);
         const int total_z = tile_rows * embed_dim;
         for (int idx = tid; idx < total_z; idx += blockDim.x) {
-            s_z[idx] = z[(size_t)r0 * (size_t)embed_dim + (size_t)idx];
+            const double zv = z[(size_t)r0 * (size_t)embed_dim + (size_t)idx];
+            const float zhi = (float)zv;
+            s_z_hi[idx] = zhi;
+            s_z_lo[idx] = (float)(zv - (double)zhi);
         }
         __syncthreads();
 
         if (valid) {
             for (int ri = 0; ri < tile_rows; ++ri) {
-                const double* zr = s_z + (size_t)ri * (size_t)embed_dim;
-                double prior = 0.0;
+                const float* zhi = s_z_hi + (size_t)ri * (size_t)embed_dim;
+                const float* zlo = s_z_lo + (size_t)ri * (size_t)embed_dim;
+                float hi = 0.0f;
+                float lo = 0.0f;
                 for (int i = 0; i < embed_dim; ++i) {
-                    prior += zr[i] * (double)e_reg[i];
+                    const float ei = e_reg[i];
+                    const float p = zhi[i] * ei;
+                    const float p_err = fmaf(zhi[i], ei, -p);
+                    const float s = hi + p;
+                    const float v_tmp = s - hi;
+                    const float s_err = (hi - (s - v_tmp)) + (p - v_tmp);
+                    hi = s;
+                    lo = fmaf(zlo[i], ei, lo + p_err + s_err);
                 }
-                const float delta = (float)(coef * prior);
+                const float delta = fmaf(coef_hi, hi, fmaf(coef_hi, lo, coef_lo * hi));
                 const int r = r0 + ri;
                 logits[(size_t)r * (size_t)vocab_stride + (size_t)v] += delta;
                 if (guided) {
@@ -797,7 +832,7 @@ __host__ int mantleCudaSigmaAddPriorF32(
     const int block = 256;
     const unsigned grid = (unsigned)((vocab + block - 1) / block);
     const size_t smem_bytes =
-        (size_t)SIGMA_PRIOR_Z_TILE * (size_t)embed_dim * sizeof(double);
+        2u * (size_t)SIGMA_PRIOR_Z_TILE * (size_t)embed_dim * sizeof(float);
     if (embed_dim <= 16) {
         sigma_add_prior_f32_kernel<16><<<grid, block, smem_bytes, stream>>>(
             logits, z, e, z_rows, guided, vocab, vocab_stride, embed_dim, coef);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standardised Mantle profiling and Firefox-ready HTML report generator.
+"""Standardised Mantle profiling HTML report generator.
 
 Runs `mantle bench --profile` for every .mcf under --models-dir (or renders a
 saved JSON run with --from-json), prints one compact pipe-delimited stat line per
