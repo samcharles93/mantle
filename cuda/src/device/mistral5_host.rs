@@ -4,6 +4,12 @@
 //! so 4 GiB devices can hold the attention and latent-expert weights. One
 //! input row is moved to the host per token and one output row back, exactly
 //! like the generic routed-expert host path.
+//!
+//! Nothing here computes: a single-token call is two engine matvecs over the
+//! mapped `tc2` payload (`w1`, then `w2` over the clamped-ReLU2 output), so
+//! the per-token cost is the on-the-fly decode in `mantle_kernels::quant`
+//! reading those payloads, not the wrapper. Keep the hot path to shape checks
+//! only, and cache anything the constructors can derive once.
 
 use mantle_engine::forward::{run_mistral5_host_dense_ffn, run_mistral5_host_shared_ffn};
 use mantle_engine::prefill;
@@ -29,12 +35,21 @@ pub(super) struct Mistral5HostDenseFfn {
     pub(super) w1: Weight,
     pub(super) w2: Weight,
     pub(super) inter: usize,
+    /// `w1` columns, which `w2` rows must match. Derived once so the per-token
+    /// path never re-reads both weights' shapes.
+    hidden: usize,
 }
 
 impl Mistral5HostDenseFfn {
     pub(super) fn new(w1: Weight, w2: Weight) -> Self {
         let inter = w1.rows();
-        Self { w1, w2, inter }
+        let hidden = w1.cols();
+        Self {
+            w1,
+            w2,
+            inter,
+            hidden,
+        }
     }
 
     pub(super) fn host_weight_bytes(&self) -> usize {
@@ -50,7 +65,7 @@ impl Mistral5HostDenseFfn {
         q_i16: &mut [i16],
         q_scales: &mut [f32],
     ) -> Result<(), DeviceError> {
-        let hidden = self.w1.cols();
+        let hidden = self.hidden;
         if self.w2.rows() != hidden {
             return Err(DeviceError::Unsupported(format!(
                 "mistral5 host dense FFN: w1 has {hidden} columns, w2 has {} rows",

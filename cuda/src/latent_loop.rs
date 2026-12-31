@@ -5,7 +5,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use crate::fused::{QuantTarget, quant_target_ptrs};
+use crate::fused::{QuantTarget, quant_target_ptrs, quant_target_ptrs_rows};
 use crate::{Cuda, CudaError, DeviceBuffer, check, dim, ffi};
 
 pub(crate) fn require_at_least(
@@ -214,7 +214,7 @@ pub fn gdp_recurrent_clamped(
 
 /// Group RMSNorm with per-channel weights `[n_groups * group_size]`, SiLU gate,
 /// configurable `norm_before_gate`, and optional fused int8 block quantization
-/// when `n_rows == 1 && group_size % 32 == 0`.
+/// when `group_size % 32 == 0`.
 pub fn group_rmsnorm_gated(
     cuda: &Cuda,
     out: Option<&mut DeviceBuffer>,
@@ -252,14 +252,14 @@ pub fn group_rmsnorm_gated(
         None => std::ptr::null_mut(),
     };
     if let Some(ref q) = quant
-        && (n_rows != 1 || !group_size.is_multiple_of(32) || q.cols != value_dim)
+        && (!group_size.is_multiple_of(32) || q.cols != value_dim)
     {
         return Err(CudaError::invalid(
             OP,
-            "quantized output requires n_rows == 1, group_size % 32 == 0, and cols == value_dim",
+            "quantized output requires group_size % 32 == 0 and cols == value_dim",
         ));
     }
-    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(value_dim))?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs_rows(OP, quant, Some(value_dim), n_rows)?;
     let o_ptr = o.f32_const(OP)?;
     let z_ptr = z.f32_const(OP)?;
     let w_ptr = weight.f32_const(OP)?;
@@ -473,14 +473,14 @@ fn launch_rmsnorm_film_quant(
         None => (std::ptr::null(), std::ptr::null()),
     };
     if let Some(ref q) = quant
-        && (n_rows != 1 || !hidden.is_multiple_of(32) || q.cols != hidden)
+        && (!hidden.is_multiple_of(32) || q.cols != hidden)
     {
         return Err(CudaError::invalid(
             op,
-            "quantized rmsnorm_film requires n_rows == 1, hidden % 32 == 0, and cols == hidden",
+            "quantized rmsnorm_film requires hidden % 32 == 0 and cols == hidden",
         ));
     }
-    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(op, quant, Some(hidden))?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs_rows(op, quant, Some(hidden), n_rows)?;
     let out_ptr = out.f32_ptr(op)?;
     let nw_ptr = norm_w.f32_const(op)?;
     // SAFETY: all pointers are validated buffers covering the checked dimensions.
@@ -511,7 +511,7 @@ fn launch_rmsnorm_film_quant(
 /// Fuses an in-place (optionally gated) residual addition into `x`
 /// (`x += residual_gate * residual_add` or `x += residual_add`) with RMSNorm +
 /// optional FiLM (`scale * y + shift`) + optional `input_mix * input_h` +
-/// optional inline block-32 int8 quantization when `n_rows == 1 && hidden % 32 == 0`.
+/// optional inline block-32 int8 quantization when `hidden % 32 == 0`.
 pub fn gated_residual_rmsnorm_film_quant(
     cuda: &Cuda,
     out: &mut DeviceBuffer,
@@ -538,7 +538,7 @@ pub fn gated_residual_rmsnorm_film_quant(
 
 /// Fused RMSNorm + optional FiLM (`scale * y + shift`) + optional
 /// `input_mix * input_h` + optional inline block-32 int8 quantization when
-/// `n_rows == 1 && hidden % 32 == 0`.
+/// `hidden % 32 == 0`.
 pub fn rmsnorm_film_quant(
     cuda: &Cuda,
     out: &mut DeviceBuffer,

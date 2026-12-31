@@ -370,7 +370,7 @@ __global__ void gdp_recurrent_generic_f32_kernel(
 
 // Group RMSNorm with per-channel weights `[n_groups * group_size]`, SiLU gate,
 // configurable `NormBeforeGate`, and optional fused int8 block quantization
-// when `n_rows == 1 && group_size % 32 == 0`.
+// when `group_size % 32 == 0`.
 template <bool NormBeforeGate>
 __global__ void group_rmsnorm_gated_f32_kernel(
     float* __restrict__ out,
@@ -428,7 +428,7 @@ __global__ void group_rmsnorm_gated_f32_kernel(
             const int warp_base = base + (tid & ~31);
             if (warp_base < group_size) {
                 mantle_quantize_block_32(
-                    val, valid, tid & 31, xq, xs, (int)((group_off + (size_t)warp_base) >> 5));
+                    val, valid, tid & 31, xq, xs, (int)((base_off + (size_t)warp_base) >> 5));
             }
         }
     }
@@ -541,7 +541,8 @@ __global__ void rmsnorm_film_f32_kernel(
         if (xq != nullptr) {
             const int warp_base = base + (tid & ~31);
             if (warp_base < hidden) {
-                mantle_quantize_block_32(y, valid, tid & 31, xq, xs, warp_base >> 5);
+                mantle_quantize_block_32(
+                    y, valid, tid & 31, xq, xs, (int)((row_off + (size_t)warp_base) >> 5));
             }
         }
     }
@@ -787,7 +788,7 @@ int mantleCudaGroupRmsNormGatedF32(
     if (!out && !xq) {
         return cudaErrorInvalidValue;
     }
-    if (xq && (!xs || n_rows != 1 || (group_size % 32) != 0)) {
+    if (xq && (!xs || (group_size % 32) != 0)) {
         return cudaErrorInvalidValue;
     }
     int block = 256;
@@ -853,7 +854,7 @@ int mantleCudaGatedResidualRmsNormFilmQuantF32(
     if ((input_mix == nullptr) != (input_h == nullptr)) {
         return cudaErrorInvalidValue;
     }
-    if (xq && (!xs || n_rows != 1 || (hidden & 31) != 0)) {
+    if (xq && (!xs || (hidden & 31) != 0)) {
         return cudaErrorInvalidValue;
     }
     int block = 256;

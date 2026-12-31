@@ -3673,23 +3673,63 @@ fn run_latent_loop_layer_batch(
     batch: &mut LatentLoopBatch,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
+    let can_fuse_hidden = |w: &Resident| {
+        hidden == w.cols
+            && hidden.is_multiple_of(32)
+            && !weight_wants_rht64(w)
+            && gemm.can_reuse_single_term(w, &batch.gemm, n)
+            && batch.gemm.xq.len() >= n * hidden
+            && batch.gemm.xsc.len() >= n * (hidden / 32)
+    };
+    let first_proj: Option<&Resident> = match &layer.mixer {
+        DeviceLatentLoopMixer::Gdp(gdp) => Some(&gdp.z_proj),
+        DeviceLatentLoopMixer::FullAttn(attn) => Some(&attn.wq),
+        DeviceLatentLoopMixer::Mlp { up, .. } => Some(up),
+        DeviceLatentLoopMixer::HostMlp(_) => None,
+    };
     if let Some(cond) = &layer.cond {
         let slot = &cond.slots[cond_slot];
-        rmsnorm_film(
-            cuda,
-            &mut batch.y,
-            &batch.x,
-            &layer.norm,
-            Some((&slot.scale, &slot.shift)),
-            None,
-            eps,
-            n,
-            hidden,
-        )?;
-        if cond.rank > 0
-            && let (Some(down), Some(up), Some(ag)) =
-                (&cond.down_proj, &cond.up_proj, &slot.adapter_gate)
-        {
+        let adapter = if cond.rank > 0 {
+            match (&cond.down_proj, &cond.up_proj, &slot.adapter_gate) {
+                (Some(down), Some(up), Some(ag)) => Some((down, up, ag)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let consumer = adapter.map(|(down, _, _)| down).or(first_proj);
+        if consumer.is_some_and(can_fuse_hidden) {
+            rmsnorm_film_quant(
+                cuda,
+                &mut batch.y,
+                &batch.x,
+                &layer.norm,
+                Some((&slot.scale, &slot.shift)),
+                None,
+                Some(QuantTarget {
+                    xq: &mut batch.gemm.xq,
+                    xs: &mut batch.gemm.xsc,
+                    cols: hidden,
+                }),
+                eps,
+                n,
+                hidden,
+            )?;
+            gemm.arm_prequantised(&mut batch.gemm, &batch.y, n, hidden, false);
+        } else {
+            rmsnorm_film(
+                cuda,
+                &mut batch.y,
+                &batch.x,
+                &layer.norm,
+                Some((&slot.scale, &slot.shift)),
+                None,
+                eps,
+                n,
+                hidden,
+            )?;
+        }
+        if let Some((down, up, ag)) = adapter {
             gemm.project(
                 Op::MessageGate,
                 &mut batch.gemm,
@@ -3709,6 +3749,24 @@ fn run_latent_loop_layer_batch(
             )?;
             add_vectors_n(cuda, &mut batch.y, &batch.adapter_out, n * hidden)?;
         }
+    } else if first_proj.is_some_and(can_fuse_hidden) {
+        rmsnorm_film_quant(
+            cuda,
+            &mut batch.y,
+            &batch.x,
+            &layer.norm,
+            None,
+            None,
+            Some(QuantTarget {
+                xq: &mut batch.gemm.xq,
+                xs: &mut batch.gemm.xsc,
+                cols: hidden,
+            }),
+            eps,
+            n,
+            hidden,
+        )?;
+        gemm.arm_prequantised(&mut batch.gemm, &batch.y, n, hidden, false);
     } else {
         rmsnorm_rows(cuda, &mut batch.y, &batch.x, &layer.norm, eps, hidden, n)?;
     }
@@ -3896,17 +3954,45 @@ fn run_latent_loop_layer_batch(
             }
 
             let group_size = gdp.v_dim / gdp.num_key_heads;
-            group_rmsnorm_gated_in_place(
-                cuda,
-                &mut batch.gdp_out,
-                &batch.gdp_z,
-                &gdp.norm,
-                eps,
-                group_size,
-                gdp.num_key_heads,
-                n,
-                gdp.norm_before_gate,
-            )?;
+            let fuse_out_quant = gdp.v_dim == gdp.out_proj.cols
+                && gdp.v_dim.is_multiple_of(32)
+                && group_size.is_multiple_of(32)
+                && !weight_wants_rht64(&gdp.out_proj)
+                && gemm.can_reuse_single_term(&gdp.out_proj, &batch.gemm, n)
+                && batch.gemm.xq.len() >= n * gdp.v_dim
+                && batch.gemm.xsc.len() >= n * (gdp.v_dim / 32);
+            if fuse_out_quant {
+                group_rmsnorm_gated(
+                    cuda,
+                    None,
+                    &batch.gdp_out,
+                    &batch.gdp_z,
+                    &gdp.norm,
+                    eps,
+                    group_size,
+                    gdp.num_key_heads,
+                    n,
+                    gdp.norm_before_gate,
+                    Some(QuantTarget {
+                        xq: &mut batch.gemm.xq,
+                        xs: &mut batch.gemm.xsc,
+                        cols: gdp.v_dim,
+                    }),
+                )?;
+                gemm.arm_prequantised(&mut batch.gemm, &batch.gdp_out, n, gdp.v_dim, false);
+            } else {
+                group_rmsnorm_gated_in_place(
+                    cuda,
+                    &mut batch.gdp_out,
+                    &batch.gdp_z,
+                    &gdp.norm,
+                    eps,
+                    group_size,
+                    gdp.num_key_heads,
+                    n,
+                    gdp.norm_before_gate,
+                )?;
+            }
 
             gemm.project(
                 Op::RecurrentProj,

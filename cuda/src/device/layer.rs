@@ -310,8 +310,194 @@ impl Drop for TimingEventPair {
     }
 }
 
+/// Mode selection for 3-matrix full-GPU streaming of `HostDenseFfn` layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostDenseFullGpuMode {
+    Auto,
+    ForceFullGpu,
+    ForceHybrid,
+}
+
+/// Parses `MANTLE_CUDA_HOST_DENSE_FULL_GPU`:
+/// - `1`/`true`/`on`/`yes` -> `ForceFullGpu`
+/// - `0`/`false`/`off`/`no` -> `ForceHybrid`
+/// - unset/`auto`/other -> `Auto`
+pub(super) fn host_dense_full_gpu_env(value: Option<&str>) -> HostDenseFullGpuMode {
+    let Some(raw) = value else {
+        return HostDenseFullGpuMode::Auto;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => HostDenseFullGpuMode::ForceFullGpu,
+        "0" | "false" | "off" | "no" => HostDenseFullGpuMode::ForceHybrid,
+        _ => HostDenseFullGpuMode::Auto,
+    }
+}
+
+fn host_dense_full_gpu_mode() -> HostDenseFullGpuMode {
+    host_dense_full_gpu_env(
+        std::env::var("MANTLE_CUDA_HOST_DENSE_FULL_GPU")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Calibration state machine for choosing between Hybrid (`up` on GPU,
+/// `gate+down` on CPU) and FullGpu (all 3 matrices pipelined on GPU).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FullGpuCalibPhase {
+    HybridLocked,
+    FullGpuLocked,
+    SamplingHybrid {
+        samples: usize,
+        target: usize,
+        total_ms: f64,
+    },
+    SamplingFullGpu {
+        samples: usize,
+        target: usize,
+        hybrid_avg_ms: f64,
+        total_ms: f64,
+    },
+}
+
+impl FullGpuCalibPhase {
+    fn initial(mode: HostDenseFullGpuMode, eligible: bool, target: usize) -> Self {
+        if !eligible {
+            return Self::HybridLocked;
+        }
+        match mode {
+            HostDenseFullGpuMode::ForceFullGpu => Self::FullGpuLocked,
+            HostDenseFullGpuMode::ForceHybrid => Self::HybridLocked,
+            HostDenseFullGpuMode::Auto => Self::SamplingHybrid {
+                samples: 0,
+                target: target.max(1),
+                total_ms: 0.0,
+            },
+        }
+    }
+
+    fn use_full_gpu(self) -> bool {
+        matches!(self, Self::FullGpuLocked | Self::SamplingFullGpu { .. })
+    }
+
+    fn is_sampling(self) -> bool {
+        matches!(
+            self,
+            Self::SamplingHybrid { .. } | Self::SamplingFullGpu { .. }
+        )
+    }
+
+    fn record_sample(&mut self, layer_ms: f64) -> Option<FullGpuCalibPhase> {
+        match self {
+            Self::SamplingHybrid {
+                samples,
+                target,
+                total_ms,
+            } => {
+                *samples += 1;
+                *total_ms += layer_ms;
+                if *samples >= *target {
+                    let hybrid_avg_ms = *total_ms / *samples as f64;
+                    let next = Self::SamplingFullGpu {
+                        samples: 0,
+                        target: *target,
+                        hybrid_avg_ms,
+                        total_ms: 0.0,
+                    };
+                    *self = next;
+                    return Some(next);
+                }
+            }
+            Self::SamplingFullGpu {
+                samples,
+                target,
+                hybrid_avg_ms,
+                total_ms,
+            } => {
+                *samples += 1;
+                *total_ms += layer_ms;
+                if *samples >= *target {
+                    let full_gpu_avg_ms = *total_ms / *samples as f64;
+                    let next = if full_gpu_avg_ms.is_finite()
+                        && hybrid_avg_ms.is_finite()
+                        && full_gpu_avg_ms < *hybrid_avg_ms * 0.97
+                    {
+                        Self::FullGpuLocked
+                    } else {
+                        Self::HybridLocked
+                    };
+                    *self = next;
+                    return Some(next);
+                }
+            }
+            Self::HybridLocked | Self::FullGpuLocked => {}
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DenseMatrixKind {
+    Gate,
+    Up,
+    Down,
+}
+
+impl DenseMatrixKind {
+    fn weight(self, host: &HostDenseFfn) -> &Weight {
+        match self {
+            Self::Gate => &host.gate,
+            Self::Up => &host.up,
+            Self::Down => &host.down,
+        }
+    }
+}
+
+fn host_dense_full_gpu_layer_eligible(host: &HostDenseFfn) -> bool {
+    StagedWeightSpec::from_weight(&host.gate).is_some()
+        && StagedWeightSpec::from_weight(&host.up).is_some()
+        && StagedWeightSpec::from_weight(&host.down).is_some()
+}
+
+fn host_dense_all_full_gpu_eligible(layers: &[DeviceLayer]) -> bool {
+    let mut saw_host_dense = false;
+    for layer in layers {
+        if let DeviceFfn::HostDense(host) = &layer.ffn {
+            saw_host_dense = true;
+            if !host_dense_full_gpu_layer_eligible(host) {
+                return false;
+            }
+        }
+    }
+    saw_host_dense
+}
+
+fn collect_host_dense_specs(
+    layers: &[DeviceLayer],
+    include_gate_down: bool,
+) -> Vec<StagedWeightSpec<'_>> {
+    let mut specs = Vec::new();
+    for layer in layers {
+        if let DeviceFfn::HostDense(host) = &layer.ffn {
+            if let Some(spec) = StagedWeightSpec::from_weight(&host.up) {
+                specs.push(spec);
+            }
+            if include_gate_down {
+                if let Some(spec) = StagedWeightSpec::from_weight(&host.gate) {
+                    specs.push(spec);
+                }
+                if let Some(spec) = StagedWeightSpec::from_weight(&host.down) {
+                    specs.push(spec);
+                }
+            }
+        }
+    }
+    specs
+}
+
 struct InFlightUp {
     layer_idx: usize,
+    kind: DenseMatrixKind,
     ev: usize,
     slot_idx: usize,
     resident: Resident,
@@ -337,16 +523,23 @@ fn find_next_eligible_host_dense(
 }
 
 /// Reusable single- or double-buffered PCIe prefetch state for hybrid GPU-`up`
-/// / CPU-`gate+down` evaluation of `HostDenseFfn` layers during single-token
-/// decode.
+/// / CPU-`gate+down` and full-GPU 3-matrix (`gate -> up -> down`) pipelined
+/// evaluation of `HostDenseFfn` layers during single-token decode.
 pub(super) struct HostDenseDecodePrefetch {
     in_flight: Option<InFlightUp>,
     slots: Vec<StagedWeightSlot>,
     pinned_ups: Vec<Option<PinnedStagedWeight>>,
+    pinned_gates: Vec<Option<PinnedStagedWeight>>,
+    pinned_downs: Vec<Option<PinnedStagedWeight>>,
     pinning_exhausted: bool,
     pinned_stages: [Option<PinnedByteBuffer>; 2],
     pinned_up: PinnedBuffer,
+    gate_dev: Option<DeviceBuffer>,
+    act_dev: Option<DeviceBuffer>,
     max_device_bytes: usize,
+    max_width: usize,
+    full_gpu_eligible: bool,
+    full_gpu_calib: FullGpuCalibPhase,
     stride: usize,
     forced_stride: Option<usize>,
     calibrated: bool,
@@ -374,19 +567,22 @@ impl HostDenseDecodePrefetch {
         layers: &[DeviceLayer],
         forced_stride: Option<usize>,
         allow_pinning: bool,
+        full_gpu_mode: HostDenseFullGpuMode,
     ) -> Option<Self> {
-        let specs: Vec<StagedWeightSpec<'_>> = layers
-            .iter()
-            .filter_map(|layer| match &layer.ffn {
-                DeviceFfn::HostDense(host) => StagedWeightSpec::from_weight(&host.up),
-                _ => None,
-            })
-            .collect();
+        let all_full_gpu_eligible = full_gpu_mode != HostDenseFullGpuMode::ForceHybrid
+            && host_dense_all_full_gpu_eligible(layers);
+        let specs = collect_host_dense_specs(layers, all_full_gpu_eligible);
         if specs.is_empty() {
             return None;
         }
         let max_device_bytes = specs.iter().filter_map(|s| s.device_bytes()).max()?;
-        let max_width = specs.iter().map(|s| s.rows).max()?;
+        let max_width = specs
+            .iter()
+            .map(|s| {
+                // `gate` and `up` produce `width` rows; `down` produces `hidden`.
+                s.rows
+            })
+            .max()?;
         if max_device_bytes == 0 || max_width == 0 {
             return None;
         }
@@ -396,6 +592,16 @@ impl HostDenseDecodePrefetch {
         if slots.is_empty() {
             return None;
         }
+        let full_gpu_eligible = all_full_gpu_eligible && slots.len() >= 2;
+        let layer_count = layers
+            .iter()
+            .filter(|l| matches!(&l.ffn, DeviceFfn::HostDense(_)))
+            .count();
+        let full_gpu_calib = FullGpuCalibPhase::initial(
+            full_gpu_mode,
+            full_gpu_eligible,
+            HOST_DENSE_CALIB_SAMPLES.min(layer_count.max(1)),
+        );
         let copy_stream = CopyStream::new().ok()?;
         let h0 = AsyncEvent::new().ok()?;
         let h1 = AsyncEvent::new().ok()?;
@@ -408,7 +614,7 @@ impl HostDenseDecodePrefetch {
         } else {
             None
         };
-        let calib_target = if specs.len() <= 1 {
+        let calib_target = if layer_count <= 1 {
             1
         } else {
             HOST_DENSE_CALIB_SAMPLES
@@ -417,10 +623,25 @@ impl HostDenseDecodePrefetch {
             in_flight: None,
             slots,
             pinned_ups: (0..layers.len()).map(|_| None).collect(),
+            pinned_gates: if full_gpu_eligible {
+                (0..layers.len()).map(|_| None).collect()
+            } else {
+                Vec::new()
+            },
+            pinned_downs: if full_gpu_eligible {
+                (0..layers.len()).map(|_| None).collect()
+            } else {
+                Vec::new()
+            },
             pinning_exhausted: !allow_pinning,
             pinned_stages: [None, None],
             pinned_up,
+            gate_dev: None,
+            act_dev: None,
             max_device_bytes,
+            max_width,
+            full_gpu_eligible,
+            full_gpu_calib,
             stride: forced_stride.unwrap_or(1),
             forced_stride,
             calibrated: forced_stride.is_some(),
@@ -443,6 +664,36 @@ impl HostDenseDecodePrefetch {
 
     fn has_allocated_slots(&self) -> bool {
         !self.slots.is_empty() && self.slots.iter().all(StagedWeightSlot::is_allocated)
+    }
+
+    fn is_full_gpu_active(&self) -> bool {
+        self.full_gpu_eligible && self.slots.len() >= 2 && self.full_gpu_calib.use_full_gpu()
+    }
+
+    fn drop_full_gpu_caches(&mut self) {
+        self.pinned_gates.clear();
+        self.pinned_downs.clear();
+        self.gate_dev = None;
+        self.act_dev = None;
+    }
+
+    fn ensure_full_gpu_scratch(&mut self, cuda: &Cuda, width: usize) -> Result<(), CudaError> {
+        let need = width.max(self.max_width);
+        if self.gate_dev.as_ref().is_none_or(|b| b.len < need) {
+            self.gate_dev = Some(cuda.alloc_f32(need)?);
+        }
+        if self.act_dev.as_ref().is_none_or(|b| b.len < need) {
+            self.act_dev = Some(cuda.alloc_f32(need)?);
+        }
+        Ok(())
+    }
+
+    fn pinned_vec_mut(&mut self, kind: DenseMatrixKind) -> &mut Vec<Option<PinnedStagedWeight>> {
+        match kind {
+            DenseMatrixKind::Up => &mut self.pinned_ups,
+            DenseMatrixKind::Gate => &mut self.pinned_gates,
+            DenseMatrixKind::Down => &mut self.pinned_downs,
+        }
     }
 
     fn sync_compute_for_slot(&mut self, slot_idx: usize) -> Result<(), CudaError> {
@@ -505,6 +756,146 @@ impl HostDenseDecodePrefetch {
             .is_some_and(|flight| flight.layer_idx == layer_idx)
     }
 
+    /// Uploads one matrix (`gate`, `up`, or `down`) for `layer_idx` into
+    /// `slots[ev % slots.len()]` on `copy_stream`, lazily pinning into the
+    /// corresponding cache or falling back to `pinned_stages[ev]`.
+    fn enqueue_matrix(
+        &mut self,
+        cuda: &Cuda,
+        layer_idx: usize,
+        kind: DenseMatrixKind,
+        host: &HostDenseFfn,
+        ev: usize,
+        timed: bool,
+    ) -> Result<Option<InFlightUp>, CudaError> {
+        if self.slots.is_empty() {
+            return Ok(None);
+        }
+        let Some(spec) = StagedWeightSpec::from_weight(kind.weight(host)) else {
+            return Ok(None);
+        };
+        let slot_idx = ev % self.slots.len();
+        if self.h2d_pending[ev] {
+            self.h2d_done[ev].synchronize()?;
+            self.h2d_pending[ev] = false;
+        }
+        let should_pin = !self.pinning_exhausted;
+        let is_pinned = {
+            let vec = self.pinned_vec_mut(kind);
+            if vec.len() <= layer_idx {
+                vec.resize_with(layer_idx + 1, || None);
+            }
+            if vec[layer_idx].is_none() && should_pin {
+                match PinnedStagedWeight::try_from_spec(&spec) {
+                    Some(pw) => {
+                        vec[layer_idx] = Some(pw);
+                        true
+                    }
+                    None => {
+                        self.pinning_exhausted = true;
+                        false
+                    }
+                }
+            } else {
+                vec[layer_idx].is_some()
+            }
+        };
+        let record_timed = timed && self.timing.is_some();
+        if is_pinned {
+            let fits = match kind {
+                DenseMatrixKind::Up => self.pinned_ups[layer_idx]
+                    .as_ref()
+                    .is_some_and(|pw| self.slots[slot_idx].fits_pinned(pw)),
+                DenseMatrixKind::Gate => self.pinned_gates[layer_idx]
+                    .as_ref()
+                    .is_some_and(|pw| self.slots[slot_idx].fits_pinned(pw)),
+                DenseMatrixKind::Down => self.pinned_downs[layer_idx]
+                    .as_ref()
+                    .is_some_and(|pw| self.slots[slot_idx].fits_pinned(pw)),
+            };
+            if !fits {
+                self.sync_compute_for_slot(slot_idx)?;
+                let pw = match kind {
+                    DenseMatrixKind::Up => self.pinned_ups[layer_idx].as_ref().expect("checked"),
+                    DenseMatrixKind::Gate => {
+                        self.pinned_gates[layer_idx].as_ref().expect("checked")
+                    }
+                    DenseMatrixKind::Down => {
+                        self.pinned_downs[layer_idx].as_ref().expect("checked")
+                    }
+                };
+                self.slots[slot_idx].ensure_capacity_pinned(cuda, pw)?;
+            } else {
+                self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
+            }
+            let pw = match kind {
+                DenseMatrixKind::Up => self.pinned_ups[layer_idx].as_ref().expect("checked"),
+                DenseMatrixKind::Gate => self.pinned_gates[layer_idx].as_ref().expect("checked"),
+                DenseMatrixKind::Down => self.pinned_downs[layer_idx].as_ref().expect("checked"),
+            };
+            if record_timed {
+                self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
+            }
+            let resident = self.slots[slot_idx].upload_from_pinned(&self.copy_stream, pw)?;
+            if record_timed {
+                self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
+            }
+            self.h2d_done[ev].record(self.copy_stream.raw)?;
+            self.h2d_pending[ev] = true;
+            return Ok(Some(InFlightUp {
+                layer_idx,
+                kind,
+                ev,
+                slot_idx,
+                resident,
+                timed: record_timed,
+                cpu_stage_ms: 0.0,
+            }));
+        }
+
+        let Some((_, _, _, total_pinned)) = spec.pinned_layout() else {
+            return Ok(None);
+        };
+        if self.pinned_stages[ev]
+            .as_ref()
+            .is_none_or(|buf| buf.len < total_pinned)
+        {
+            self.pinned_stages[ev] = None;
+            self.pinned_stages[ev] = Some(PinnedByteBuffer::alloc(total_pinned)?);
+        }
+        if !self.slots[slot_idx].fits(&spec) {
+            self.sync_compute_for_slot(slot_idx)?;
+            self.slots[slot_idx].ensure_capacity(cuda, &spec)?;
+        } else {
+            self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
+        }
+        let pinned = self.pinned_stages[ev]
+            .as_mut()
+            .ok_or_else(|| CudaError::invalid("enqueue_matrix", "missing pinned stage"))?;
+        let t_stage = (!self.calibrated).then(Instant::now);
+        StagedWeightSlot::stage_into_pinned(pinned, &spec)?;
+        let cpu_stage_ms = t_stage.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        if record_timed {
+            self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
+        }
+        let resident =
+            self.slots[slot_idx].upload_from_pinned_stage(&self.copy_stream, pinned, &spec)?;
+        if record_timed {
+            self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
+        }
+        self.h2d_done[ev].record(self.copy_stream.raw)?;
+        self.h2d_pending[ev] = true;
+        Ok(Some(InFlightUp {
+            layer_idx,
+            kind,
+            ev,
+            slot_idx,
+            resident,
+            timed: record_timed,
+            cpu_stage_ms,
+        }))
+    }
+
     /// Fast-path prefetch queued immediately after layer `L`'s GPU `up` launch
     /// while `L` is still executing on `cuda.stream`. Succeeds only when
     /// `pinned_ups[layer_idx]` is already populated and fits the target slot
@@ -542,6 +933,7 @@ impl HostDenseDecodePrefetch {
         self.h2d_pending[ev] = true;
         self.in_flight = Some(InFlightUp {
             layer_idx,
+            kind: DenseMatrixKind::Up,
             ev,
             slot_idx,
             resident,
@@ -567,98 +959,36 @@ impl HostDenseDecodePrefetch {
         if self.calibrated && self.timing.is_some() && self.in_flight.is_none() {
             self.timing = None;
         }
-        let Some(spec) = StagedWeightSpec::from_weight(&host.up) else {
-            return Ok(false);
-        };
-        if self.pinned_ups.len() <= layer_idx {
-            self.pinned_ups.resize_with(layer_idx + 1, || None);
-        }
-        if self.pinned_ups[layer_idx].is_none() && !self.pinning_exhausted {
-            match PinnedStagedWeight::try_from_spec(&spec) {
-                Some(pw) => self.pinned_ups[layer_idx] = Some(pw),
-                None => self.pinning_exhausted = true,
-            }
-        }
         let ev = self.next_ev;
-        let slot_idx = ev % self.slots.len();
         self.next_ev ^= 1;
-        if self.h2d_pending[ev] {
-            self.h2d_done[ev].synchronize()?;
-            self.h2d_pending[ev] = false;
-        }
-        if self.pinned_ups[layer_idx].is_some() {
-            let fits = self.slots[slot_idx]
-                .fits_pinned(self.pinned_ups[layer_idx].as_ref().expect("checked"));
-            if !fits {
-                self.sync_compute_for_slot(slot_idx)?;
-                let pw = self.pinned_ups[layer_idx].as_ref().expect("checked");
-                self.slots[slot_idx].ensure_capacity_pinned(cuda, pw)?;
-            } else {
-                self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
-            }
-            let pw = self.pinned_ups[layer_idx].as_ref().expect("checked");
-            let timed = !self.calibrated && self.timing.is_some();
-            if timed {
-                self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
-            }
-            let resident = self.slots[slot_idx].upload_from_pinned(&self.copy_stream, pw)?;
-            if timed {
-                self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
-            }
-            self.h2d_done[ev].record(self.copy_stream.raw)?;
-            self.h2d_pending[ev] = true;
-            self.in_flight = Some(InFlightUp {
-                layer_idx,
-                ev,
-                slot_idx,
-                resident,
-                timed,
-                cpu_stage_ms: 0.0,
-            });
-            return Ok(true);
-        }
-
-        let Some((_, _, _, total_pinned)) = spec.pinned_layout() else {
+        let timed = !self.calibrated && self.timing.is_some();
+        let Some(flight) =
+            self.enqueue_matrix(cuda, layer_idx, DenseMatrixKind::Up, host, ev, timed)?
+        else {
             return Ok(false);
         };
-        if self.pinned_stages[ev]
-            .as_ref()
-            .is_none_or(|buf| buf.len < total_pinned)
-        {
-            self.pinned_stages[ev] = None;
-            self.pinned_stages[ev] = Some(PinnedByteBuffer::alloc(total_pinned)?);
+        self.in_flight = Some(flight);
+        Ok(true)
+    }
+
+    /// Prefetches the first matrix (`gate`) of a host-dense layer for the
+    /// 3-matrix full-GPU pipelined decode path.
+    fn prefetch_gate_full_gpu(
+        &mut self,
+        cuda: &Cuda,
+        layer_idx: usize,
+        host: &HostDenseFfn,
+        ev: usize,
+    ) -> Result<bool, CudaError> {
+        if !self.is_full_gpu_active() {
+            return Ok(false);
         }
-        if !self.slots[slot_idx].fits(&spec) {
-            self.sync_compute_for_slot(slot_idx)?;
-            self.slots[slot_idx].ensure_capacity(cuda, &spec)?;
-        } else {
-            self.wait_compute_for_slot_on_copy_stream(slot_idx)?;
-        }
-        let pinned = self.pinned_stages[ev]
-            .as_mut()
-            .ok_or_else(|| CudaError::invalid("prefetch_layer_full", "missing pinned stage"))?;
-        let t_stage = (!self.calibrated).then(Instant::now);
-        StagedWeightSlot::stage_into_pinned(pinned, &spec)?;
-        let cpu_stage_ms = t_stage.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-        let timed = !self.calibrated && self.timing.is_some();
-        if timed {
-            self.timing.as_ref().expect("checked")[ev].record_start(self.copy_stream.raw)?;
-        }
-        let resident =
-            self.slots[slot_idx].upload_from_pinned_stage(&self.copy_stream, pinned, &spec)?;
-        if timed {
-            self.timing.as_ref().expect("checked")[ev].record_end(self.copy_stream.raw)?;
-        }
-        self.h2d_done[ev].record(self.copy_stream.raw)?;
-        self.h2d_pending[ev] = true;
-        self.in_flight = Some(InFlightUp {
-            layer_idx,
-            ev,
-            slot_idx,
-            resident,
-            timed,
-            cpu_stage_ms,
-        });
+        let Some(flight) =
+            self.enqueue_matrix(cuda, layer_idx, DenseMatrixKind::Gate, host, ev, false)?
+        else {
+            return Ok(false);
+        };
+        self.in_flight = Some(flight);
         Ok(true)
     }
 }
@@ -693,7 +1023,13 @@ impl HostDenseDecodePrefetchState {
                     .ok()
                     .as_deref(),
             );
-            match HostDenseDecodePrefetch::try_new(cuda, layers, forced_stride, true) {
+            match HostDenseDecodePrefetch::try_new(
+                cuda,
+                layers,
+                forced_stride,
+                true,
+                host_dense_full_gpu_mode(),
+            ) {
                 Some(prefetch) => *self = Self::Active(Box::new(prefetch)),
                 None => {
                     *self = Self::Disabled;
@@ -710,18 +1046,18 @@ impl HostDenseDecodePrefetchState {
         if prefetch.pinned_ups.len() < layers.len() {
             prefetch.pinned_ups.resize_with(layers.len(), || None);
         }
+        if prefetch.full_gpu_eligible && prefetch.pinned_gates.len() < layers.len() {
+            prefetch.pinned_gates.resize_with(layers.len(), || None);
+        }
+        if prefetch.full_gpu_eligible && prefetch.pinned_downs.len() < layers.len() {
+            prefetch.pinned_downs.resize_with(layers.len(), || None);
+        }
         if !prefetch.has_allocated_slots() {
             prefetch.slots.clear();
             let Ok((free, _)) = cuda.mem_info() else {
                 return Ok(());
             };
-            let specs: Vec<StagedWeightSpec<'_>> = layers
-                .iter()
-                .filter_map(|layer| match &layer.ffn {
-                    DeviceFfn::HostDense(host) => StagedWeightSpec::from_weight(&host.up),
-                    _ => None,
-                })
-                .collect();
+            let specs = collect_host_dense_specs(layers, prefetch.full_gpu_eligible);
             let spec_refs: Vec<&StagedWeightSpec<'_>> = specs.iter().collect();
             let slots = allocate_decode_slots(cuda, free, prefetch.max_device_bytes, &spec_refs);
             if slots.is_empty() {
@@ -739,9 +1075,15 @@ impl HostDenseDecodePrefetchState {
                 }
                 _ => None,
             })
-            && prefetch.prefetch_layer_full(cuda, l0, host).is_err()
         {
-            prefetch.drain();
+            let res = if prefetch.is_full_gpu_active() {
+                prefetch.prefetch_gate_full_gpu(cuda, l0, host, 0)
+            } else {
+                prefetch.prefetch_layer_full(cuda, l0, host)
+            };
+            if res.is_err() {
+                prefetch.drain();
+            }
         }
         Ok(())
     }
@@ -759,7 +1101,7 @@ impl HostDenseDecodePrefetchState {
     }
 
     /// Releases the reusable VRAM staging slot(s) for prefill headroom while
-    /// preserving `pinned_ups`, `copy_stream`, events, and calibrated `stride`.
+    /// preserving `pinned_*`, `copy_stream`, events, and calibrated `stride`.
     pub(super) fn release_device_slot(&mut self) -> bool {
         let Self::Active(prefetch) = self else {
             return false;
@@ -767,6 +1109,8 @@ impl HostDenseDecodePrefetchState {
         let had_slot = !prefetch.slots.is_empty();
         prefetch.drain();
         prefetch.slots.clear();
+        prefetch.gate_dev = None;
+        prefetch.act_dev = None;
         had_slot
     }
 
@@ -793,6 +1137,28 @@ impl HostDenseDecodePrefetchState {
         if let Self::Active(prefetch) = self
             && prefetch.has_in_flight(layer_idx)
         {
+            let in_flight_kind = prefetch.in_flight.as_ref().map(|f| f.kind);
+            if in_flight_kind == Some(DenseMatrixKind::Gate) {
+                host.run_full_gpu_pipelined(
+                    cuda,
+                    blas,
+                    mode,
+                    layer_idx,
+                    tail,
+                    activation,
+                    round_bf16,
+                    mlp_gate_scale,
+                    mlp_down_scale,
+                    x_dev,
+                    y_dev,
+                    ffn_up_dev,
+                    bf16_act,
+                    x_quant,
+                    x_scale,
+                    prefetch,
+                )?;
+                return Ok(());
+            }
             let should_disable = host.run_hybrid_up_on_gpu(
                 cuda,
                 blas,
@@ -835,7 +1201,13 @@ impl HostDenseDecodePrefetchState {
         forced_stride: Option<usize>,
         allow_pinning: bool,
     ) -> Self {
-        match HostDenseDecodePrefetch::try_new(cuda, layers, forced_stride, allow_pinning) {
+        match HostDenseDecodePrefetch::try_new(
+            cuda,
+            layers,
+            forced_stride,
+            allow_pinning,
+            HostDenseFullGpuMode::Auto,
+        ) {
             Some(prefetch) => Self::Active(Box::new(prefetch)),
             None => Self::Disabled,
         }
@@ -1322,6 +1694,13 @@ impl HostDenseFfn {
             ..
         } = &mut *bufs;
 
+        let probe_start = if prefetch.full_gpu_calib.is_sampling() {
+            let _ = cuda.synchronize();
+            Some(Instant::now())
+        } else {
+            None
+        };
+
         // Step 1: Queue `D2H(norm -> pinned_in)` before waiting on `h2d_done`
         // so the CPU can start `gate[L]` immediately.
         x_dev.download_f32_into_pinned(cuda, pinned_in, hidden)?;
@@ -1355,24 +1734,26 @@ impl HostDenseFfn {
         prefetch.d2h_up_done.record(cuda)?;
         prefetch.d2h_up_pending = true;
 
-        // Step 3: Immediately queue `L_next` on `copy_stream`. When double-buffered
-        // (`slots.len() >= 2`), `L_next` stages into the opposite device slot without
-        // waiting on `compute_done[ev]` (using `pinned_stages[next_ev]` if unpinned).
-        // In single-slot mode, queue only a pre-pinned copy behind `compute_done[ev]`;
-        // otherwise defer to Step 5 once `cuda.stream` finishes reading `slots[0]`.
+        // Step 3: Immediately queue `L_next` on `copy_stream` unless we are in
+        // full-GPU auto-calibration (so we can switch to `gate[L_next]` cleanly
+        // right after this probe layer completes).
         let next_candidate = find_next_eligible_host_dense(layer_idx, tail, prefetch.stride);
-        let deferred_next = match next_candidate {
-            Some((l_next, next_host)) => {
-                if prefetch.slots.len() >= 2 {
-                    let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host)?;
-                    None
-                } else if prefetch.try_prefetch_pinned_after_compute(l_next)? {
-                    None
-                } else {
-                    Some((l_next, next_host))
+        let deferred_next = if probe_start.is_some() {
+            None
+        } else {
+            match next_candidate {
+                Some((l_next, next_host)) => {
+                    if prefetch.slots.len() >= 2 {
+                        let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host)?;
+                        None
+                    } else if prefetch.try_prefetch_pinned_after_compute(l_next)? {
+                        None
+                    } else {
+                        Some((l_next, next_host))
+                    }
                 }
+                None => None,
             }
-            None => None,
         };
 
         // Step 4: CPU waits for `pinned_in` and runs `gate[L]` in parallel with
@@ -1444,7 +1825,11 @@ impl HostDenseFfn {
                 );
                 prefetch.calibrated = true;
                 if chosen == 0 {
-                    should_disable = true;
+                    // Defer disabling until after full-GPU auto-calibration has had
+                    // a chance to measure whether 3-matrix GPU streaming wins.
+                    if !prefetch.full_gpu_calib.is_sampling() {
+                        should_disable = true;
+                    }
                 } else {
                     prefetch.stride = chosen;
                 }
@@ -1455,7 +1840,252 @@ impl HostDenseFfn {
         y_dev.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
         h2d_event.record(cuda)?;
         *h2d_pending = true;
+
+        if let Some(t0) = probe_start {
+            let _ = cuda.synchronize();
+            let layer_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let transitioned = prefetch.full_gpu_calib.record_sample(layer_ms);
+            if let Some((l_next, next_host)) =
+                find_next_eligible_host_dense(layer_idx, tail, prefetch.stride.max(1))
+            {
+                if matches!(
+                    transitioned,
+                    Some(FullGpuCalibPhase::SamplingFullGpu { .. })
+                ) {
+                    let _ = prefetch.prefetch_gate_full_gpu(cuda, l_next, next_host, 0)?;
+                } else {
+                    let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host)?;
+                }
+            }
+        }
         Ok(should_disable)
+    }
+
+    /// Evaluates all three matrices (`gate -> up -> down`) of one host-dense
+    /// FFN layer on the GPU by double-buffering across two matrix-sized
+    /// `StagedWeightSlot`s on `copy_stream`. Eliminates all D2H/H2D activation
+    /// copies and overlaps `L_next.gate` H2D with `L.down` and subsequent layers.
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_gpu_pipelined(
+        &self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        layer_idx: usize,
+        tail: &[DeviceLayer],
+        activation: FfnActivation,
+        round_bf16: bool,
+        mlp_gate_scale: f32,
+        mlp_down_scale: f32,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        ffn_up_dev: &mut DeviceBuffer,
+        bf16_act: &mut DeviceBuffer,
+        x_quant: &mut DeviceBuffer,
+        x_scale: &mut DeviceBuffer,
+        prefetch: &mut HostDenseDecodePrefetch,
+    ) -> Result<(), DeviceError> {
+        let in_flight_gate = prefetch
+            .in_flight
+            .take()
+            .ok_or_else(|| shape("host_dense_decode", "missing in-flight gate prefetch"))?;
+        debug_assert_eq!(in_flight_gate.layer_idx, layer_idx);
+        debug_assert_eq!(in_flight_gate.kind, DenseMatrixKind::Gate);
+        let ev_g = in_flight_gate.ev;
+        let ev_u = ev_g ^ 1;
+        let hidden = self.hidden;
+        let width = self.up.rows();
+        prefetch.ensure_full_gpu_scratch(cuda, width)?;
+
+        let probe_start = if prefetch.full_gpu_calib.is_sampling() {
+            let _ = cuda.synchronize();
+            Some(Instant::now())
+        } else {
+            None
+        };
+
+        // 1. Enqueue `L.up` into `slot[ev_u]` on `copy_stream` (waiting `compute_done[ev_u]`).
+        let in_flight_up = prefetch
+            .enqueue_matrix(cuda, layer_idx, DenseMatrixKind::Up, self, ev_u, false)?
+            .ok_or_else(|| shape("host_dense_decode", "failed to stage up matrix"))?;
+
+        // 2. Wait `h2d_done[ev_g]` on `cuda.stream`, compute `L.gate -> gate_dev`,
+        //    record `compute_done[ev_g]`, and release `gate` resident handle.
+        if prefetch.h2d_pending[ev_g] {
+            prefetch.h2d_done[ev_g].wait_on(cuda.stream)?;
+        }
+        let gate_res = {
+            let gate_dev = prefetch.gate_dev.as_mut().expect("allocated");
+            let mut r = matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                &in_flight_gate.resident,
+                gate_dev,
+                x_dev,
+                bf16_act,
+                x_quant,
+                x_scale,
+                None,
+            );
+            if r.is_ok() && round_bf16 {
+                r = round_bf16_n(cuda, gate_dev, width).map_err(DeviceError::from);
+            }
+            if r.is_ok() && mlp_gate_scale != 1.0 {
+                r = scale_f32_in_place_n(cuda, gate_dev, mlp_gate_scale, width)
+                    .map_err(DeviceError::from);
+            }
+            r
+        };
+        let c_res = prefetch.compute_done[ev_g].record(cuda.stream);
+        if c_res.is_ok() {
+            prefetch.compute_pending[ev_g] = true;
+        }
+        drop(in_flight_gate.resident);
+        gate_res?;
+        c_res?;
+
+        // 3. Enqueue `L.down` into `slot[ev_g]` on `copy_stream` (waiting `compute_done[ev_g]`).
+        let in_flight_down = prefetch
+            .enqueue_matrix(cuda, layer_idx, DenseMatrixKind::Down, self, ev_g, false)?
+            .ok_or_else(|| shape("host_dense_decode", "failed to stage down matrix"))?;
+
+        // 4. Wait `h2d_done[ev_u]` on `cuda.stream`, compute `L.up -> ffn_up_dev`,
+        //    run GPU activation (+ fused int8 quantise when eligible), record
+        //    `compute_done[ev_u]`, and release `up` resident handle.
+        if prefetch.h2d_pending[ev_u] {
+            prefetch.h2d_done[ev_u].wait_on(cuda.stream)?;
+        }
+        let blocks = width.div_ceil(32);
+        let fused_quant = (mode == Int8Decode::Fast
+            && !round_bf16
+            && x_quant.len >= blocks * 32
+            && x_scale.len >= blocks
+            && quantised_width(&in_flight_down.resident) == Some(width))
+        .then_some(width);
+        let up_res = matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &in_flight_up.resident,
+            ffn_up_dev,
+            x_dev,
+            bf16_act,
+            x_quant,
+            x_scale,
+            None,
+        );
+        let act_res = if up_res.is_ok() {
+            if round_bf16 {
+                round_bf16_n(cuda, ffn_up_dev, width)?;
+            }
+            let gate_dev = prefetch.gate_dev.as_ref().expect("allocated");
+            let act_dev = prefetch.act_dev.as_mut().expect("allocated");
+            if fused_quant.is_some() {
+                act_mul_quantize(
+                    cuda,
+                    match activation {
+                        FfnActivation::Silu => GatedActivation::Silu,
+                        FfnActivation::Gelu => GatedActivation::Gelu,
+                    },
+                    act_dev,
+                    gate_dev,
+                    ffn_up_dev,
+                    QuantTarget {
+                        xq: x_quant,
+                        xs: x_scale,
+                        cols: width,
+                    },
+                    width,
+                )
+            } else {
+                let r =
+                    apply_activation_mul(cuda, activation, act_dev, gate_dev, ffn_up_dev, width);
+                if r.is_ok() && round_bf16 {
+                    round_bf16_n(cuda, act_dev, width)?;
+                }
+                r
+            }
+        } else {
+            Ok(())
+        };
+        let cu_res = prefetch.compute_done[ev_u].record(cuda.stream);
+        if cu_res.is_ok() {
+            prefetch.compute_pending[ev_u] = true;
+        }
+        drop(in_flight_up.resident);
+        up_res?;
+        act_res?;
+        cu_res?;
+
+        // 5. Enqueue `L_next.gate` into `slot[ev_u]` on `copy_stream` (overlapping
+        //    with `L.down` and subsequent layers) unless we are in auto-calibration.
+        if probe_start.is_none()
+            && let Some((l_next, next_host)) = find_next_eligible_host_dense(layer_idx, tail, 1)
+            && let Some(next_gate) = prefetch.enqueue_matrix(
+                cuda,
+                l_next,
+                DenseMatrixKind::Gate,
+                next_host,
+                ev_u,
+                false,
+            )?
+        {
+            prefetch.in_flight = Some(next_gate);
+        }
+
+        // 6. Wait `h2d_done[ev_g]` on `cuda.stream`, compute `L.down -> y_dev`,
+        //    record `compute_done[ev_g]`, and release `down` resident handle.
+        if prefetch.h2d_pending[ev_g] {
+            prefetch.h2d_done[ev_g].wait_on(cuda.stream)?;
+        }
+        let down_res = {
+            let act_dev = prefetch.act_dev.as_ref().expect("allocated");
+            let mut r = matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                &in_flight_down.resident,
+                y_dev,
+                act_dev,
+                bf16_act,
+                x_quant,
+                x_scale,
+                fused_quant,
+            );
+            if r.is_ok() && round_bf16 {
+                r = round_bf16_n(cuda, y_dev, hidden).map_err(DeviceError::from);
+            }
+            if r.is_ok() && mlp_down_scale != 1.0 {
+                r = scale_f32_in_place_n(cuda, y_dev, mlp_down_scale, hidden)
+                    .map_err(DeviceError::from);
+            }
+            r
+        };
+        let cd_res = prefetch.compute_done[ev_g].record(cuda.stream);
+        if cd_res.is_ok() {
+            prefetch.compute_pending[ev_g] = true;
+        }
+        drop(in_flight_down.resident);
+        down_res?;
+        cd_res?;
+
+        if let Some(t0) = probe_start {
+            let _ = cuda.synchronize();
+            let layer_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let transitioned = prefetch.full_gpu_calib.record_sample(layer_ms);
+            if matches!(transitioned, Some(FullGpuCalibPhase::HybridLocked)) {
+                prefetch.drop_full_gpu_caches();
+            }
+            if let Some((l_next, next_host)) = find_next_eligible_host_dense(layer_idx, tail, 1) {
+                if prefetch.is_full_gpu_active() {
+                    let _ = prefetch.prefetch_gate_full_gpu(cuda, l_next, next_host, ev_u)?;
+                } else {
+                    let _ = prefetch.prefetch_layer_full(cuda, l_next, next_host)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn run_batch(
