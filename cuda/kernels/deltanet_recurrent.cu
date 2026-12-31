@@ -1,5 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
+#include "pdl.h"
 #include "quant_act.h"
 #include "table_format.h"
 
@@ -182,9 +184,12 @@ __global__ void deltanet_conv_silu_step1_kernel(
     int channels,
     int klen
 ) {
+    MANTLE_PDL_WAIT();
     const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= (size_t)channels) return;
-    out[c] = deltanet_conv_silu_step_1_channel(in[c], conv_w, state, c, (size_t)channels, klen);
+    if (c < (size_t)channels) {
+        out[c] = deltanet_conv_silu_step_1_channel(in[c], conv_w, state, c, (size_t)channels, klen);
+    }
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool WRITE_SNAPS = false>
@@ -1164,12 +1169,255 @@ __global__ void deltanet_step_gated_quant_128_kernel(
     int sigmoid_gate,
     int rht64
 ) {
+    MANTLE_PDL_WAIT();
     const int hv = blockIdx.x;
-    if (hv >= n_value_heads) return;
-    deltanet_step_gated_quant_128_impl<HKD, HVD, WARPS>(
-        state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight,
-        out_f32, xq, xs, scale, eps, hv, n_key_heads, group_size,
-        norm_before_gate, sigmoid_gate, rht64);
+    if (hv < n_value_heads) {
+        deltanet_step_gated_quant_128_impl<HKD, HVD, WARPS>(
+            state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight,
+            out_f32, xq, xs, scale, eps, hv, n_key_heads, group_size,
+            norm_before_gate, sigmoid_gate, rht64);
+    }
+    MANTLE_PDL_TRIGGER();
+}
+
+// Hopper (sm_90+) multi-CTA cluster specialization for 128x128 DeltaNet decode.
+// Splits each V-head across CLUSTER_X cooperating CTAs using Distributed Shared
+// Memory for the per-head RMSNorm reduction (zero global scratch, zero extra
+// launches). CLUSTER_X=4 (rht64==0) gives 1 Q8 block and 16 state floats/lane;
+// CLUSTER_X=2 (rht64!=0) gives 1 RHT-64 block in native warp layout (no SMEM
+// transpose) and 32 state floats/lane.
+template <int CLUSTER_X>
+__global__ void deltanet_step_gated_quant_128_cluster_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ z,
+    const float* __restrict__ norm_weight,
+    float* __restrict__ out_f32,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    float scale,
+    float eps,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    int norm_before_gate,
+    int sigmoid_gate
+) {
+    static_assert(CLUSTER_X == 2 || CLUSTER_X == 4, "CLUSTER_X must be 2 (RHT-64) or 4 (Q8)");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int HKD = 128;
+    constexpr int HVD = 128;
+    constexpr int WARPS = 8;
+    constexpr int K_ROWS_PER_WARP = HKD / WARPS;
+    constexpr int V_COLS_PER_CTA = HVD / CLUSTER_X;
+    constexpr int V_PER_LANE = V_COLS_PER_CTA / 32;
+
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+
+    MANTLE_PDL_WAIT();
+
+    const int hv = (int)blockIdx.y;
+    const int cta_rank = (int)cluster.block_rank();
+    const int v_base = cta_rank * V_COLS_PER_CTA;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hk = (group_size > 1) ? (hv / group_size) : hv;
+
+    const int key_dim = n_key_heads * HKD;
+    const float* q_t = conv_out + (size_t)hk * HKD;
+    const float* k_t = conv_out + (size_t)key_dim + (size_t)hk * HKD;
+    const float* v_t = conv_out + (size_t)(2 * key_dim) + (size_t)hv * HVD;
+    float* state_h = state + (size_t)hv * ((size_t)HKD * HVD);
+
+    __shared__ float q_sh[HKD];
+    __shared__ float k_sh[HKD];
+    __shared__ float red_qk[2][4];
+    __shared__ float s_scalars[2];
+    __shared__ float red_vec[WARPS][V_PER_LANE][32];
+    __shared__ float red_out[WARPS][V_PER_LANE][32];
+    __shared__ float s_sq;
+
+    float y_reg[V_PER_LANE];
+    float w_reg[V_PER_LANE];
+    float g_reg[V_PER_LANE];
+
+    if (hv < n_value_heads) {
+        if (warp < 4) {
+            const float qv = q_t[tid];
+            const float kv = k_t[tid];
+            q_sh[tid] = qv;
+            k_sh[tid] = kv;
+            float q_sq = qv * qv;
+            float k_sq = kv * kv;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q_sq += __shfl_xor_sync(0xffffffffu, q_sq, off);
+                k_sq += __shfl_xor_sync(0xffffffffu, k_sq, off);
+            }
+            if (lane == 0) {
+                red_qk[0][warp] = q_sq;
+                red_qk[1][warp] = k_sq;
+            }
+        } else if (tid == 128) {
+            float dec_val, bet_val;
+            deltanet_decay_beta(a_log[hv], delta_a[hv], dt_bias[hv], delta_b[hv], dec_val, bet_val);
+            s_scalars[0] = dec_val;
+            s_scalars[1] = bet_val;
+        }
+        __syncthreads();
+
+        const float inv_q = rsqrtf(red_qk[0][0] + red_qk[0][1] + red_qk[0][2] + red_qk[0][3] + 1e-6f);
+        const float inv_k = rsqrtf(red_qk[1][0] + red_qk[1][1] + red_qk[1][2] + red_qk[1][3] + 1e-6f);
+        const float dec = s_scalars[0];
+        const float bet = s_scalars[1];
+
+        float v_reg[V_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            v_reg[j] = v_t[v_base + j * 32 + lane];
+        }
+
+        float s[K_ROWS_PER_WARP][V_PER_LANE];
+        float kv_mem[V_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            kv_mem[j] = 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < K_ROWS_PER_WARP; ++i) {
+            const int k_row = warp * K_ROWS_PER_WARP + i;
+            const float kv = k_sh[k_row] * inv_k;
+            #pragma unroll
+            for (int j = 0; j < V_PER_LANE; ++j) {
+                const float st = state_h[k_row * HVD + v_base + j * 32 + lane] * dec;
+                s[i][j] = st;
+                kv_mem[j] += st * kv;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            red_vec[warp][j][lane] = kv_mem[j];
+        }
+        __syncthreads();
+
+        float delta[V_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            float kv_sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                kv_sum += red_vec[w][j][lane];
+            }
+            delta[j] = (v_reg[j] - kv_sum) * bet;
+        }
+
+        float out_acc[V_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            out_acc[j] = 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < K_ROWS_PER_WARP; ++i) {
+            const int k_row = warp * K_ROWS_PER_WARP + i;
+            const float kv = k_sh[k_row] * inv_k;
+            const float qv = q_sh[k_row] * inv_q;
+            #pragma unroll
+            for (int j = 0; j < V_PER_LANE; ++j) {
+                const float st = s[i][j] + kv * delta[j];
+                state_h[k_row * HVD + v_base + j * 32 + lane] = st;
+                out_acc[j] += st * qv;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            red_out[warp][j][lane] = out_acc[j];
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < V_PER_LANE; ++j) {
+                float yv = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < WARPS; ++w) {
+                    yv += red_out[w][j][lane];
+                }
+                yv *= scale;
+                const int v_col = v_base + j * 32 + lane;
+                const float zv = z[(size_t)hv * HVD + v_col];
+                const float wv = norm_weight[v_col];
+                const float gv = deltanet_gate_val(zv, sigmoid_gate);
+                y_reg[j] = yv;
+                w_reg[j] = wv;
+                g_reg[j] = gv;
+                const float rv = norm_before_gate ? yv : (yv * gv);
+                sq += rv * rv;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            }
+            if (lane == 0) {
+                s_sq = sq;
+            }
+        }
+    }
+
+    // All threads in every CTA of the cluster must execute cluster.sync().
+    __syncthreads();
+    cluster.sync();
+
+    if (hv < n_value_heads && warp == 0) {
+        float total_sq = 0.0f;
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < CLUSTER_X; ++r) {
+                total_sq += *cluster.map_shared_rank(&s_sq, r);
+            }
+        }
+        total_sq = __shfl_sync(0xffffffffu, total_sq, 0);
+        const float inv_rms = rsqrtf(total_sq * (1.0f / (float)HVD) + eps);
+        float fin[V_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < V_PER_LANE; ++j) {
+            fin[j] = norm_before_gate
+                ? ((y_reg[j] * inv_rms * w_reg[j]) * g_reg[j])
+                : ((y_reg[j] * g_reg[j]) * inv_rms * w_reg[j]);
+        }
+        if (out_f32 != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < V_PER_LANE; ++j) {
+                const int v_col = v_base + j * 32 + lane;
+                out_f32[(size_t)hv * HVD + v_col] = fin[j];
+            }
+        }
+        if (xq != nullptr) {
+            if constexpr (CLUSTER_X == 2) {
+                float v0 = fin[0];
+                float v1 = fin[1];
+                rht64_warp_forward(v0, v1, lane);
+                mantle_quantize_block_32(v0, 1, lane, xq, xs, hv * 4 + cta_rank * 2);
+                mantle_quantize_block_32(v1, 1, lane, xq, xs, hv * 4 + cta_rank * 2 + 1);
+            } else {
+                mantle_quantize_block_32(fin[0], 1, lane, xq, xs, hv * 4 + cta_rank);
+            }
+        }
+    }
+
+    // Keep s_sq alive until every CTA in the cluster has read it.
+    cluster.sync();
+    MANTLE_PDL_TRIGGER();
+#else
+    __trap();
+#endif
 }
 
 // Batched single-step fused DeltaNet recurrence + per-head RMSNorm-gated +
@@ -1279,6 +1527,51 @@ static int launch_deltanet_prefill_f32(
     return cudaGetLastError();
 }
 
+template <int CLUSTER_X>
+inline cudaError_t launch_deltanet_step_gated_quant_128_cluster(
+    cudaStream_t stream,
+    int n_value_heads,
+    float* state,
+    const float* conv_out,
+    const float* a_log,
+    const float* delta_a,
+    const float* delta_b,
+    const float* dt_bias,
+    const float* z,
+    const float* norm_weight,
+    float* out_f32,
+    int8_t* xq,
+    float* xs,
+    float scale,
+    float eps,
+    int n_key_heads,
+    int group_size,
+    int norm_before_gate,
+    int sigmoid_gate
+) {
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = CLUSTER_X;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[1].val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3((unsigned)CLUSTER_X, (unsigned)n_value_heads, 1);
+    cfg.blockDim = dim3(256, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cfg.attrs = attrs;
+    cfg.numAttrs = 2;
+    return cudaLaunchKernelEx(
+        &cfg,
+        deltanet_step_gated_quant_128_cluster_kernel<CLUSTER_X>,
+        state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight,
+        out_f32, xq, xs, scale, eps, n_value_heads, n_key_heads, group_size,
+        norm_before_gate, sigmoid_gate);
+}
+
 extern "C" {
 
 int mantleCudaDeltaNetRecurrentF32(
@@ -1350,9 +1643,10 @@ int mantleCudaDeltaNetConvSiLUBatchF32(
     if (n == 1) {
         const int blockSize = 256;
         unsigned gridSize = (unsigned)(((size_t)channels + blockSize - 1) / blockSize);
-        deltanet_conv_silu_step1_kernel<<<gridSize, blockSize, 0, stream>>>(
+        return mantle_launch_pdl(
+            stream, dim3(gridSize), dim3(blockSize), 0,
+            deltanet_conv_silu_step1_kernel,
             in, conv_w, state, out, channels, klen);
-        return cudaGetLastError();
     }
     if (n <= 8 && klen == 4) {
         const int blockSize = 256;
@@ -1495,10 +1789,23 @@ int mantleCudaDeltaNetStepGatedQuantF32(
         || group_size <= 0) {
         return cudaErrorInvalidValue;
     }
-    deltanet_step_gated_quant_128_kernel<128, 128, 8><<<n_value_heads, 256, 0, stream>>>(
+    if (mantle_device_cc_at_least<9>() && n_value_heads <= 64) {
+        if (rht64) {
+            return launch_deltanet_step_gated_quant_128_cluster<2>(
+                stream, n_value_heads, state, conv_out, a_log, delta_a, delta_b, dt_bias,
+                z, norm_weight, out_f32, xq, xs, scale, eps, n_key_heads, group_size,
+                norm_before_gate, sigmoid_gate);
+        }
+        return launch_deltanet_step_gated_quant_128_cluster<4>(
+            stream, n_value_heads, state, conv_out, a_log, delta_a, delta_b, dt_bias,
+            z, norm_weight, out_f32, xq, xs, scale, eps, n_key_heads, group_size,
+            norm_before_gate, sigmoid_gate);
+    }
+    return mantle_launch_pdl(
+        stream, dim3((unsigned)n_value_heads), dim3(256), 0,
+        deltanet_step_gated_quant_128_kernel<128, 128, 8>,
         state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight, out_f32, xq, xs,
         scale, eps, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate, rht64);
-    return cudaGetLastError();
 }
 
 int mantleCudaDeltaNetConvSiLUDecodeBatchF32(

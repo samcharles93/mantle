@@ -286,6 +286,7 @@ __global__ void quant_decode_table_dp4a_fmt_multi_kernel(
       if (lane == 0)
         qd_store_seg_row(s, lrow + r, total);
     }
+    MANTLE_PDL_TRIGGER();
     return;
   }
 
@@ -307,6 +308,7 @@ __global__ void quant_decode_table_dp4a_fmt_multi_kernel(
       qd_store_seg_row(s, lrow, total);
     lrow++;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // Format-specialized split-K decode kernel (1 row per `W` warps) without the
@@ -336,6 +338,7 @@ __global__ void quant_decode_table_dp4a_fmt_split_kernel(
   const float total = qd_reduce_row_split<W>(sum, lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
     qd_store_seg_row(sa.seg[seg], lrow, total);
+  MANTLE_PDL_TRIGGER();
 }
 
 // Exact level-table matvec on f32 activations: the fold of the cached-int8
@@ -830,6 +833,7 @@ __global__ void moe_table_down_accum_slot_dp4a_kernel(
       total += smem[s][r];
     tokOut[row0 + r] = accumulate ? (tokOut[row0 + r] + total) : total;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <int FmtMode, int kRows, bool kHalfWarp>
@@ -903,6 +907,7 @@ __global__ void moe_table_down_accum_dp4a_kernel(
     if (lane == 0 && row0 + r < rows)
       tokOut[row0 + r] = accumulate ? (tokOut[row0 + r] + total) : total;
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 #define QD_MOE_MMA_BM 64
@@ -1274,10 +1279,23 @@ inline int qd_launch_table_dp4a_fmt(const QuantDecodeTableSegArray &sa,
                                     cudaStream_t stream) {
   const size_t total = static_cast<size_t>(sa.totalRows);
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
-  const size_t hi = (smCount > 0) ? (static_cast<size_t>(smCount) * 32) : 1024;
-  const size_t mid = (smCount > 0) ? (static_cast<size_t>(smCount) * 16) : 512;
+  static constexpr bool kIsQ8 = std::is_same_v<Format, Q8Format>;
+  // Require grid >= smCount * 4 for kRows=4 on 64+ SM GPUs (e.g. H200) to avoid
+  // wave quantisation on 6k-row q/k/v while keeping lm_head on kRows=4.
+  const size_t hi_nq4 =
+      (smCount >= 64) ? (static_cast<size_t>(smCount) * 128)
+      : (smCount > 0) ? (static_cast<size_t>(smCount) * 32)
+                      : 1024;
+  const size_t hi_q8_raw =
+      (smCount > 0) ? (static_cast<size_t>(smCount) * 128) : 1024;
+  const size_t hi_q8 = (hi_q8_raw > 1024) ? hi_q8_raw : 1024;
+  const size_t mid =
+      (smCount >= 64) ? (static_cast<size_t>(smCount) * 32)
+      : (smCount > 0) ? (static_cast<size_t>(smCount) * 16)
+                      : 512;
   const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
-  if constexpr (Format::kIsNq4) {
+  if constexpr (Format::kIsNq4 || kIsQ8) {
+    const size_t hi = kIsQ8 ? hi_q8 : hi_nq4;
     if (w == 1 && total >= hi) {
       constexpr int kRows = 4;
       const int rpb = QD_ROWS_PER_BLOCK * kRows;
@@ -1425,7 +1443,8 @@ inline int launch_moe_table_down_accum_dp4a_typed(
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    if constexpr (FmtMode == TABLE_FMT_TC2 || FmtMode == TABLE_FMT_TC3) {
+    if constexpr (FmtMode == TABLE_FMT_TC2 || FmtMode == TABLE_FMT_TC3 ||
+                  FmtMode == TABLE_FMT_TQ) {
       if (blocksPerRow <= 16) {
         // Amortise the 2 KiB SMEM LUT load across 4+ slots per warp on short
         // rows instead of running 8 warps for a single 16-block step each.

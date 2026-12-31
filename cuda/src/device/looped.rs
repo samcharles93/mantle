@@ -58,6 +58,39 @@ use crate::{
 /// Unweighted RMS epsilon for block-attention residuals.
 const BLOCK_RESIDUAL_EPS: f32 = 1e-6;
 
+/// Fills `[offset..offset + len]` of a `DType::U8` device buffer asynchronously
+/// on `cuda`'s stream without staging a host buffer or synchronising.
+fn memset_u8_range_async(
+    cuda: &Cuda,
+    buf: &DeviceBuffer,
+    offset: usize,
+    len: usize,
+    value: u8,
+) -> Result<(), CudaError> {
+    const OP: &str = "cudaMemsetAsync";
+    if len == 0 {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| CudaError::invalid(OP, "range end overflows usize"))?;
+    if end > buf.len() {
+        return Err(CudaError::invalid(
+            OP,
+            format!("range {offset}..{end} exceeds u8 buffer len {}", buf.len()),
+        ));
+    }
+    let ptr = buf.u8_ptr(OP)?;
+    // SAFETY: `offset..end` was checked within `buf.len()` for a U8 buffer and
+    // `cuda.stream` is live for this call.
+    crate::check(
+        unsafe {
+            crate::ffi::cudaMemsetAsync(ptr.add(offset).cast(), value as i32, len, cuda.stream)
+        },
+        OP,
+    )
+}
+
 /// One low-rank tanh-gated message controller on the device.
 pub(super) struct DeviceMessageGate {
     down: Resident,
@@ -898,6 +931,7 @@ pub(super) struct DeviceLooped {
     verify_logits: Option<DeviceBuffer>,
     verify_argmax: Option<DeviceBuffer>,
     verify_batch: Option<Box<LoopedBatch>>,
+    prefill_batch: Option<Box<LoopedBatch>>,
     decode_batch: Option<Box<LoopedDecodeCache>>,
     max_verify_batch: usize,
     verify_start: Option<usize>,
@@ -1029,6 +1063,7 @@ impl LoopedStatic {
             verify_logits: self.verify_logits,
             verify_argmax: self.verify_argmax,
             verify_batch: None,
+            prefill_batch: None,
             decode_batch: None,
             max_verify_batch: self.max_verify_batch,
             verify_start: None,
@@ -1057,9 +1092,11 @@ impl DeviceLooped {
     /// prompt prefill does not hold two `LoopedBatch` allocations at once.
     pub(super) fn evict_idle_batches(&mut self) -> bool {
         let had_any = self.verify_batch.is_some()
+            || self.prefill_batch.is_some()
             || self.decode_batch.is_some()
             || !self.ring_saved.is_empty();
         self.verify_batch = None;
+        self.prefill_batch = None;
         self.decode_batch = None;
         self.ring_saved.clear();
         had_any
@@ -1459,9 +1496,9 @@ impl DeviceLooped {
         for layer_visits in &mut self.visits[loop_start..loop_end] {
             for visit in layer_visits.iter_mut().skip(1) {
                 if visit.kv_valid.is_none() {
-                    let ones = vec![1u8; visit.kv.cache_len];
-                    let buf = cuda.alloc_u8(ones.len())?;
-                    buf.upload_u8(cuda, &ones)?;
+                    let len = visit.kv.cache_len;
+                    let buf = cuda.alloc_u8(len)?;
+                    memset_u8_range_async(cuda, &buf, 0, len, 1)?;
                     visit.kv_valid = Some(buf);
                 }
             }
@@ -1473,8 +1510,7 @@ impl DeviceLooped {
         for layer_visits in &mut self.visits {
             for visit in layer_visits {
                 if let Some(buf) = &visit.kv_valid {
-                    let ones = vec![1u8; buf.len()];
-                    buf.upload_u8(cuda, &ones)?;
+                    memset_u8_range_async(cuda, buf, 0, buf.len(), 1)?;
                 }
             }
         }
@@ -1492,44 +1528,26 @@ impl DeviceLooped {
         if count == 0 {
             return Ok(());
         }
-        let max_copy = self
-            .visits
-            .iter()
-            .flatten()
-            .filter_map(|v| v.kv_valid.as_ref())
-            .map(|buf| count.min(buf.len()))
-            .max()
-            .unwrap_or(0);
-        if max_copy == 0 {
-            return Ok(());
-        }
-        let ones = vec![1u8; max_copy];
-        let mut upload_res: Result<(), DeviceError> = Ok(());
         for visit in self.visits.iter().flatten() {
             let Some(buf) = &visit.kv_valid else {
                 continue;
             };
             let len = buf.len();
-            let step_res = if count >= len {
-                buf.upload_bytes_at(cuda, 0, &ones[..len])
+            if len == 0 {
+                continue;
+            }
+            if count >= len {
+                memset_u8_range_async(cuda, buf, 0, len, 1)?;
             } else {
                 let first = start_pos % len;
                 let head = count.min(len - first);
-                let mut res = buf.upload_bytes_at(cuda, first, &ones[..head]);
+                memset_u8_range_async(cuda, buf, first, head, 1)?;
                 let tail = count - head;
-                if res.is_ok() && tail > 0 {
-                    res = buf.upload_bytes_at(cuda, 0, &ones[..tail]);
+                if tail > 0 {
+                    memset_u8_range_async(cuda, buf, 0, tail, 1)?;
                 }
-                res
-            };
-            if let Err(err) = step_res {
-                upload_res = Err(err.into());
-                break;
             }
         }
-        let sync_res = cuda.synchronize();
-        upload_res?;
-        sync_res?;
         Ok(())
     }
 
@@ -5233,11 +5251,21 @@ impl DeviceModel {
                 compute_logits,
             );
         }
-        // Release any cached verify / decode scratch before probing the prefill
-        // chunk size so multi-turn prefills never hold two `LoopedBatch`es at once.
-        if !self.inject_batch_alloc_failure {
+        // Release any cached verify / decode scratch before reusing or probing
+        // the prefill chunk size so multi-turn prefills never hold two
+        // `LoopedBatch`es at once. Preserve any already-allocated prefill batch
+        // across calls when VRAM headroom permits to avoid repeated
+        // `cudaMalloc`/`cudaFree` churn on every prefill.
+        let cached_prefill = if !self.inject_batch_alloc_failure {
+            let cached = self
+                .looped
+                .as_deref_mut()
+                .and_then(|l| l.prefill_batch.take());
             self.evict_idle_verify_buffers();
-        }
+            cached
+        } else {
+            None
+        };
         let tap_cap_limit = self
             .looped
             .as_deref()
@@ -5256,19 +5284,50 @@ impl DeviceModel {
         // dropping straight from 256 to 128 and doubling host-expert passes.
         // Allocate any active sidecar batch taps inside the probe so both
         // `ensure_pooled` and `ensure_prefill_headroom` account for them.
-        let mut batch = match self.probe_looped_prefill_batch(
-            n,
-            max_cap,
-            suppress_sidecar,
-            super::PREFILL_WORKSPACE_HEADROOM,
-        ) {
-            Ok(b) => b,
-            Err(error) => {
-                let reason = format!("looped batch scratch for {n} rows did not allocate: {error}");
-                return self.prefill_serial(tokens, None, reason, suppress_sidecar, compute_logits);
+        let reused_batch = if let Some(mut b) = cached_prefill {
+            let can_reuse = !self.inject_batch_alloc_failure
+                && b.cap >= max_cap
+                && self
+                    .prepare_sidecar_batch_slot(suppress_sidecar, max_cap)
+                    .is_ok()
+                && self
+                    .cuda
+                    .mem_info()
+                    .is_ok_and(|(free, _)| free >= super::PREFILL_WORKSPACE_HEADROOM);
+            if can_reuse {
+                b.tiled = !self.untiled_prefill_attention;
+                Some(b)
+            } else {
+                self.release_sidecar_batch_slot();
+                drop(b);
+                None
             }
+        } else {
+            None
         };
-        let chunk_rows = batch.cap;
+        let mut batch = match reused_batch {
+            Some(b) => b,
+            None => match self.probe_looped_prefill_batch(
+                n,
+                max_cap,
+                suppress_sidecar,
+                super::PREFILL_WORKSPACE_HEADROOM,
+            ) {
+                Ok(b) => Box::new(b),
+                Err(error) => {
+                    let reason =
+                        format!("looped batch scratch for {n} rows did not allocate: {error}");
+                    return self.prefill_serial(
+                        tokens,
+                        None,
+                        reason,
+                        suppress_sidecar,
+                        compute_logits,
+                    );
+                }
+            },
+        };
+        let chunk_rows = batch.cap.min(max_cap).max(1);
         let total_chunks = n.div_ceil(chunk_rows);
         let start_pos = self.pos;
         let run_result = (|| -> Result<Vec<f32>, DeviceError> {
@@ -5324,6 +5383,15 @@ impl DeviceModel {
             Ok(logits)
         })();
         self.release_sidecar_batch_slot();
+        if run_result.is_ok()
+            && self
+                .cuda
+                .mem_info()
+                .is_ok_and(|(free, _)| free >= super::PREFILL_WORKSPACE_HEADROOM)
+            && let Some(looped) = self.looped.as_deref_mut()
+        {
+            looped.prefill_batch = Some(batch);
+        }
         let logits = run_result?;
         self.prefill_stats = PrefillStats {
             batched: true,
@@ -5468,7 +5536,14 @@ impl DeviceModel {
             Some(b) => b,
             // Verify runs with `stream = !record_rollback = false`, so never
             // reserve the 64 MiB `TablePrefillArena` on `verify_batch`.
-            None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify, false)?),
+            // Drop any cached prefill batch first so verify and prefill never
+            // hold two `LoopedBatch`es simultaneously under tight VRAM.
+            None => {
+                if let Some(looped) = self.looped.as_deref_mut() {
+                    looped.prefill_batch = None;
+                }
+                Box::new(LoopedBatch::new(&self.cuda, self, max_verify, false)?)
+            }
         };
         batch.tiled = !self.untiled_prefill_attention;
         let result = self.prefill_looped_chunk(
@@ -5694,6 +5769,12 @@ impl DeviceModel {
         let tok_elems = n * hidden;
 
         if let Some(norm) = &looped.embedding_norm {
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::rmsnorm(n, hidden),
+                "embedding_norm [{n}x{hidden}]"
+            );
             rmsnorm_rows(cuda, &mut batch.h[0], &batch.x, norm, eps, hidden, n)?;
             copy_d2d(cuda, &batch.x, 0, &batch.h[0], 0, tok_elems)?;
         }
@@ -5800,6 +5881,12 @@ impl DeviceModel {
                 exec_visit += 1;
             }
             if passes > 1 {
+                let _s = span!(
+                    cuda,
+                    Op::BlockResidual,
+                    Cost::traffic(0),
+                    "save_previous_rows"
+                );
                 let mp = batch
                     .multi_pass
                     .as_ref()
@@ -5846,6 +5933,12 @@ impl DeviceModel {
                     })?;
                     let rows = previous_count + 1;
                     {
+                        let _mq = span!(
+                            cuda,
+                            Op::BlockResidual,
+                            Cost::traffic(0),
+                            "L{index} message_query"
+                        );
                         let mp = batch
                             .multi_pass
                             .as_mut()
@@ -5897,6 +5990,12 @@ impl DeviceModel {
                     exec_visit += 1;
                 }
                 if pass + 1 < passes {
+                    let _s = span!(
+                        cuda,
+                        Op::BlockResidual,
+                        Cost::traffic(0),
+                        "save_previous_rows"
+                    );
                     let mp = batch
                         .multi_pass
                         .as_ref()

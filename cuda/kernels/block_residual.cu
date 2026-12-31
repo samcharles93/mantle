@@ -258,6 +258,7 @@ __global__ void block_residual_multi_f32_kernel(
     }
     const bool vec4_p2 = vec4_p1 && dst_aligned;
 
+    MANTLE_PDL_WAIT();
     block_residual_compute_weights<MAX_ROWS, NQ>(
         stack, cur_t, queries, eps, rows, hidden, stack_row_stride, t, vec4_p1, weights, inv_rms);
 
@@ -307,6 +308,7 @@ __global__ void block_residual_multi_f32_kernel(
             block_residual_store1<NQ>(dsts, acc, (int64_t)t * hidden + i);
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // One block per decode row. Element i = tid + k * blockDim stays in a
@@ -337,6 +339,7 @@ __global__ void block_residual_rmsnorm_quant_f32_kernel(
         && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)query & 15) == 0)
         && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
 
+    MANTLE_PDL_WAIT();
     block_residual_compute_weights<MAX_ROWS, 1>(
         stack, cur, query, res_eps, rows, hidden, stack_row_stride, 0, vec4_p1, weights, inv_rms);
 
@@ -504,7 +507,9 @@ __global__ void message_gate_down_kernel(
     float eps,
     int hidden
 ) {
+    MANTLE_PDL_WAIT();
     mg_down_slot<IsBf16>(out_rank, input, msg, w_down, eps, hidden, blockIdx.x);
+    MANTLE_PDL_TRIGGER();
 }
 
 struct MessageGateBatch3Params {
@@ -532,6 +537,7 @@ __global__ void message_gate_down_batch3_kernel(MessageGateBatch3Params p) {
     const int s = blockIdx.y;
     float* in_ptr = (s == 0) ? p.in0 : ((s == 1) ? p.in1 : p.in2);
     const void* wd_ptr = (s == 0) ? p.wd0 : ((s == 1) ? p.wd1 : p.wd2);
+    MANTLE_PDL_WAIT();
     mg_down_slot<IsBf16>(
         p.out_rank + static_cast<size_t>(s) * p.rank,
         in_ptr,
@@ -540,6 +546,7 @@ __global__ void message_gate_down_batch3_kernel(MessageGateBatch3Params p) {
         p.eps,
         p.hidden,
         blockIdx.x);
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool IsBf16>
@@ -616,7 +623,9 @@ __global__ void message_gate_up_blend_kernel(
     int hidden,
     int rank
 ) {
+    MANTLE_PDL_WAIT();
     mg_up_blend_slot<IsBf16>(input, msg, rank_in, w_forget, w_gain, hidden, rank);
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool IsBf16>
@@ -625,6 +634,7 @@ __global__ void message_gate_up_blend_batch3_kernel(MessageGateBatch3Params p) {
     float* in_ptr = (s == 0) ? p.in0 : ((s == 1) ? p.in1 : p.in2);
     const void* wf_ptr = (s == 0) ? p.wf0 : ((s == 1) ? p.wf1 : p.wf2);
     const void* wg_ptr = (s == 0) ? p.wg0 : ((s == 1) ? p.wg1 : p.wg2);
+    MANTLE_PDL_WAIT();
     mg_up_blend_slot<IsBf16>(
         in_ptr,
         p.message + static_cast<size_t>(s) * p.hidden,
@@ -633,6 +643,7 @@ __global__ void message_gate_up_blend_batch3_kernel(MessageGateBatch3Params p) {
         wg_ptr,
         p.hidden,
         p.rank);
+    MANTLE_PDL_TRIGGER();
 }
 
 // Per-head L2 clip with optional per-element learned scale and optional
@@ -663,6 +674,7 @@ __global__ void l2_clip_headwise_f32_kernel(
     float* d_h = dst + (int64_t)h * head_dim;
     const float* sc_h = scale ? (scale + (int64_t)(h % heads_per_token) * head_dim) : nullptr;
 
+    MANTLE_PDL_WAIT();
     float sum_sq = 0.0f;
     for (int i = tid; i < head_dim; i += blockDim.x) {
         float v = sc_h ? (s_h[i] * sc_h[i]) : s_h[i];
@@ -686,6 +698,7 @@ __global__ void l2_clip_headwise_f32_kernel(
         float v = sc_h ? (s_h[i] * sc_h[i]) : s_h[i];
         d_h[i] = v * factor;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // Per-position log scaling:
@@ -703,6 +716,7 @@ __global__ void log_scale_positions_f32_kernel(
 ) {
     int t = blockIdx.x;
     if (t >= n_tokens) return;
+    MANTLE_PDL_WAIT();
     int pos = (pos_ptr ? *pos_ptr : start_pos) + t;
     float ratio = fmaxf((float)(pos + 1) / (float)floor_pos, 1.0f);
     float scale = 1.0f + alpha * logf(ratio);
@@ -712,6 +726,7 @@ __global__ void log_scale_positions_f32_kernel(
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         d_row[i] = s_row[i] * scale;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // Unweighted per-head RMS norm: dst[h, i] = src[h, i] * rsqrt(mean(src[h]^2) + eps).
@@ -731,6 +746,7 @@ __global__ void rms0_headwise_f32_kernel(
     const float* s_h = src + (int64_t)h * head_dim;
     float* d_h = dst + (int64_t)h * head_dim;
 
+    MANTLE_PDL_WAIT();
     float sum_sq = 0.0f;
     for (int i = tid; i < head_dim; i += blockDim.x) {
         float v = s_h[i];
@@ -746,6 +762,7 @@ __global__ void rms0_headwise_f32_kernel(
     for (int i = tid; i < head_dim; i += blockDim.x) {
         d_h[i] = s_h[i] * inv_rms;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // Unweighted RMS norm of two [n_tokens, hidden] inputs concatenated row-wise
@@ -772,6 +789,7 @@ __global__ void rms0_concat_pair_f32_kernel(
         : (b + b_offset + (int64_t)t * hidden);
     float* out = dst + ((int64_t)t * 2 + half) * hidden;
 
+    MANTLE_PDL_WAIT();
     float sum_sq = 0.0f;
     for (int i = tid; i < hidden; i += blockDim.x) {
         float v = src[i];
@@ -787,6 +805,7 @@ __global__ void rms0_concat_pair_f32_kernel(
     for (int i = tid; i < hidden; i += blockDim.x) {
         out[i] = src[i] * inv_rms;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // dst[i] = (1 - tanh(forget[i])) * hidden[i] + tanh(gain[i]) * message[message_offset + i].
@@ -801,9 +820,11 @@ __global__ void tanh_gated_blend_f32_kernel(
     int n
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+    MANTLE_PDL_WAIT();
     if (i < n) {
         dst[i] = (1.0f - tanhf(forget[i])) * hidden[i] + tanhf(gain[i]) * message[message_offset + i];
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 // dst[i] *= 1 / (1 + exp(-gate[i])).
@@ -817,6 +838,7 @@ __global__ void mul_sigmoid_f32_kernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int valid = i < n;
     float val = 0.0f;
+    MANTLE_PDL_WAIT();
     if (valid) {
         val = dst[i] * (1.0f / (1.0f + expf(-gate[i])));
         dst[i] = val;
@@ -827,6 +849,7 @@ __global__ void mul_sigmoid_f32_kernel(
             mantle_quantize_block_32(val, valid, threadIdx.x & 31, xq, xs, blk);
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool BF16, typename WeightPtr>
@@ -845,9 +868,9 @@ int launch_message_gate_down(
         hidden <= 0 || rank <= 0) {
         return cudaErrorInvalidValue;
     }
-    message_gate_down_kernel<BF16><<<rank, 256, 0, stream>>>(
-        out_rank, input, message + message_offset, w_down, eps, hidden);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(rank), dim3(256), 0, message_gate_down_kernel<BF16>,
+        out_rank, input, message + message_offset, w_down, eps, hidden));
 }
 
 template <bool BF16, typename WeightPtr>
@@ -867,9 +890,9 @@ int launch_message_gate_up_blend(
         return cudaErrorInvalidValue;
     }
     int grid = (hidden + 3) / 4;
-    message_gate_up_blend_kernel<BF16><<<grid, 128, 0, stream>>>(
-        input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid), dim3(128), 0, message_gate_up_blend_kernel<BF16>,
+        input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank));
 }
 
 
@@ -1062,23 +1085,22 @@ int mantleCudaBlockResidualMultiF32(
     }
     switch (n_queries) {
     case 1:
-        block_residual_multi_f32_kernel<16, 1><<<n_tokens, 512, 0, stream>>>(
-            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
-        break;
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(n_tokens), dim3(512), 0, block_residual_multi_f32_kernel<16, 1>,
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride));
     case 2:
-        block_residual_multi_f32_kernel<16, 2><<<n_tokens, 512, 0, stream>>>(
-            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
-        break;
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(n_tokens), dim3(512), 0, block_residual_multi_f32_kernel<16, 2>,
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride));
     case 3:
-        block_residual_multi_f32_kernel<16, 3><<<n_tokens, 512, 0, stream>>>(
-            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
-        break;
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(n_tokens), dim3(512), 0, block_residual_multi_f32_kernel<16, 3>,
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride));
     default:
-        block_residual_multi_f32_kernel<16, 4><<<n_tokens, 512, 0, stream>>>(
-            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
-        break;
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(n_tokens), dim3(512), 0, block_residual_multi_f32_kernel<16, 4>,
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride));
     }
-    return cudaGetLastError();
 }
 
 int mantleCudaL2ClipHeadwiseF32(
@@ -1094,9 +1116,10 @@ int mantleCudaL2ClipHeadwiseF32(
     if (!dst || !src || head_dim <= 0 || heads_per_token <= 0 || total_heads <= 0) {
         return cudaErrorInvalidValue;
     }
-    l2_clip_headwise_f32_kernel<false><<<total_heads, head_block_size(head_dim), 0, stream>>>(
-        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, nullptr, 0, 0.0f, 1);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(total_heads), dim3(head_block_size(head_dim)), 0,
+        l2_clip_headwise_f32_kernel<false>,
+        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, nullptr, 0, 0.0f, 1));
 }
 
 static int launch_l2_clip_log_scale(
@@ -1117,10 +1140,11 @@ static int launch_l2_clip_log_scale(
         floor_pos <= 0 || (!pos_ptr && start_pos < 0)) {
         return cudaErrorInvalidValue;
     }
-    l2_clip_headwise_f32_kernel<true><<<total_heads, head_block_size(head_dim), 0, stream>>>(
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(total_heads), dim3(head_block_size(head_dim)), 0,
+        l2_clip_headwise_f32_kernel<true>,
         dst, src, scale, head_dim, heads_per_token, total_heads, threshold, pos_ptr, start_pos,
-        alpha, floor_pos);
-    return cudaGetLastError();
+        alpha, floor_pos));
 }
 
 int mantleCudaL2ClipLogScaleHeadwiseF32(
@@ -1177,9 +1201,9 @@ static int launch_log_scale_positions(
         (!pos_ptr && start_pos < 0)) {
         return cudaErrorInvalidValue;
     }
-    log_scale_positions_f32_kernel<<<n_tokens, 256, 0, stream>>>(
-        dst, src, width, n_tokens, pos_ptr, start_pos, alpha, floor_pos);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(n_tokens), dim3(256), 0, log_scale_positions_f32_kernel,
+        dst, src, width, n_tokens, pos_ptr, start_pos, alpha, floor_pos));
 }
 
 int mantleCudaLogScalePositionsF32(
@@ -1224,9 +1248,9 @@ int mantleCudaRMS0HeadwiseF32(
     if (!dst || !src || head_dim <= 0 || n_heads <= 0) {
         return cudaErrorInvalidValue;
     }
-    rms0_headwise_f32_kernel<<<n_heads, head_block_size(head_dim), 0, stream>>>(
-        dst, src, eps, head_dim, n_heads);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(n_heads), dim3(head_block_size(head_dim)), 0, rms0_headwise_f32_kernel,
+        dst, src, eps, head_dim, n_heads));
 }
 
 int mantleCudaRMS0ConcatPairF32(
@@ -1243,9 +1267,9 @@ int mantleCudaRMS0ConcatPairF32(
         return cudaErrorInvalidValue;
     }
     dim3 grid(n_tokens, 2);
-    rms0_concat_pair_f32_kernel<<<grid, head_block_size(hidden), 0, stream>>>(
-        dst, a, b, b_offset, eps, hidden, n_tokens);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, dim3(head_block_size(hidden)), 0, rms0_concat_pair_f32_kernel,
+        dst, a, b, b_offset, eps, hidden, n_tokens));
 }
 
 int mantleCudaTanhGatedBlendF32(
@@ -1261,11 +1285,11 @@ int mantleCudaTanhGatedBlendF32(
     if (!dst || !hidden || !message || message_offset < 0 || !forget || !gain || n <= 0) {
         return cudaErrorInvalidValue;
     }
-    int block_size = 256;
+    int block_size = (n <= 4096) ? 128 : 256;
     int grid_size = (n + block_size - 1) / block_size;
-    tanh_gated_blend_f32_kernel<<<grid_size, block_size, 0, stream>>>(
-        dst, hidden, message, message_offset, forget, gain, n);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid_size), dim3(block_size), 0, tanh_gated_blend_f32_kernel,
+        dst, hidden, message, message_offset, forget, gain, n));
 }
 
 int mantleCudaMulSigmoidQuantF32(
@@ -1282,10 +1306,11 @@ int mantleCudaMulSigmoidQuantF32(
     if (xq && !xs) {
         return cudaErrorInvalidValue;
     }
-    int block_size = 256;
+    int block_size = (n <= 4096) ? 128 : 256;
     int grid_size = (n + block_size - 1) / block_size;
-    mul_sigmoid_f32_kernel<<<grid_size, block_size, 0, stream>>>(dst, gate, xq, xs, n);
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid_size), dim3(block_size), 0, mul_sigmoid_f32_kernel,
+        dst, gate, xq, xs, n));
 }
 
 int mantleCudaMulSigmoidF32(
@@ -1391,9 +1416,10 @@ int mantleCudaBlockResidualRmsNormQuantF32(
     }
     const int per_thread = (hidden + threads - 1) / threads;
 #define BR_LAUNCH(K)                                                                            \
-    block_residual_rmsnorm_quant_f32_kernel<16, K><<<1, threads, 0, stream>>>(                  \
+    return static_cast<int>(mantle_launch_pdl(                                                  \
+        stream, dim3(1), dim3(threads), 0, block_residual_rmsnorm_quant_f32_kernel<16, K>,      \
         stack, cur, query, normed_out, raw_out, norm_weight, xq, xs, res_eps, norm_eps, rows,   \
-        hidden, stack_row_stride)
+        hidden, stack_row_stride))
     if (per_thread <= 1) {
         BR_LAUNCH(1);
     } else if (per_thread <= 2) {
@@ -1408,7 +1434,6 @@ int mantleCudaBlockResidualRmsNormQuantF32(
         return cudaErrorInvalidValue;
     }
 #undef BR_LAUNCH
-    return cudaGetLastError();
 }
 
 int mantleCudaMessageGateDownBatch3(
@@ -1444,11 +1469,12 @@ int mantleCudaMessageGateDownBatch3(
     p.rank = rank;
     dim3 grid(static_cast<unsigned>(rank), 3);
     if (is_bf16) {
-        message_gate_down_batch3_kernel<true><<<grid, 256, 0, stream>>>(p);
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, dim3(256), 0, message_gate_down_batch3_kernel<true>, p));
     } else {
-        message_gate_down_batch3_kernel<false><<<grid, 256, 0, stream>>>(p);
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, dim3(256), 0, message_gate_down_batch3_kernel<false>, p));
     }
-    return cudaGetLastError();
 }
 
 int mantleCudaMessageGateUpBlendBatch3(
@@ -1488,11 +1514,12 @@ int mantleCudaMessageGateUpBlendBatch3(
     p.rank = rank;
     dim3 grid(static_cast<unsigned>((hidden + 3) / 4), 3);
     if (is_bf16) {
-        message_gate_up_blend_batch3_kernel<true><<<grid, 128, 0, stream>>>(p);
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, dim3(128), 0, message_gate_up_blend_batch3_kernel<true>, p));
     } else {
-        message_gate_up_blend_batch3_kernel<false><<<grid, 128, 0, stream>>>(p);
+        return static_cast<int>(mantle_launch_pdl(
+            stream, grid, dim3(128), 0, message_gate_up_blend_batch3_kernel<false>, p));
     }
-    return cudaGetLastError();
 }
 
 

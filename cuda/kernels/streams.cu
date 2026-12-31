@@ -563,8 +563,9 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
 // 512 threads (32 half-warps) cover all 32 output columns in one pass. For
 // STREAMS == 4, swizzling the stream index by `warp` spreads accesses across
 // the 512 KiB power-of-two stream stride while keeping register count <= 32.
-template <int STREAMS>
-__global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_dp4a_256_kernel(
+template <int STREAMS, int COLS_PER_CTA = 32>
+__global__ void __launch_bounds__(COLS_PER_CTA * 16, (COLS_PER_CTA == 32) ? 3 : 8)
+stream_mix_up_reduce_quant_dp4a_256_kernel(
     float* __restrict__ mixed,
     int8_t* __restrict__ out_xq,
     float* __restrict__ out_xs,
@@ -576,20 +577,21 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_dp4a_256_ke
     int rank,
     int up_bpr,
     int streams) {
+    static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8, "unsupported COLS_PER_CTA");
+    constexpr int NWARPS = COLS_PER_CTA / 2;
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
-    __shared__ float s_out[32];
+    __shared__ float s_out[(COLS_PER_CTA == 32) ? 32 : 1];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col_base = static_cast<int>(blockIdx.x) * 32;
+    const int col_base = static_cast<int>(blockIdx.x) * COLS_PER_CTA;
 
     MANTLE_PDL_WAIT();
-    if (tid < 256) {
-        const int lb = tid >> 5;
-        const int ll = tid & 31;
-        mantle_quantize_block_32(__ldg(low + tid), true, ll, s_low_q, s_low_s, lb);
+#pragma unroll
+    for (int lb = warp; lb < 8; lb += NWARPS) {
+        mantle_quantize_block_32(__ldg(low + lb * 32 + lane), true, lane, s_low_q, s_low_s, lb);
     }
     __syncthreads();
 
@@ -621,7 +623,12 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_dp4a_256_ke
             }
         }
         if (sub_lane == 0) {
-            s_out[c] = acc * 0.25f;
+            const float out_val = acc * 0.25f;
+            if constexpr (COLS_PER_CTA == 32) {
+                s_out[c] = out_val;
+            } else {
+                mixed[col] = out_val;
+            }
         }
     } else {
         for (int s = 0; s < streams; ++s) {
@@ -640,16 +647,23 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_dp4a_256_ke
             }
         }
         if (sub_lane == 0) {
-            s_out[c] = acc / static_cast<float>(streams);
+            const float out_val = acc / static_cast<float>(streams);
+            if constexpr (COLS_PER_CTA == 32) {
+                s_out[c] = out_val;
+            } else {
+                mixed[col] = out_val;
+            }
         }
     }
-    __syncthreads();
+    if constexpr (COLS_PER_CTA == 32) {
+        __syncthreads();
 
-    if (warp == 0) {
-        float out_val = s_out[lane];
-        mixed[col_base + lane] = out_val;
-        if (out_xq != nullptr) {
-            mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+        if (warp == 0) {
+            float out_val = s_out[lane];
+            mixed[col_base + lane] = out_val;
+            if (out_xq != nullptr) {
+                mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+            }
         }
     }
     MANTLE_PDL_TRIGGER();
@@ -762,8 +776,9 @@ __device__ __forceinline__ void stream_mix_quantize_low_smem(
 
 // Coalesced 16-lane/row RawTable `up + sigmoid*normed + reduce + quant` for
 // `rank == 256, streams <= 4`. Applies RHT-64 in shared memory for tc2/tc3.
-template <typename Format, int STREAMS>
-__global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_256_kernel(
+template <typename Format, int STREAMS, int COLS_PER_CTA = 32>
+__global__ void __launch_bounds__(COLS_PER_CTA * 16, (COLS_PER_CTA == 32) ? 3 : 8)
+stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     float* __restrict__ mixed,
     int8_t* __restrict__ out_xq,
     float* __restrict__ out_xs,
@@ -775,19 +790,21 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_
     int up_gpr,
     int up_gshift,
     int streams) {
+    static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8, "unsupported COLS_PER_CTA");
+    constexpr int NWARPS = COLS_PER_CTA / 2;
     __shared__ TableLutStorage<Format> s_lut;
     const auto lut = s_lut.init();
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
-    __shared__ float s_out[32];
+    __shared__ float s_out[(COLS_PER_CTA == 32) ? 32 : 1];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col_base = static_cast<int>(blockIdx.x) * 32;
+    const int col_base = static_cast<int>(blockIdx.x) * COLS_PER_CTA;
 
     MANTLE_PDL_WAIT();
-    stream_mix_quantize_low_smem<Format>(low, s_low_q, s_low_s, 256, warp, lane, 16);
+    stream_mix_quantize_low_smem<Format>(low, s_low_q, s_low_s, 256, warp, lane, NWARPS);
     __syncthreads();
 
     const int sub_lane = lane & 15;
@@ -850,15 +867,22 @@ __global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_table_dp4a_
         }
     }
     if (sub_lane == 0) {
-        s_out[c] = (STREAMS == 4) ? (acc * 0.25f) : (acc / static_cast<float>(streams));
+        const float out_val = (STREAMS == 4) ? (acc * 0.25f) : (acc / static_cast<float>(streams));
+        if constexpr (COLS_PER_CTA == 32) {
+            s_out[c] = out_val;
+        } else {
+            mixed[col] = out_val;
+        }
     }
-    __syncthreads();
+    if constexpr (COLS_PER_CTA == 32) {
+        __syncthreads();
 
-    if (warp == 0) {
-        const float out_val = s_out[lane];
-        mixed[col_base + lane] = out_val;
-        if (out_xq != nullptr) {
-            mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+        if (warp == 0) {
+            const float out_val = s_out[lane];
+            mixed[col_base + lane] = out_val;
+            if (out_xq != nullptr) {
+                mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+            }
         }
     }
     MANTLE_PDL_TRIGGER();
@@ -1618,15 +1642,33 @@ static int launch_stream_mix_up_reduce_quant_table(
         if ((rank & 63) != 0) return cudaErrorInvalidValue;
     }
     const int grid = hidden / 32;
-    if (rank == 256 && streams == 4) {
+    const int sms = stream_mix_sm_count();
+    if (rank == 256 && streams <= 4) {
+        if (out_xq == nullptr && grid < sms && (hidden % 8) == 0) {
+            const int grid8 = hidden / 8;
+            if (streams == 4) {
+                return static_cast<int>(mantle_launch_pdl(
+                    stream, dim3(grid8), dim3(128), 0,
+                    stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4, 8>,
+                    mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                    streams));
+            }
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid8), dim3(128), 0,
+                stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 8>,
+                mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                streams));
+        }
+        if (streams == 4) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(512), 0,
+                stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4, 32>,
+                mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
+                streams));
+        }
         return static_cast<int>(mantle_launch_pdl(
             stream, dim3(grid), dim3(512), 0,
-            stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4>,
-            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift, streams));
-    } else if (rank == 256 && streams <= 4) {
-        return static_cast<int>(mantle_launch_pdl(
-            stream, dim3(grid), dim3(512), 0,
-            stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0>,
+            stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 32>,
             mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift, streams));
     }
     return static_cast<int>(mantle_launch_pdl(
@@ -2224,14 +2266,31 @@ int mantleCudaStreamMixUpReduceQuantDp4aF32(
         return cudaErrorInvalidValue;
     }
     int grid = hidden / 32;
-    if (rank == 256 && streams == 4) {
+    const int sms = stream_mix_sm_count();
+    if (rank == 256 && streams <= 4) {
+        if (out_xq == nullptr && grid < sms && (hidden % 8) == 0) {
+            const int grid8 = hidden / 8;
+            if (streams == 4) {
+                return static_cast<int>(mantle_launch_pdl(
+                    stream, dim3(grid8), dim3(128), 0,
+                    stream_mix_up_reduce_quant_dp4a_256_kernel<4, 8>, mixed, out_xq, out_xs, low,
+                    normed, up_q, up_s, hidden, rank, up_bpr, streams));
+            }
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid8), dim3(128), 0,
+                stream_mix_up_reduce_quant_dp4a_256_kernel<0, 8>, mixed, out_xq, out_xs, low,
+                normed, up_q, up_s, hidden, rank, up_bpr, streams));
+        }
+        if (streams == 4) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(512), 0,
+                stream_mix_up_reduce_quant_dp4a_256_kernel<4, 32>, mixed, out_xq, out_xs, low,
+                normed, up_q, up_s, hidden, rank, up_bpr, streams));
+        }
         return static_cast<int>(mantle_launch_pdl(
-            stream, dim3(grid), dim3(512), 0, stream_mix_up_reduce_quant_dp4a_256_kernel<4>, mixed,
-            out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
-    } else if (rank == 256 && streams <= 4) {
-        return static_cast<int>(mantle_launch_pdl(
-            stream, dim3(grid), dim3(512), 0, stream_mix_up_reduce_quant_dp4a_256_kernel<0>, mixed,
-            out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
+            stream, dim3(grid), dim3(512), 0,
+            stream_mix_up_reduce_quant_dp4a_256_kernel<0, 32>, mixed, out_xq, out_xs, low,
+            normed, up_q, up_s, hidden, rank, up_bpr, streams));
     }
     return static_cast<int>(mantle_launch_pdl(
         stream, dim3(grid), dim3(256), 0, stream_mix_up_reduce_quant_dp4a_kernel, mixed, out_xq,
