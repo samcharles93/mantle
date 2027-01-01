@@ -37,6 +37,7 @@ fn cuda_capability_matrix_matches_real_device_gates() {
             "../oracle/qwen3_5_moe/tiny-model/tiny.mcf",
         ),
         ("qwen4_moe_spec", "../oracle/qwen4_moe/tiny-model/tiny.mcf"),
+        ("agnes_moe_spec", "../oracle/agnes_moe/tiny-model/tiny.mcf"),
         ("lfm2_moe_spec", "../oracle/lfm2_moe/tiny-model/tiny.mcf"),
         (
             "minicpm5_moe_spec",

@@ -33,7 +33,7 @@ PROMPT = (
 # a plain transformer stack.
 LOOPED_ARCHS = {"sigma", "inkling2_loop", "dory2"}
 # Arch prefixes that mix recurrent/conv state with attention.
-HYBRID_PREFIXES = ("qwen3_5", "qwen4_moe", "lfm2", "lfm3", "granite", "d1")
+HYBRID_PREFIXES = ("qwen3_5", "qwen4_moe", "agnes_moe", "lfm2", "lfm3", "granite", "d1")
 
 QUANT_PATTERNS = [
     "nvfp4-tq64-q8", "nvfp4-nq4-q8", "nq4-32-q8-plenq4", "nq4-32-q8-gptq",

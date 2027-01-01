@@ -1581,4 +1581,57 @@ mod tests {
             assert_eq!(render(&options).expect(level), want);
         }
     }
+
+    #[test]
+    fn agnes_moe_chat_template_renders_effort_identity_and_thinking_toggle() {
+        let tpl = concat!(
+            "{%- set enable_thinking = enable_thinking | default(none) -%}",
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}",
+            "{%- if enable_thinking is none -%}",
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'xhigh' -%}",
+            "{%- elif enable_thinking -%}",
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'xhigh' -%}",
+            "{%- else -%}",
+            "{%- set effort = 'off' -%}",
+            "{%- endif -%}",
+            "{%- set effort_label = 'high' if effort == 'medium' else effort -%}",
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort_label + '.<|im_end|>\\n' -}}",
+            "{%- for message in messages -%}",
+            "{%- if message.get('role') == 'user' -%}",
+            "{{- '<|im_start|>user\\n' + message.get('content') + '<|im_end|>\\n' -}}",
+            "{%- elif message.get('role') == 'assistant' -%}",
+            "{{- '<|im_start|>assistant\\n<think>' -}}",
+            "{%- generation -%}",
+            "{{- (message.get('reasoning_content') or '') + '</think>' + (message.get('content') or '') + '<|im_end|>' -}}",
+            "{%- endgeneration -%}",
+            "{{- '\\n' -}}",
+            "{%- endif -%}",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt -%}",
+            "{{- '<|im_start|>assistant\\n<think>' -}}",
+            "{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}",
+            "{%- endif -%}"
+        );
+        let messages = vec![Message {
+            role: "user".to_string(),
+            content: Some(Value::String("hi".to_string())),
+            ..Default::default()
+        }];
+        let mut options = opts(tpl);
+        options.arch = "agnes_moe";
+        options.messages = &messages;
+        options.add_generation_prompt = true;
+        let out = render(&options).expect("default thinking");
+        assert!(out.contains("Reasoning effort is set to xhigh."));
+        assert!(out.ends_with("<|im_start|>assistant\n<think>"));
+
+        let mut no_think = opts(tpl);
+        no_think.arch = "agnes_moe";
+        no_think.messages = &messages;
+        no_think.add_generation_prompt = true;
+        no_think.disable_thinking = true;
+        let out = render(&no_think).expect("disabled thinking");
+        assert!(out.contains("Reasoning effort is set to off."));
+        assert!(out.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
 }

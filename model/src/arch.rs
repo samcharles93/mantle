@@ -14,10 +14,10 @@ use serde_json::Value;
 
 use crate::error::ModelError;
 use crate::modelspec::{
-    ArchSpec, afmoe_spec, dory2_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
-    gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
-    lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
-    minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
+    ArchSpec, afmoe_spec, agnes_moe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
+    gemma3_conditional_spec, gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec,
+    granite_spec, inkling2_spec, lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec,
+    llama_spec, minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
     nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_moe_spec,
     qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
@@ -1198,23 +1198,38 @@ pub fn is_qwen4_config(cfg: &HFConfig) -> bool {
     text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
 }
 
-/// Normalises Qwen4's layer types to the generic names.
+/// True when the config names an Agnes-MoE hybrid (`agnes_moe`, its text
+/// config, or `AgnesMoeForConditionalGeneration` / `AgnesMoeForCausalLM`).
+pub fn is_agnes_moe_config(cfg: &HFConfig) -> bool {
+    let text = |value: &str| {
+        let value = value.to_ascii_lowercase();
+        value.contains("agnes_moe") || value.contains("agnesmoe")
+    };
+    text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
+}
+
+/// Normalises Qwen4 and Agnes-MoE layer types to the generic names.
 ///
-/// Every Qwen4 attention layer carries a QSA indexer, and the published
-/// checkpoint writes those layers as `full_attention` while the reference
-/// config renames them `indexed_attention`. Both become `full_attention`; the
-/// indexer is the spec's, not the layer type's.
+/// Every attention layer carries a QSA indexer, and checkpoints spell those
+/// layers as `full_attention`, `indexed_attention`, or `agnes_global_attention`
+/// while DeltaNet layers are `linear_attention` or `agnes_delta_attention`. All
+/// collapse to `full_attention` / `linear_attention`; the indexer is the
+/// spec's, not the layer type's.
 fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
-    if !is_qwen4_config(cfg) {
+    if !is_qwen4_config(cfg) && !is_agnes_moe_config(cfg) {
         return Ok(());
     }
-    // Every Qwen4 attention layer gates its output from the query projection;
-    // the config has no switch for it.
+    // Every Qwen4/Agnes attention layer gates its output from the query
+    // projection; the config has no switch for it.
     cfg.attn_output_gate = true;
+    if cfg.ple_embed_dim == 0 && !cfg.ple_layer_ids.is_empty() && cfg.hidden_size > 0 {
+        cfg.ple_embed_dim = cfg.hidden_size;
+    }
     for (layer, kind) in cfg.layer_types.iter_mut().enumerate() {
         match kind.as_str() {
             "linear_attention" | "full_attention" => {}
-            "indexed_attention" => *kind = "full_attention".to_string(),
+            "indexed_attention" | "agnes_global_attention" => *kind = "full_attention".to_string(),
+            "agnes_delta_attention" => *kind = "linear_attention".to_string(),
             other => {
                 return Err(ModelError::UnsupportedLayerType {
                     layer,
@@ -1223,7 +1238,7 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
             }
         }
     }
-    // The nested `mtp` block spells its own types the same two ways. A config
+    // The nested `mtp` block spells its own types the same ways. A config
     // that only carries the flat `mtp_layer_types` list gets the nested object
     // built from it, so everything downstream reads one shape.
     if cfg.mtp.is_none() && !cfg.mtp_layer_types.is_empty() {
@@ -1235,8 +1250,12 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
     }
     if let Some(mtp) = &mut cfg.mtp {
         for kind in &mut mtp.layer_types {
-            if kind == "indexed_attention" {
-                *kind = "full_attention".to_string();
+            match kind.as_str() {
+                "indexed_attention" | "agnes_global_attention" => {
+                    *kind = "full_attention".to_string();
+                }
+                "agnes_delta_attention" => *kind = "linear_attention".to_string(),
+                _ => {}
             }
         }
     }
@@ -2073,9 +2092,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE,
-    // MiniCPM5-MoE, Qwen3.5-MoE, Qwen4 and ZAYA are explicit.
+    // Most MoE models are rejected. AFMoE, Agnes-MoE, Gemma4, Inkling,
+    // LFM2-MoE, MiniCPM5-MoE, Qwen3.5-MoE, Qwen4 and ZAYA are explicit.
     if has_moe(cfg)
+        && !is_agnes_moe_config(cfg)
         && !is_qwen4_config(cfg)
         && !is_qwen35_moe_config(cfg)
         && !crate::mistral5::is_mistral5_config(cfg)
@@ -2129,6 +2149,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     if has_arch("minicpm5") {
         // Covers `minicpm5_moe` and both spellings of the HF class name.
         return Ok(minicpm5_moe_spec());
+    }
+    if is_agnes_moe_config(cfg) {
+        return Ok(agnes_moe_spec());
     }
     if is_qwen4_config(cfg) {
         return Ok(qwen4_moe_spec());
