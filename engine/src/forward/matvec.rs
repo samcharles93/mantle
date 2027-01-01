@@ -88,7 +88,8 @@ pub(crate) fn matvec(
             if layout.family == Family::Q && layout.bits == 8 {
                 let qx = prepare_quant_vec(name, cols, bpr, x, quant_q16, quant_scales)?;
                 let (data, scales) = raw_q8_slices(name, mat.raw(), &layout)?;
-                parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
+                let w = Q8Weights { q: data, scales };
+                parallel::quant_matvec_raw_q8(dst, &w, bpr, &qx, cols);
                 Ok(())
             } else if decodes_in_matvec(mat.dtype) {
                 let decoded = raw_decoded_weights(name, mat)?;
@@ -531,7 +532,6 @@ fn matvec_group_raw_q8<const N: usize>(
     {
         return Ok(false);
     }
-    let mut qs = Vec::with_capacity(N);
     let mut ws = Vec::with_capacity(N);
     for w in weight {
         let mat = w.mat();
@@ -543,15 +543,13 @@ fn matvec_group_raw_q8<const N: usize>(
             ));
         }
         let (data, scales) = raw_q8_slices(w.name(), mat.raw(), &layout)?;
-        qs.push(data);
-        ws.push(WScales::F16(scales));
+        ws.push(Q8Weights { q: data, scales });
     }
-    let q: [&[i8]; N] = qs.try_into().expect("N elements");
-    let scales: [WScales<'_>; N] = ws.try_into().expect("N elements");
+    let weights: [Q8Weights<'_>; N] = ws.try_into().expect("N elements");
     let qx = prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
     crate::taps::record_group(weight, x);
     let slices = take_dst(dst);
-    parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
+    parallel::quant_matvec_raw_q8_group(slices, weights, bpr, &qx, cols);
     Ok(true)
 }
 

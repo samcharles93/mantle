@@ -9,7 +9,9 @@
 //! per second, so spawning scoped threads per call would dominate the runtime.
 
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use crate::quant::{BLOCK, DecodedWeights, Nq4PlanesRef, QuantVec, WScales, fill_nq4_planes};
+use crate::quant::{
+    BLOCK, DecodedWeights, Nq4PlanesRef, Q8Weights, QuantVec, WScales, fill_nq4_planes,
+};
 use crate::{bf16, cpu, quant};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -167,6 +169,25 @@ pub fn quant_matvec(
     });
 }
 
+/// On-disk `q8` matvec split across the row range.
+pub fn quant_matvec_raw_q8(
+    dst: &mut [f32],
+    w: &Q8Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
+        quant::matvec_raw_q8(
+            out,
+            &w.slice_rows(r0, blocks_per_row),
+            blocks_per_row,
+            x,
+            cols,
+        );
+    });
+}
+
 /// Builds `nq4`/`aq4` activation byte planes inside thread-local scratch so
 /// decode matvecs avoid per-call heap allocations while staying safe under
 /// nested Rayon work-stealing.
@@ -312,6 +333,24 @@ pub fn quant_matvec_group<const N: usize>(
                 cols,
             );
         },
+    );
+}
+
+/// [`quant_matvec_raw_q8`] over `N` matrices that share one quantized
+/// activation, with one pool dispatch.
+pub fn quant_matvec_raw_q8_group<const N: usize>(
+    dst: [&mut [f32]; N],
+    w: [Q8Weights<'_>; N],
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    quant_matvec_group_with(
+        dst,
+        blocks_per_row,
+        cols,
+        |idx, r0| w[idx].slice_rows(r0, blocks_per_row),
+        |sub, out| quant::matvec_raw_q8(out, &sub, blocks_per_row, x, cols),
     );
 }
 
