@@ -471,6 +471,7 @@ fn run_turn_with_budgets(
     mut confirm: impl FnMut(&str) -> ConfirmOutcome,
 ) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
     let turn_started = Instant::now();
+    let deadline = budgets.max_duration.map(|limit| turn_started + limit);
 
     if !agent.enabled() {
         let rendered = crate::render_conversation(loaded, messages, cli)?;
@@ -527,9 +528,8 @@ fn run_turn_with_budgets(
 
     loop {
         let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
-        if tool_rounds > 0
-            && let Some(limit) = budgets.max_duration
-            && turn_started.elapsed() >= limit
+        if let Some(limit) = budgets.max_duration
+            && deadline.is_some_and(|dl| Instant::now() >= dl)
         {
             return stop_for_budget(
                 messages,
@@ -590,22 +590,50 @@ fn run_turn_with_budgets(
             .with_stats(stats_mode)
             .with_tool_filter(true);
         // Pass `media` on every round so multimodal embeddings survive re-prefill.
-        let outcome = turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
+        let outcome = turn::stream_turn_with_deadline(
+            loaded,
+            &rendered,
+            media,
+            cli,
+            steps,
+            &mut output,
+            cancel,
+            deadline,
+        )?;
         let mut summary = merge_summary(total.take(), outcome.summary);
 
-        if outcome.stopped == Stop::Cancelled {
+        if matches!(outcome.stopped, Stop::Cancelled | Stop::TimeBudget) {
+            let suppressed = output.had_tool_suppression();
             output.clear_suppressed();
             if output.has_answered() {
                 println!();
             }
-            summary.stop = "cancelled";
+            let (stop_reason, fallback_msg) = if outcome.stopped == Stop::TimeBudget {
+                if let Some(limit) = budgets.max_duration {
+                    style::warning(&format!(
+                        "reached --max-agent-secs ({}s); stopping tool loop",
+                        limit.as_secs()
+                    ));
+                }
+                ("time_budget", "(stopped: time budget reached)")
+            } else {
+                ("cancelled", "(cancelled)")
+            };
+            summary.stop = stop_reason;
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
-            let answer = output.unframed(outcome.raw_answer);
+            let answer = if suppressed {
+                output
+                    .unframed(strip_suppressed_tool_markup(&outcome.raw_answer))
+                    .trim_end()
+                    .to_string()
+            } else {
+                output.unframed(outcome.raw_answer)
+            };
             if !answer.trim().is_empty() {
                 messages.push(assistant_message(answer));
             } else if messages.last().is_some_and(|m| m.role == "tool") {
-                messages.push(assistant_message("(cancelled)"));
+                messages.push(assistant_message(fallback_msg));
             }
             return Ok(AgentOutcome {
                 stop_reason: summary.stop,
@@ -691,6 +719,31 @@ fn run_turn_with_budgets(
         if output.has_answered() {
             println!();
         }
+        output.clear_suppressed();
+
+        if let Some(limit) = budgets.max_duration
+            && deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            let clean_prose = output.unframed(parsed.text);
+            let clean_prose = clean_prose.trim();
+            if !clean_prose.is_empty() {
+                messages.push(assistant_message(clean_prose));
+            }
+            return stop_for_budget(
+                messages,
+                Some(summary),
+                turn_started,
+                stats_mode,
+                &loaded.name,
+                seed,
+                "time_budget",
+                "(stopped: time budget reached)",
+                &format!(
+                    "reached --max-agent-secs ({}s); stopping tool loop",
+                    limit.as_secs()
+                ),
+            );
+        }
 
         let fp = canonical_round_fingerprint(&parsed.calls);
         if last_fingerprint.as_deref() == Some(fp.as_str()) {
@@ -712,6 +765,8 @@ fn run_turn_with_budgets(
                 seed,
                 stats_mode,
                 cancel,
+                deadline,
+                budgets.max_duration,
                 &mut warned,
                 turn_started,
                 Some(summary),
@@ -942,6 +997,8 @@ fn run_turn_with_budgets(
                 seed,
                 stats_mode,
                 cancel,
+                deadline,
+                budgets.max_duration,
                 &mut warned,
                 turn_started,
                 total.take(),
@@ -995,6 +1052,15 @@ fn stop_for_budget(
     })
 }
 
+/// Returns only the prose outside suppressed tool-call blocks, including any
+/// incomplete tool-call markup truncated by cancellation or a time budget.
+fn strip_suppressed_tool_markup(raw: &str) -> String {
+    let mut filter = mantle_app::tools::parse::ToolStreamFilter::new();
+    let mut prose = filter.push(raw);
+    prose.push_str(&filter.flush());
+    prose
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_with_wrap_up(
     loaded: &mut Loaded,
@@ -1004,6 +1070,8 @@ fn finish_with_wrap_up(
     seed: i64,
     stats_mode: Stats,
     cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    max_duration: Option<Duration>,
     warned: &mut bool,
     turn_started: Instant,
     prev_summary: Option<RunSummary>,
@@ -1011,6 +1079,24 @@ fn finish_with_wrap_up(
     stop_reason: &'static str,
     fallback_msg: &str,
 ) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
+    if let Some(limit) = max_duration
+        && deadline.is_some_and(|dl| Instant::now() >= dl)
+    {
+        return stop_for_budget(
+            messages,
+            prev_summary,
+            turn_started,
+            stats_mode,
+            &loaded.name,
+            seed,
+            "time_budget",
+            "(stopped: time budget reached)",
+            &format!(
+                "reached --max-agent-secs ({}s); stopping wrap-up",
+                limit.as_secs()
+            ),
+        );
+    }
     let used_gen_tokens = prev_summary.as_ref().map_or(0, |s| s.gen_tokens);
     let steps = steps_for_round(cli.steps, used_gen_tokens);
     let rendered = with_tool_guidance(messages, guidance, |messages| {
@@ -1022,13 +1108,30 @@ fn finish_with_wrap_up(
     let mut output = Output::detect()
         .with_framing(&rendered.display.framing)
         .with_stats(stats_mode);
-    let outcome = turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
+    let outcome = turn::stream_turn_with_deadline(
+        loaded,
+        &rendered,
+        media,
+        cli,
+        steps,
+        &mut output,
+        cancel,
+        deadline,
+    )?;
     let answer = output.unframed(outcome.raw_answer);
     let mut final_summary = merge_summary(prev_summary, outcome.summary);
-    let final_stop = if outcome.stopped == Stop::Cancelled {
-        "cancelled"
-    } else {
-        stop_reason
+    let final_stop = match outcome.stopped {
+        Stop::Cancelled => "cancelled",
+        Stop::TimeBudget => {
+            if let Some(limit) = max_duration {
+                style::warning(&format!(
+                    "reached --max-agent-secs ({}s); stopping wrap-up",
+                    limit.as_secs()
+                ));
+            }
+            "time_budget"
+        }
+        _ => stop_reason,
     };
     final_summary.stop = final_stop;
     final_summary.total_secs = turn_started.elapsed().as_secs_f64();
@@ -1040,6 +1143,8 @@ fn finish_with_wrap_up(
         messages.push(assistant_message(answer));
     } else if outcome.stopped == Stop::Cancelled {
         messages.push(assistant_message("(cancelled)"));
+    } else if outcome.stopped == Stop::TimeBudget {
+        messages.push(assistant_message("(stopped: time budget reached)"));
     } else {
         messages.push(assistant_message(fallback_msg));
     }
@@ -3131,6 +3236,336 @@ for line in sys.stdin:
         handle_err.join().expect("server thread");
         assert_eq!(prompts, ["write fail.txt (2 bytes)"]);
         assert!(!dir.join("fail.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SlowChunkTurns {
+        turns: VecDeque<Vec<(String, Duration)>>,
+        emitted: Arc<AtomicUsize>,
+    }
+
+    impl Turns for SlowChunkTurns {
+        fn turn(
+            &mut self,
+            _prompt: &str,
+            _media: &MediaInput,
+            steps: i64,
+            cancel: &AtomicBool,
+            stream: &mut dyn FnMut(&str),
+        ) -> Result<Ran, String> {
+            let chunks = self
+                .turns
+                .pop_front()
+                .ok_or_else(|| "no more scripted slow turns".to_string())?;
+            let mut generated = String::new();
+            let mut count = 0usize;
+            let mut cancelled = false;
+            for (chunk, delay) in chunks {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                generated.push_str(&chunk);
+                stream(&chunk);
+                count += 1;
+                self.emitted.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            Ok(Ran {
+                result: TurnResult {
+                    generated_text: generated,
+                    tokens: vec![1; 5 + count],
+                    stats: GenStats {
+                        prompt_tokens: 5,
+                        tokens_generated: count,
+                        prompt_duration: Duration::from_millis(1),
+                        generation_duration: Duration::from_millis(5),
+                        cancelled,
+                        spec_rounds: 0,
+                        spec_drafted: 0,
+                        spec_accepted: 0,
+                    },
+                },
+                prompt_len: 5,
+                steps,
+                capped: false,
+            })
+        }
+
+        fn set_sampler(&mut self, _sampler: mantle_decoding::sampler::Sampler) {}
+        fn prefill_logits(&mut self, _tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+            Err("slow turns do not support prefill_logits".to_string())
+        }
+        fn reset(&mut self) {}
+        fn context_limit(&self) -> usize {
+            4096
+        }
+        fn prefill_fallback(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn mock_slow_loaded(turns: Vec<Vec<(String, Duration)>>) -> (Loaded, Arc<AtomicUsize>) {
+        let tok_json = br#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"<|im_end|>":1},"merges":[]},"added_tokens":[{"id":1,"content":"<|im_end|>","special":true}]}"#;
+        let tok_cfg = br#"{"eos_token":"<|im_end|>"}"#;
+        let tokenizer = Arc::new(Tokenizer::from_slices(tok_json, tok_cfg).expect("tokenizer"));
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let loaded = Loaded {
+            turns: Box::new(SlowChunkTurns {
+                turns: turns.into_iter().collect(),
+                emitted: Arc::clone(&emitted),
+            }),
+            profile: None,
+            tokenizer,
+            gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
+            tok_cfg: tok_cfg.to_vec(),
+            hf_cfg: Vec::new(),
+            arch: "qwen3".to_string(),
+            path: PathBuf::from("mock.mcf"),
+            name: "mock".to_string(),
+            backend: "cpu",
+            stop_tokens: Vec::new(),
+            specache: None,
+            residency: None,
+            d1: None,
+        };
+        (loaded, emitted)
+    }
+
+    #[test]
+    fn max_duration_stops_round_zero_mid_generation_with_time_budget() {
+        let dir = temp_workspace("round0-deadline");
+        let mut chunks = vec![
+            ("<tool_call>\n".to_string(), Duration::from_millis(20)),
+            ("{\"name\": \"ls\", ".to_string(), Duration::from_millis(20)),
+        ];
+        for _ in 0..18 {
+            chunks.push(("\"x\": 1, ".to_string(), Duration::from_millis(20)));
+        }
+        let total_chunks = chunks.len();
+        let (mut loaded, emitted) = mock_slow_loaded(vec![chunks]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Slow round 0", &MediaInput::default())];
+        let outcome = run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: Some(Duration::from_millis(70)),
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: false,
+            },
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("round 0 deadline");
+
+        assert_eq!(outcome.stop_reason, "time_budget");
+        assert_eq!(outcome.summary.stop, "time_budget");
+        assert!(
+            emitted.load(Ordering::SeqCst) < total_chunks,
+            "generation should stop mid-stream before all {total_chunks} chunks"
+        );
+        assert_eq!(
+            messages.len(),
+            1,
+            "mid-tool-call time_budget must not push raw <tool_call> markup: {messages:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_duration_stops_wrap_up_mid_generation_with_time_budget() {
+        let dir = temp_workspace("wrapup-deadline");
+        let round0 = vec![(
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>".to_string(),
+            Duration::ZERO,
+        )];
+        let wrap_up: Vec<(String, Duration)> = (0..20)
+            .map(|_| ("chunk ".to_string(), Duration::from_millis(20)))
+            .collect();
+        let total_chunks = 1 + wrap_up.len();
+        let (mut loaded, emitted) = mock_slow_loaded(vec![round0, wrap_up]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 1, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Slow wrap-up", &MediaInput::default())];
+        let outcome = run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: Some(Duration::from_millis(90)),
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: false,
+            },
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("wrap-up deadline");
+
+        assert_eq!(outcome.stop_reason, "time_budget");
+        assert_eq!(outcome.summary.stop, "time_budget");
+        assert!(
+            emitted.load(Ordering::SeqCst) < total_chunks,
+            "wrap-up should stop mid-stream before all {total_chunks} chunks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_cancelled_mid_tool_call_strips_raw_markup_from_messages() {
+        let dir = temp_workspace("cancel-hygiene");
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: cancelled mid-<tool_call> with no leading prose must push nothing.
+        let (mut loaded_raw, _) = mock_loaded_steps(vec![ScriptedStep {
+            reply: Ok("<tool_call>\n{\"name\": \"ls\", \"arguments\": ".into()),
+            tokens_generated: 4,
+            cancelled: true,
+            capped: false,
+        }]);
+        let mut msgs_raw = vec![crate::user_message("List", &MediaInput::default())];
+        let out_raw = run_turn_with_hooks(
+            &mut loaded_raw,
+            &mut msgs_raw,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("cancelled mid-tool-call");
+        assert_eq!(out_raw.stop_reason, "cancelled");
+        assert_eq!(
+            msgs_raw.len(),
+            1,
+            "raw <tool_call> markup must not be pushed to messages: {msgs_raw:?}"
+        );
+
+        // Case 2: cancelled mid-<tool_call> with leading prose keeps only prose.
+        let (mut loaded_prose, _) = mock_loaded_steps(vec![ScriptedStep {
+            reply: Ok(
+                "Checking the workspace now.\n<tool_call>\n{\"name\": \"ls\", \"arguments\": "
+                    .into(),
+            ),
+            tokens_generated: 8,
+            cancelled: true,
+            capped: false,
+        }]);
+        let mut msgs_prose = vec![crate::user_message("List", &MediaInput::default())];
+        let out_prose = run_turn_with_hooks(
+            &mut loaded_prose,
+            &mut msgs_prose,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("cancelled with prose");
+        assert_eq!(out_prose.stop_reason, "cancelled");
+        assert_eq!(msgs_prose.len(), 2);
+        assert_eq!(msgs_prose[1].text(), Some("Checking the workspace now."));
+
+        // Case 3: cancelled mid-<tool_call> after a tool result falls back to "(cancelled)".
+        let (mut loaded_after_tool, _) = mock_loaded_steps(vec![
+            ScriptedStep::ok("<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>"),
+            ScriptedStep {
+                reply: Ok("<tool_call>\n{\"name\": \"read\", \"arguments\": ".into()),
+                tokens_generated: 4,
+                cancelled: true,
+                capped: false,
+            },
+        ]);
+        let mut msgs_after_tool = vec![crate::user_message("Inspect", &MediaInput::default())];
+        let out_after_tool = run_turn_with_hooks(
+            &mut loaded_after_tool,
+            &mut msgs_after_tool,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("cancelled after tool");
+        assert_eq!(out_after_tool.stop_reason, "cancelled");
+        assert_eq!(
+            msgs_after_tool.last().and_then(|m| m.text()),
+            Some("(cancelled)")
+        );
+        assert!(
+            msgs_after_tool
+                .iter()
+                .all(|m| !m.text().unwrap_or_default().contains("<tool_call>")),
+            "no message should contain raw <tool_call> markup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_cancel_takes_precedence_over_active_deadline() {
+        let dir = temp_workspace("cancel-vs-deadline");
+        let chunks: Vec<(String, Duration)> = (0..20)
+            .map(|_| ("token ".to_string(), Duration::from_millis(20)))
+            .collect();
+        let (mut loaded, _) = mock_slow_loaded(vec![chunks]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let mut messages = vec![crate::user_message("Cancel me", &MediaInput::default())];
+        let outcome = run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: Some(Duration::from_secs(30)),
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: false,
+            },
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("external cancel with active deadline");
+        trigger.join().expect("trigger thread");
+        assert_eq!(outcome.stop_reason, "cancelled");
+        assert_eq!(outcome.summary.stop, "cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

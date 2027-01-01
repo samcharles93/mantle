@@ -172,6 +172,8 @@ pub(crate) enum Stop {
     Context,
     /// Ctrl-C.
     Cancelled,
+    /// `--max-agent-secs` ran out.
+    TimeBudget,
 }
 
 impl Stop {
@@ -181,6 +183,7 @@ impl Stop {
             Stop::Length => "length",
             Stop::Context => "context",
             Stop::Cancelled => "cancelled",
+            Stop::TimeBudget => "time_budget",
         }
     }
 
@@ -1361,6 +1364,18 @@ pub(crate) fn prompt_starts_inside_thinking(prompt: &str, tags: &ThinkTags) -> b
         && prompt[prompt.len() - open.len()..].eq_ignore_ascii_case(open)
 }
 
+/// Signals a scoped deadline watcher to exit as soon as generation ends.
+struct ScopeSignal<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for ScopeSignal<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
 /// Runs one turn and streams it through `output`: thinking dim on stderr,
 /// the answer on stdout.
 pub(crate) fn stream_turn(
@@ -1372,23 +1387,134 @@ pub(crate) fn stream_turn(
     output: &mut Output<'_>,
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
+    stream_turn_with_deadline(loaded, rendered, media, cli, steps, output, cancel, None)
+}
+
+/// Runs one turn like [`stream_turn`], cancelling generation early if
+/// `deadline` expires before the reply completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_turn_with_deadline(
+    loaded: &mut Loaded,
+    rendered: &RenderedPrompt,
+    media: &MediaInput,
+    cli: &RunArgs,
+    steps: i64,
+    output: &mut Output<'_>,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<Outcome, String> {
     let started = Instant::now();
+    if let Some(dl) = deadline
+        && Instant::now() >= dl
+    {
+        let stopped = if cancel.load(Ordering::SeqCst) {
+            Stop::Cancelled
+        } else {
+            Stop::TimeBudget
+        };
+        return Ok(Outcome {
+            raw_answer: String::new(),
+            reasoning: String::new(),
+            stopped,
+            summary: RunSummary {
+                gen_tps: 0.0,
+                gen_tokens: 0,
+                gen_secs: 0.0,
+                prompt_tps: 0.0,
+                prompt_tokens: 0,
+                prompt_secs: 0.0,
+                total_secs: started.elapsed().as_secs_f64(),
+                context: 0,
+                thought_tokens: 0,
+                context_limit: loaded.turns.context_limit(),
+                stop: stopped.label(),
+                spec_rounds: 0,
+                spec_drafted: 0,
+                spec_accepted: 0,
+            },
+        });
+    }
     if loaded.turns.batches_reasoning_output() {
         output.note_generation_start(started);
     }
+    let round_cancel = AtomicBool::new(cancel.load(Ordering::SeqCst));
+    let deadline_hit = AtomicBool::new(false);
+    let active_cancel: &AtomicBool = if deadline.is_some() {
+        &round_cancel
+    } else {
+        cancel
+    };
     let mut run = |stream: &mut dyn FnMut(&str)| {
-        loaded.turns.turn_with_input(
-            &rendered.text,
-            media,
-            steps,
-            cancel,
-            &mut |ids| {
-                if cli.show_tokens {
-                    style::input_tokens(ids);
+        let check_deadline = || {
+            if let Some(dl) = deadline {
+                if cancel.load(Ordering::SeqCst) {
+                    round_cancel.store(true, Ordering::SeqCst);
+                } else if Instant::now() >= dl {
+                    deadline_hit.store(true, Ordering::SeqCst);
+                    round_cancel.store(true, Ordering::SeqCst);
                 }
-            },
-            stream,
-        )
+            }
+        };
+        let mut wrapped_stream = |text: &str| {
+            stream(text);
+            check_deadline();
+        };
+        if let Some(dl) = deadline {
+            let done = (Mutex::new(false), Condvar::new());
+            std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new()
+                    .name("turn-deadline".into())
+                    .spawn_scoped(scope, || {
+                        let (lock, cvar) = &done;
+                        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*finished {
+                            if cancel.load(Ordering::SeqCst) {
+                                round_cancel.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let now = Instant::now();
+                            if now >= dl {
+                                deadline_hit.store(true, Ordering::SeqCst);
+                                round_cancel.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let wait = dl
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(50));
+                            let (guard, _) = cvar
+                                .wait_timeout(finished, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            finished = guard;
+                        }
+                    });
+                let _signal = ScopeSignal(&done);
+                loaded.turns.turn_with_input(
+                    &rendered.text,
+                    media,
+                    steps,
+                    active_cancel,
+                    &mut |ids| {
+                        if cli.show_tokens {
+                            style::input_tokens(ids);
+                        }
+                    },
+                    &mut wrapped_stream,
+                )
+            })
+        } else {
+            loaded.turns.turn_with_input(
+                &rendered.text,
+                media,
+                steps,
+                active_cancel,
+                &mut |ids| {
+                    if cli.show_tokens {
+                        style::input_tokens(ids);
+                    }
+                },
+                &mut wrapped_stream,
+            )
+        }
     };
     let mut answer = String::new();
     let mut reasoning_text = String::new();
@@ -1436,7 +1562,14 @@ pub(crate) fn stream_turn(
     };
     output.finish_content();
     output.end_thinking();
-    let stopped = Stop::of(&ran.result.stats, ran.steps, ran.capped);
+    let stopped = match Stop::of(&ran.result.stats, ran.steps, ran.capped) {
+        Stop::Cancelled
+            if !cancel.load(Ordering::SeqCst) && deadline_hit.load(Ordering::SeqCst) =>
+        {
+            Stop::TimeBudget
+        }
+        other => other,
+    };
     if ended_inside_thinking
         && answer.trim().is_empty()
         && !reasoning_text.trim().is_empty()
@@ -1613,6 +1746,7 @@ pub(crate) mod tests {
         assert_eq!(Stop::of(&stats(10, false), 10, true), Stop::Context);
         assert_eq!(Stop::of(&stats(4, true), 10, true), Stop::Cancelled);
         assert_eq!(Stop::of(&stats(4, false), -1, false), Stop::Eos);
+        assert_eq!(Stop::TimeBudget.label(), "time_budget");
     }
 
     #[test]

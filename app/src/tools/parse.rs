@@ -1359,13 +1359,18 @@ fn positional_arg_key(tool_name: &str) -> &'static str {
 }
 
 /// Streaming filter that passes normal assistant prose straight through while
-/// suppressing raw tool-call markup from stdout. Suppressed text is buffered so
+/// suppressing raw tool-call markup from stdout. Opening markers are held
+/// briefly until valid tool-call syntax is confirmed, and suppression ends
+/// cleanly once the matching closing sequence arrives so trailing prose or
+/// subsequent tool calls stream normally. Suppressed text is buffered so
 /// callers can still print it if post-turn parsing finds no actual tool calls.
 /// Triple-backtick Markdown fenced code blocks at line starts are tracked so
 /// tool-call examples inside fences stream through untouched.
 pub struct ToolStreamFilter {
     pending: String,
-    suppressed: bool,
+    state: FilterState,
+    had_suppression: bool,
+    active_tool_name: Option<String>,
     suppressed_buf: String,
     /// True when the start of `self.pending` begins at a line start.
     at_line_start: bool,
@@ -1373,6 +1378,113 @@ pub struct ToolStreamFilter {
     /// Markdown fenced code block.
     in_fence: Option<usize>,
 }
+
+enum FilterState {
+    /// Normal prose streaming (possibly inside a Markdown fenced code block).
+    Prose,
+    /// Saw an opening marker outside a Markdown fence, holding text while
+    /// peeking ahead to confirm valid tool-call syntax.
+    PendingConfirm(PendingConfirm),
+    /// Confirmed inside an active tool-call block; buffering into
+    /// `suppressed_buf` until the matching closing sequence is seen.
+    Suppressed(ActiveBlock),
+}
+
+struct PendingConfirm {
+    marker: &'static str,
+    /// Byte length of any stripped header (such as Inkling's
+    /// `<|message_model|>NAME`) preceding `marker` inside `buf`.
+    prefix_len: usize,
+    buf: String,
+}
+
+struct ActiveBlock {
+    /// Byte offset inside `suppressed_buf` where the tool-call payload
+    /// immediately after the opening marker begins.
+    payload_start: usize,
+    /// Incremental scanner cursor inside `suppressed_buf`.
+    scan_pos: usize,
+    kind: BlockKind,
+}
+
+enum BlockKind {
+    Xml {
+        phase: XmlPhase,
+    },
+    Atem {
+        phase: AtemPhase,
+    },
+    Delimited {
+        close_tags: &'static [&'static str],
+        delims: &'static [&'static str],
+        allow_single_quote: bool,
+        string_mode: DelimStringMode,
+        name_style: DelimNameStyle,
+    },
+    Mistral {
+        mode: MistralCloseMode,
+        name_is_json: bool,
+    },
+}
+
+enum XmlPhase {
+    BetweenFunctions,
+    InFunction,
+    InParameter,
+    AfterParamClose,
+}
+
+enum AtemPhase {
+    Outer,
+    InParam,
+    AfterParamClose,
+}
+
+enum DelimStringMode {
+    None,
+    Quoted { quote: u8, escape: bool },
+    Delimited(&'static str),
+}
+
+enum DelimNameStyle {
+    Json,
+    Gemma,
+    Lfm,
+}
+
+enum MistralCloseMode {
+    ArgsHeader,
+    Balanced {
+        open: u8,
+        close: u8,
+        started: bool,
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+    },
+    JsonString {
+        started: bool,
+        escape: bool,
+    },
+    Unbounded,
+}
+
+enum ConfirmDecision {
+    NeedMore,
+    Reject,
+    Confirm {
+        kind: BlockKind,
+        initial_name: Option<String>,
+        extra_scan_offset: usize,
+    },
+}
+
+const GEMMA4_CLOSE_TAGS: &[&str] = &["<tool_call|>", "<|/tool_call>", "</tool_call>"];
+const GEMMA3_CLOSE_TAGS: &[&str] = &["<end_function_call>"];
+const GEMMA_STR_DELIMS: &[&str] = &["<|\"|>", "<escape>"];
+const XML_TOOL_CLOSE_TAGS: &[&str] = &["</tool_call>"];
+const INKLING_CLOSE_TAGS: &[&str] = &["<|end_message|>"];
+const LFM_CLOSE_TAGS: &[&str] = &["<|tool_call_end|>"];
 
 impl Default for ToolStreamFilter {
     fn default() -> Self {
@@ -1384,26 +1496,56 @@ impl ToolStreamFilter {
     pub fn new() -> Self {
         Self {
             pending: String::new(),
-            suppressed: false,
+            state: FilterState::Prose,
+            had_suppression: false,
+            active_tool_name: None,
             suppressed_buf: String::new(),
             at_line_start: true,
             in_fence: None,
         }
     }
 
-    /// True once a tool-call opening marker has been seen outside a fenced code
-    /// block in the stream.
+    /// True while actively inside a suppressed tool-call block.
     pub fn suppressed(&self) -> bool {
-        self.suppressed
+        matches!(self.state, FilterState::Suppressed(_))
     }
 
-    /// Takes and returns any text held back after suppression started.
+    /// True if any tool-call block was suppressed during this turn, even after
+    /// un-suppressing on a closing tag.
+    pub fn had_suppression(&self) -> bool {
+        self.had_suppression
+    }
+
+    /// Current number of bytes buffered in the suppressed tool-call buffer.
+    pub fn suppressed_bytes(&self) -> usize {
+        self.suppressed_buf.len()
+    }
+
+    /// Best-effort peeked tool name from the active suppressed block, or
+    /// `None` if not suppressed or the name has not been streamed yet.
+    pub fn active_tool_name(&self) -> Option<&str> {
+        if self.suppressed() {
+            self.active_tool_name.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Takes and returns any text held back across suppressed tool-call blocks.
     pub fn take_suppressed(&mut self) -> String {
+        if let FilterState::Suppressed(ref mut block) = self.state {
+            block.payload_start = 0;
+            block.scan_pos = 0;
+        }
         std::mem::take(&mut self.suppressed_buf)
     }
 
     /// Discards any held-back suppressed text without returning it.
     pub fn clear_suppressed(&mut self) {
+        if let FilterState::Suppressed(ref mut block) = self.state {
+            block.payload_start = 0;
+            block.scan_pos = 0;
+        }
         self.suppressed_buf.clear();
     }
 
@@ -1412,13 +1554,38 @@ impl ToolStreamFilter {
         if chunk.is_empty() {
             return String::new();
         }
-        if self.suppressed {
-            self.suppressed_buf.push_str(chunk);
-            return String::new();
+        match &mut self.state {
+            FilterState::Prose => self.pending.push_str(chunk),
+            FilterState::PendingConfirm(pc) => pc.buf.push_str(chunk),
+            FilterState::Suppressed(_) => self.suppressed_buf.push_str(chunk),
         }
-        self.pending.push_str(chunk);
-        let mut out = String::new();
 
+        let mut out = String::new();
+        loop {
+            match &mut self.state {
+                FilterState::Prose => {
+                    if !self.process_prose(&mut out) {
+                        break;
+                    }
+                }
+                FilterState::PendingConfirm(_) => {
+                    if !self.process_pending_confirm(&mut out) {
+                        break;
+                    }
+                }
+                FilterState::Suppressed(_) => {
+                    if !self.process_suppressed() {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Processes buffered prose in `self.pending`. Returns `true` if the state
+    /// transitioned to `PendingConfirm` and the outer loop should continue.
+    fn process_prose(&mut self, out: &mut String) -> bool {
         // Process every complete line first so fence open/close transitions
         // match `find_next_marker_outside_fences` exactly.
         while let Some(nl) = self.pending.find('\n') {
@@ -1443,8 +1610,8 @@ impl ToolStreamFilter {
                 continue;
             }
             if let Some((idx, marker)) = find_next_marker(line, 0) {
-                self.suppress_from(idx, marker, &mut out);
-                return out;
+                self.begin_confirm(idx, marker, out);
+                return true;
             }
             out.push_str(line);
             self.pending.drain(..line_end);
@@ -1452,27 +1619,27 @@ impl ToolStreamFilter {
         }
 
         if self.pending.is_empty() {
-            return out;
+            return false;
         }
 
         // Remaining partial line (contains no `\n`).
         if self.in_fence.is_some() {
             if self.at_line_start && could_be_closing_fence_line(&self.pending) {
-                return out;
+                return false;
             }
             out.push_str(&self.pending);
             self.pending.clear();
             self.at_line_start = false;
-            return out;
+            return false;
         }
 
         if self.at_line_start && could_be_opening_fence_line(&self.pending) {
-            return out;
+            return false;
         }
 
         if let Some((idx, marker)) = find_next_marker(&self.pending, 0) {
-            self.suppress_from(idx, marker, &mut out);
-            return out;
+            self.begin_confirm(idx, marker, out);
+            return true;
         }
 
         let hold =
@@ -1483,10 +1650,10 @@ impl ToolStreamFilter {
             self.pending.drain(..emit_len);
             self.at_line_start = false;
         }
-        out
+        false
     }
 
-    fn suppress_from(&mut self, idx: usize, marker: &str, out: &mut String) {
+    fn begin_confirm(&mut self, idx: usize, marker: &'static str, out: &mut String) {
         let mut emit_end = idx;
         if marker == INKLING_INVOKE_MARKER
             && let Some(header_idx) = self.pending[..idx].rfind(INKLING_MODEL_HEADER)
@@ -1496,20 +1663,896 @@ impl ToolStreamFilter {
                 emit_end = header_idx;
             }
         }
-        out.push_str(&self.pending[..emit_end]);
-        self.suppressed_buf.push_str(&self.pending[emit_end..]);
+        if emit_end > 0 {
+            out.push_str(&self.pending[..emit_end]);
+            self.at_line_start = self.pending[..emit_end].ends_with('\n');
+        }
+        let candidate = self.pending.split_off(emit_end);
         self.pending.clear();
-        self.suppressed = true;
+        self.state = FilterState::PendingConfirm(PendingConfirm {
+            marker,
+            prefix_len: idx - emit_end,
+            buf: candidate,
+        });
     }
 
-    /// Flushes any held-back tail at end of turn when no tool call started.
-    pub fn flush(&mut self) -> String {
-        if self.suppressed {
-            self.pending.clear();
-            return String::new();
+    /// Evaluates a candidate opening marker in `PendingConfirm`. Returns `true`
+    /// if the state transitioned and the outer loop should continue.
+    fn process_pending_confirm(&mut self, out: &mut String) -> bool {
+        let decision = {
+            let FilterState::PendingConfirm(ref pc) = self.state else {
+                return false;
+            };
+            let after_marker = &pc.buf[pc.prefix_len + pc.marker.len()..];
+            confirm_decision(pc.marker, after_marker)
+        };
+
+        match decision {
+            ConfirmDecision::NeedMore => false,
+            ConfirmDecision::Reject => {
+                let FilterState::PendingConfirm(mut pc) =
+                    std::mem::replace(&mut self.state, FilterState::Prose)
+                else {
+                    return false;
+                };
+                // Emit through the rejected opening marker so `Prose` never
+                // re-matches the same marker, then feed any remainder back into
+                // normal prose and fence processing.
+                let release_end = pc.prefix_len + pc.marker.len();
+                let remainder = pc.buf.split_off(release_end);
+                out.push_str(&pc.buf);
+                self.at_line_start = pc.buf.ends_with('\n');
+                self.pending = remainder;
+                true
+            }
+            ConfirmDecision::Confirm {
+                kind,
+                initial_name,
+                extra_scan_offset,
+            } => {
+                let FilterState::PendingConfirm(pc) =
+                    std::mem::replace(&mut self.state, FilterState::Prose)
+                else {
+                    return false;
+                };
+                let block_start = self.suppressed_buf.len();
+                let mut tool_name = initial_name;
+                if tool_name.is_none()
+                    && pc.marker == INKLING_INVOKE_MARKER
+                    && pc.prefix_len > INKLING_MODEL_HEADER.len()
+                {
+                    let header_name = &pc.buf[INKLING_MODEL_HEADER.len()..pc.prefix_len];
+                    if !header_name.is_empty() {
+                        tool_name = Some(header_name.to_string());
+                    }
+                }
+                self.suppressed_buf.push_str(&pc.buf);
+                let payload_start = block_start + pc.prefix_len + pc.marker.len();
+                self.had_suppression = true;
+                self.active_tool_name = tool_name;
+                self.state = FilterState::Suppressed(ActiveBlock {
+                    payload_start,
+                    scan_pos: payload_start + extra_scan_offset,
+                    kind,
+                });
+                true
+            }
         }
-        std::mem::take(&mut self.pending)
     }
+
+    /// Scans the active suppressed block for tool name extraction and its
+    /// matching closing sequence. Returns `true` if the block closed and the
+    /// outer loop should resume processing trailing prose.
+    fn process_suppressed(&mut self) -> bool {
+        let close_end = {
+            let FilterState::Suppressed(ref mut block) = self.state else {
+                return false;
+            };
+            scan_active_block(&self.suppressed_buf, block, &mut self.active_tool_name)
+        };
+
+        let Some(close_end) = close_end else {
+            return false;
+        };
+
+        let trailing = self.suppressed_buf.split_off(close_end);
+        self.state = FilterState::Prose;
+        self.active_tool_name = None;
+        self.at_line_start = self.suppressed_buf.ends_with('\n');
+        self.pending = trailing;
+        !self.pending.is_empty()
+    }
+
+    /// Flushes any held-back tail at end of turn when no confirmed tool call is
+    /// active. Unconfirmed candidate markers held in lookahead are released as
+    /// normal prose.
+    pub fn flush(&mut self) -> String {
+        match std::mem::replace(&mut self.state, FilterState::Prose) {
+            FilterState::Prose => std::mem::take(&mut self.pending),
+            FilterState::PendingConfirm(pc) => {
+                self.pending.clear();
+                pc.buf
+            }
+            FilterState::Suppressed(block) => {
+                self.state = FilterState::Suppressed(block);
+                self.pending.clear();
+                String::new()
+            }
+        }
+    }
+}
+
+fn confirm_decision(marker: &'static str, after_marker: &str) -> ConfirmDecision {
+    let trimmed = after_marker.trim_start();
+    if trimmed.is_empty() {
+        return ConfirmDecision::NeedMore;
+    }
+
+    match marker {
+        "<tool_call>" => confirm_tool_call(trimmed),
+        "<|tool_call>" => confirm_gemma(trimmed, GEMMA4_CLOSE_TAGS),
+        "<start_function_call>" => confirm_gemma(trimmed, GEMMA3_CLOSE_TAGS),
+        INKLING_INVOKE_MARKER => {
+            if trimmed.starts_with('{') {
+                ConfirmDecision::Confirm {
+                    kind: BlockKind::Delimited {
+                        close_tags: INKLING_CLOSE_TAGS,
+                        delims: &[],
+                        allow_single_quote: false,
+                        string_mode: DelimStringMode::None,
+                        name_style: DelimNameStyle::Json,
+                    },
+                    initial_name: None,
+                    extra_scan_offset: 0,
+                }
+            } else {
+                ConfirmDecision::Reject
+            }
+        }
+        "[TOOL_CALLS]" => confirm_mistral(after_marker, trimmed),
+        "<|tool_call_start|>" => confirm_lfm(trimmed),
+        ATEM_OPEN_MARKER => {
+            if trimmed.starts_with("<atem:invoke") {
+                ConfirmDecision::Confirm {
+                    kind: BlockKind::Atem {
+                        phase: AtemPhase::Outer,
+                    },
+                    initial_name: None,
+                    extra_scan_offset: 0,
+                }
+            } else if "<atem:invoke".starts_with(trimmed) {
+                ConfirmDecision::NeedMore
+            } else {
+                ConfirmDecision::Reject
+            }
+        }
+        _ => ConfirmDecision::Reject,
+    }
+}
+
+fn confirm_tool_call(trimmed: &str) -> ConfirmDecision {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return ConfirmDecision::Confirm {
+            kind: BlockKind::Delimited {
+                close_tags: XML_TOOL_CLOSE_TAGS,
+                delims: &[],
+                allow_single_quote: false,
+                string_mode: DelimStringMode::None,
+                name_style: DelimNameStyle::Json,
+            },
+            initial_name: None,
+            extra_scan_offset: 0,
+        };
+    }
+    if trimmed.starts_with('<') {
+        if let Some(after_fn) = trimmed.strip_prefix("<function") {
+            let after_ws = after_fn.trim_start_matches([' ', '\t']);
+            if after_ws.is_empty() {
+                return ConfirmDecision::NeedMore;
+            }
+            if after_ws.starts_with('=') {
+                return ConfirmDecision::Confirm {
+                    kind: BlockKind::Xml {
+                        phase: XmlPhase::BetweenFunctions,
+                    },
+                    initial_name: None,
+                    extra_scan_offset: 0,
+                };
+            }
+            return ConfirmDecision::Reject;
+        }
+        if "<function".starts_with(trimmed) {
+            return ConfirmDecision::NeedMore;
+        }
+        return ConfirmDecision::Reject;
+    }
+    if trimmed.starts_with('`') {
+        if trimmed.len() < 3 && "```".starts_with(trimmed) {
+            return ConfirmDecision::NeedMore;
+        }
+        let Some(after_ticks) = trimmed.strip_prefix("```") else {
+            return ConfirmDecision::Reject;
+        };
+        let lang_len = after_ticks
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        let after_lang = &after_ticks[lang_len..];
+        if after_lang.is_empty() {
+            return ConfirmDecision::NeedMore;
+        }
+        let after_ws = after_lang.trim_start();
+        if after_ws.len() == after_lang.len()
+            && !after_lang.starts_with('{')
+            && !after_lang.starts_with('[')
+        {
+            return ConfirmDecision::Reject;
+        }
+        if after_ws.is_empty() {
+            return ConfirmDecision::NeedMore;
+        }
+        if after_ws.starts_with('{') || after_ws.starts_with('[') {
+            return ConfirmDecision::Confirm {
+                kind: BlockKind::Delimited {
+                    close_tags: XML_TOOL_CLOSE_TAGS,
+                    delims: &[],
+                    allow_single_quote: false,
+                    string_mode: DelimStringMode::None,
+                    name_style: DelimNameStyle::Json,
+                },
+                initial_name: None,
+                extra_scan_offset: 0,
+            };
+        }
+        return ConfirmDecision::Reject;
+    }
+    ConfirmDecision::Reject
+}
+
+fn confirm_gemma(trimmed: &str, close_tags: &'static [&'static str]) -> ConfirmDecision {
+    let make_gemma = || ConfirmDecision::Confirm {
+        kind: BlockKind::Delimited {
+            close_tags,
+            delims: GEMMA_STR_DELIMS,
+            allow_single_quote: true,
+            string_mode: DelimStringMode::None,
+            name_style: DelimNameStyle::Gemma,
+        },
+        initial_name: None,
+        extra_scan_offset: 0,
+    };
+    if trimmed.starts_with("call:") {
+        return make_gemma();
+    }
+    if "call:".starts_with(trimmed) {
+        return ConfirmDecision::NeedMore;
+    }
+    let ident_len = leading_tool_ident_len(trimmed);
+    if ident_len == 0 || ident_len > INKLING_MAX_NAME_BYTES {
+        return ConfirmDecision::Reject;
+    }
+    let rest = trimmed[ident_len..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        ConfirmDecision::NeedMore
+    } else if rest.starts_with('{') {
+        make_gemma()
+    } else {
+        ConfirmDecision::Reject
+    }
+}
+
+fn confirm_mistral(after_marker: &str, trimmed: &str) -> ConfirmDecision {
+    if trimmed.starts_with('[') {
+        return ConfirmDecision::Confirm {
+            kind: BlockKind::Mistral {
+                mode: MistralCloseMode::Balanced {
+                    open: b'[',
+                    close: b']',
+                    started: false,
+                    depth: 0,
+                    in_string: false,
+                    escape: false,
+                },
+                name_is_json: true,
+            },
+            initial_name: None,
+            extra_scan_offset: 0,
+        };
+    }
+    if trimmed.starts_with('{') {
+        return ConfirmDecision::Confirm {
+            kind: BlockKind::Mistral {
+                mode: MistralCloseMode::Balanced {
+                    open: b'{',
+                    close: b'}',
+                    started: false,
+                    depth: 0,
+                    in_string: false,
+                    escape: false,
+                },
+                name_is_json: true,
+            },
+            initial_name: None,
+            extra_scan_offset: 0,
+        };
+    }
+    let ident_len = leading_tool_ident_len(trimmed);
+    if ident_len == 0 || ident_len > INKLING_MAX_NAME_BYTES {
+        return ConfirmDecision::Reject;
+    }
+    let after_ident = &trimmed[ident_len..];
+    let rest = after_ident.trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        return ConfirmDecision::NeedMore;
+    }
+    if rest.starts_with("[ARGS]") {
+        let ws_len = after_marker.len() - trimmed.len();
+        let gap_len = after_ident.len() - rest.len();
+        return ConfirmDecision::Confirm {
+            kind: BlockKind::Mistral {
+                mode: MistralCloseMode::ArgsHeader,
+                name_is_json: false,
+            },
+            initial_name: Some(trimmed[..ident_len].to_string()),
+            extra_scan_offset: ws_len + ident_len + gap_len + "[ARGS]".len(),
+        };
+    }
+    if "[ARGS]".starts_with(rest) {
+        ConfirmDecision::NeedMore
+    } else {
+        ConfirmDecision::Reject
+    }
+}
+
+fn confirm_lfm(trimmed: &str) -> ConfirmDecision {
+    let make_lfm = || ConfirmDecision::Confirm {
+        kind: BlockKind::Delimited {
+            close_tags: LFM_CLOSE_TAGS,
+            delims: &[],
+            allow_single_quote: true,
+            string_mode: DelimStringMode::None,
+            name_style: DelimNameStyle::Lfm,
+        },
+        initial_name: None,
+        extra_scan_offset: 0,
+    };
+    if trimmed.starts_with('[') {
+        return make_lfm();
+    }
+    let ident_len = leading_tool_ident_len(trimmed);
+    if ident_len == 0 || ident_len > INKLING_MAX_NAME_BYTES {
+        return ConfirmDecision::Reject;
+    }
+    let rest = trimmed[ident_len..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        ConfirmDecision::NeedMore
+    } else if rest.starts_with('(') {
+        make_lfm()
+    } else {
+        ConfirmDecision::Reject
+    }
+}
+
+fn leading_tool_ident_len(s: &str) -> usize {
+    s.bytes().take_while(|&b| is_inkling_name_byte(b)).count()
+}
+
+fn scan_active_block(
+    buf: &str,
+    block: &mut ActiveBlock,
+    active_tool_name: &mut Option<String>,
+) -> Option<usize> {
+    let payload_start = block.payload_start.min(buf.len());
+    match &mut block.kind {
+        BlockKind::Xml { phase } => {
+            scan_xml_block(buf, &mut block.scan_pos, phase, active_tool_name)
+        }
+        BlockKind::Atem { phase } => {
+            scan_atem_block(buf, &mut block.scan_pos, phase, active_tool_name)
+        }
+        BlockKind::Delimited {
+            close_tags,
+            delims,
+            allow_single_quote,
+            string_mode,
+            name_style,
+        } => {
+            if active_tool_name.is_none() {
+                let payload = &buf[payload_start..];
+                *active_tool_name = match name_style {
+                    DelimNameStyle::Json => peek_json_tool_name(payload),
+                    DelimNameStyle::Gemma => peek_prefixed_ident_before(payload, "call:", '{'),
+                    DelimNameStyle::Lfm => peek_prefixed_ident_before(payload, "[", '('),
+                };
+            }
+            scan_delimited_block(
+                buf,
+                &mut block.scan_pos,
+                close_tags,
+                delims,
+                *allow_single_quote,
+                string_mode,
+            )
+        }
+        BlockKind::Mistral { mode, name_is_json } => {
+            if *name_is_json && active_tool_name.is_none() {
+                *active_tool_name = peek_json_tool_name(&buf[payload_start..]);
+            }
+            scan_mistral_block(buf, &mut block.scan_pos, mode)
+        }
+    }
+}
+
+fn scan_xml_block(
+    buf: &str,
+    scan_pos: &mut usize,
+    phase: &mut XmlPhase,
+    active_tool_name: &mut Option<String>,
+) -> Option<usize> {
+    loop {
+        match phase {
+            XmlPhase::BetweenFunctions => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with("</tool_call>") {
+                    return Some(pos + "</tool_call>".len());
+                }
+                if let Some((name, after_open)) = parse_xml_open_tag(rest, "function") {
+                    let clean = name.split_whitespace().next().unwrap_or(&name);
+                    if !clean.is_empty() {
+                        *active_tool_name = Some(clean.to_string());
+                    }
+                    *scan_pos = buf.len() - after_open.len();
+                    *phase = XmlPhase::InFunction;
+                    continue;
+                }
+                if "</tool_call>".starts_with(rest) || is_incomplete_xml_open_tag(rest, "function")
+                {
+                    *scan_pos = pos;
+                    return None;
+                }
+                *scan_pos = advance_past_stray_tag_text(buf, pos);
+            }
+            XmlPhase::InFunction => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with("</function>") {
+                    *scan_pos = pos + "</function>".len();
+                    *phase = XmlPhase::BetweenFunctions;
+                    continue;
+                }
+                if rest.starts_with("</tool_call>") {
+                    return Some(pos + "</tool_call>".len());
+                }
+                if let Some((_, after_open)) = parse_xml_open_tag(rest, "parameter") {
+                    *scan_pos = buf.len() - after_open.len();
+                    *phase = XmlPhase::InParameter;
+                    continue;
+                }
+                if "</function>".starts_with(rest)
+                    || "</tool_call>".starts_with(rest)
+                    || is_incomplete_xml_open_tag(rest, "parameter")
+                {
+                    *scan_pos = pos;
+                    return None;
+                }
+                *scan_pos = advance_past_stray_tag_text(buf, pos);
+            }
+            XmlPhase::InParameter => {
+                const CLOSE: &str = "</parameter>";
+                if let Some(rel) = buf[*scan_pos..].find(CLOSE) {
+                    *scan_pos += rel + CLOSE.len();
+                    *phase = XmlPhase::AfterParamClose;
+                    continue;
+                }
+                let hold = trailing_prefix_of(&buf[*scan_pos..], CLOSE);
+                *scan_pos = buf.len() - hold;
+                return None;
+            }
+            XmlPhase::AfterParamClose => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with("</function>") {
+                    *scan_pos = pos + "</function>".len();
+                    *phase = XmlPhase::BetweenFunctions;
+                    continue;
+                }
+                if rest.starts_with("</tool_call>") {
+                    return Some(pos + "</tool_call>".len());
+                }
+                if let Some((_, after_open)) = parse_xml_open_tag(rest, "parameter") {
+                    *scan_pos = buf.len() - after_open.len();
+                    *phase = XmlPhase::InParameter;
+                    continue;
+                }
+                if "</function>".starts_with(rest)
+                    || "</tool_call>".starts_with(rest)
+                    || is_incomplete_xml_open_tag(rest, "parameter")
+                {
+                    *scan_pos = pos;
+                    return None;
+                }
+                // The `</parameter>` we just passed was literal text inside the
+                // parameter value rather than its closing tag.
+                *scan_pos = pos;
+                *phase = XmlPhase::InParameter;
+            }
+        }
+    }
+}
+
+fn scan_atem_block(
+    buf: &str,
+    scan_pos: &mut usize,
+    phase: &mut AtemPhase,
+    active_tool_name: &mut Option<String>,
+) -> Option<usize> {
+    loop {
+        match phase {
+            AtemPhase::Outer => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with("</atem:function_calls>") {
+                    return Some(pos + "</atem:function_calls>".len());
+                }
+                if rest.starts_with("</atem:invoke>") {
+                    *scan_pos = pos + "</atem:invoke>".len();
+                    continue;
+                }
+                if let Some((name, after_open)) = parse_atem_named_open(rest, "atem:invoke") {
+                    *active_tool_name = Some(name);
+                    *scan_pos = buf.len() - after_open.len();
+                    continue;
+                }
+                if let Some((_, after_open)) = parse_atem_named_open(rest, "atem:parameter") {
+                    *scan_pos = buf.len() - after_open.len();
+                    *phase = AtemPhase::InParam;
+                    continue;
+                }
+                if "</atem:function_calls>".starts_with(rest)
+                    || "</atem:invoke>".starts_with(rest)
+                    || is_incomplete_atem_open_tag(rest, "atem:invoke")
+                    || is_incomplete_atem_open_tag(rest, "atem:parameter")
+                {
+                    *scan_pos = pos;
+                    return None;
+                }
+                *scan_pos = advance_past_stray_tag_text(buf, pos);
+            }
+            AtemPhase::InParam => {
+                const CLOSE: &str = "</atem:parameter>";
+                if let Some(rel) = buf[*scan_pos..].find(CLOSE) {
+                    *scan_pos += rel + CLOSE.len();
+                    *phase = AtemPhase::AfterParamClose;
+                    continue;
+                }
+                let hold = trailing_prefix_of(&buf[*scan_pos..], CLOSE);
+                *scan_pos = buf.len() - hold;
+                return None;
+            }
+            AtemPhase::AfterParamClose => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with("</atem:function_calls>") {
+                    return Some(pos + "</atem:function_calls>".len());
+                }
+                if rest.starts_with("</atem:invoke>") {
+                    *scan_pos = pos + "</atem:invoke>".len();
+                    *phase = AtemPhase::Outer;
+                    continue;
+                }
+                if let Some((_, after_open)) = parse_atem_named_open(rest, "atem:parameter") {
+                    *scan_pos = buf.len() - after_open.len();
+                    *phase = AtemPhase::InParam;
+                    continue;
+                }
+                if "</atem:function_calls>".starts_with(rest)
+                    || "</atem:invoke>".starts_with(rest)
+                    || is_incomplete_atem_open_tag(rest, "atem:parameter")
+                {
+                    *scan_pos = pos;
+                    return None;
+                }
+                *scan_pos = pos;
+                *phase = AtemPhase::InParam;
+            }
+        }
+    }
+}
+
+fn scan_delimited_block(
+    buf: &str,
+    scan_pos: &mut usize,
+    close_tags: &'static [&'static str],
+    delims: &'static [&'static str],
+    allow_single_quote: bool,
+    string_mode: &mut DelimStringMode,
+) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    let mut pos = *scan_pos;
+    while pos < bytes.len() {
+        match string_mode {
+            DelimStringMode::Quoted { quote, escape } => {
+                let b = bytes[pos];
+                if *escape {
+                    *escape = false;
+                } else if b == b'\\' {
+                    *escape = true;
+                } else if b == *quote {
+                    *string_mode = DelimStringMode::None;
+                }
+                pos += 1;
+            }
+            DelimStringMode::Delimited(delim) => {
+                if let Some(rel) = buf[pos..].find(*delim) {
+                    pos += rel + delim.len();
+                    *string_mode = DelimStringMode::None;
+                } else {
+                    let hold = trailing_prefix_of(&buf[pos..], delim);
+                    *scan_pos = buf.len() - hold;
+                    return None;
+                }
+            }
+            DelimStringMode::None => {
+                let b = bytes[pos];
+                if b == b'"' || (allow_single_quote && b == b'\'') {
+                    *string_mode = DelimStringMode::Quoted {
+                        quote: b,
+                        escape: false,
+                    };
+                    pos += 1;
+                    continue;
+                }
+                if b == b'<' {
+                    let rest = &buf[pos..];
+                    for &tag in close_tags {
+                        if rest.starts_with(tag) {
+                            return Some(pos + tag.len());
+                        }
+                    }
+                    let mut entered_delim = false;
+                    for &delim in delims {
+                        if rest.starts_with(delim) {
+                            pos += delim.len();
+                            *string_mode = DelimStringMode::Delimited(delim);
+                            entered_delim = true;
+                            break;
+                        }
+                    }
+                    if entered_delim {
+                        continue;
+                    }
+                    if close_tags.iter().any(|tag| tag.starts_with(rest))
+                        || delims.iter().any(|delim| delim.starts_with(rest))
+                    {
+                        *scan_pos = pos;
+                        return None;
+                    }
+                }
+                pos += 1;
+            }
+        }
+    }
+    *scan_pos = pos;
+    None
+}
+
+fn scan_mistral_block(
+    buf: &str,
+    scan_pos: &mut usize,
+    mode: &mut MistralCloseMode,
+) -> Option<usize> {
+    loop {
+        match mode {
+            MistralCloseMode::ArgsHeader => {
+                let pos = skip_ws_from(buf, *scan_pos);
+                if pos == buf.len() {
+                    *scan_pos = pos;
+                    return None;
+                }
+                let rest = &buf[pos..];
+                if rest.starts_with('{') {
+                    *scan_pos = pos;
+                    *mode = MistralCloseMode::Balanced {
+                        open: b'{',
+                        close: b'}',
+                        started: false,
+                        depth: 0,
+                        in_string: false,
+                        escape: false,
+                    };
+                    continue;
+                }
+                if rest.starts_with('"') {
+                    *scan_pos = pos;
+                    *mode = MistralCloseMode::JsonString {
+                        started: false,
+                        escape: false,
+                    };
+                    continue;
+                }
+                if rest.starts_with("null") {
+                    return Some(pos + "null".len());
+                }
+                if "null".starts_with(rest) {
+                    *scan_pos = pos;
+                    return None;
+                }
+                *scan_pos = buf.len();
+                *mode = MistralCloseMode::Unbounded;
+                return None;
+            }
+            MistralCloseMode::Balanced {
+                open,
+                close,
+                started,
+                depth,
+                in_string,
+                escape,
+            } => {
+                let bytes = buf.as_bytes();
+                let mut pos = *scan_pos;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if *in_string {
+                        if *escape {
+                            *escape = false;
+                        } else if b == b'\\' {
+                            *escape = true;
+                        } else if b == b'"' {
+                            *in_string = false;
+                        }
+                    } else if b == b'"' {
+                        *in_string = true;
+                    } else if b == *open {
+                        *started = true;
+                        *depth += 1;
+                    } else if b == *close {
+                        *depth = depth.saturating_sub(1);
+                        if *started && *depth == 0 {
+                            return Some(pos + 1);
+                        }
+                    }
+                    pos += 1;
+                }
+                *scan_pos = pos;
+                return None;
+            }
+            MistralCloseMode::JsonString { started, escape } => {
+                let bytes = buf.as_bytes();
+                let mut pos = *scan_pos;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if !*started {
+                        if b == b'"' {
+                            *started = true;
+                        }
+                    } else if *escape {
+                        *escape = false;
+                    } else if b == b'\\' {
+                        *escape = true;
+                    } else if b == b'"' {
+                        return Some(pos + 1);
+                    }
+                    pos += 1;
+                }
+                *scan_pos = pos;
+                return None;
+            }
+            MistralCloseMode::Unbounded => {
+                *scan_pos = buf.len();
+                return None;
+            }
+        }
+    }
+}
+
+fn is_incomplete_xml_open_tag(rest: &str, tag: &str) -> bool {
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    if after_lt.is_empty() || tag.starts_with(after_lt) {
+        return true;
+    }
+    let Some(after_tag) = after_lt.strip_prefix(tag) else {
+        return false;
+    };
+    let trimmed = after_tag.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(after_eq) = trimmed.strip_prefix('=') else {
+        return false;
+    };
+    !after_eq.contains('>') && after_eq.len() < 128 && !after_eq.contains('\n')
+}
+
+fn is_incomplete_atem_open_tag(rest: &str, tag: &str) -> bool {
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    if after_lt.is_empty() || tag.starts_with(after_lt) {
+        return true;
+    }
+    let Some(after_tag) = after_lt.strip_prefix(tag) else {
+        return false;
+    };
+    (after_tag.is_empty() || after_tag.starts_with(char::is_whitespace))
+        && !after_tag.contains('>')
+        && after_tag.len() < 128
+}
+
+fn advance_past_stray_tag_text(buf: &str, pos: usize) -> usize {
+    let rest = &buf[pos..];
+    let step = rest.chars().next().map_or(1, char::len_utf8);
+    let next_lt = rest[step..].find('<').map_or(rest.len(), |r| step + r);
+    pos + next_lt
+}
+
+fn peek_json_tool_name(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (key, consumed) = extract_json_string(&s[i..])?;
+        i += consumed;
+        if key != "name" {
+            continue;
+        }
+        let after_key = skip_ws_from(s, i);
+        if !s[after_key..].starts_with(':') {
+            continue;
+        }
+        let val_start = skip_ws_from(s, after_key + 1);
+        if !s[val_start..].starts_with('"') {
+            continue;
+        }
+        let (val, _) = extract_json_string(&s[val_start..])?;
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn peek_prefixed_ident_before(s: &str, optional_prefix: &str, open: char) -> Option<String> {
+    let trimmed = s.trim_start();
+    let rest = trimmed
+        .strip_prefix(optional_prefix)
+        .unwrap_or(trimmed)
+        .trim_start();
+    let name_len = leading_tool_ident_len(rest);
+    if name_len == 0 {
+        return None;
+    }
+    rest[name_len..]
+        .trim_start()
+        .starts_with(open)
+        .then(|| rest[..name_len].to_string())
 }
 
 fn could_be_opening_fence_line(partial_line: &str) -> bool {
@@ -1988,21 +3031,31 @@ mod tests {
     fn stream_filter_emits_prose_and_hides_tool_markup() {
         let mut filter = ToolStreamFilter::new();
         let mut shown = String::new();
-        for chunk in [
-            "Checking ",
-            "now.\n<tool",
-            "_call>\n{",
-            "\"name\":\"ls\"}</tool_call>",
-        ] {
-            shown.push_str(&filter.push(chunk));
-        }
+        shown.push_str(&filter.push("Checking "));
+        shown.push_str(&filter.push("now.\n<tool"));
+        assert!(!filter.suppressed());
+        shown.push_str(&filter.push("_call>\n{"));
+        assert!(filter.suppressed());
+        assert!(filter.had_suppression());
+        assert_eq!(filter.active_tool_name(), None);
+        shown.push_str(&filter.push("\"name\":\"ls\"}"));
+        assert!(filter.suppressed());
+        assert_eq!(filter.active_tool_name(), Some("ls"));
+        shown.push_str(&filter.push("</tool_call>"));
         shown.push_str(&filter.flush());
         assert_eq!(shown, "Checking now.\n");
-        assert!(filter.suppressed());
+        assert!(!filter.suppressed());
+        assert!(filter.had_suppression());
+        assert_eq!(filter.active_tool_name(), None);
+        assert_eq!(
+            filter.suppressed_bytes(),
+            "<tool_call>\n{\"name\":\"ls\"}</tool_call>".len()
+        );
         assert_eq!(
             filter.take_suppressed(),
             "<tool_call>\n{\"name\":\"ls\"}</tool_call>"
         );
+        assert_eq!(filter.suppressed_bytes(), 0);
         assert_eq!(filter.take_suppressed(), "");
 
         let mut plain = ToolStreamFilter::new();
@@ -2013,6 +3066,7 @@ mod tests {
         out.push_str(&plain.flush());
         assert_eq!(out, "a < b and [not a call]");
         assert!(!plain.suppressed());
+        assert!(!plain.had_suppression());
     }
 
     #[test]
@@ -2025,13 +3079,17 @@ mod tests {
             "model|>",
             "read",
             "<|content_invoke_",
-            "tool_json|>{\"name\":\"read\"}<|end_message|>",
+            "tool_json|>{\"name\":\"read\"}",
         ] {
             shown.push_str(&invoke.push(chunk));
         }
+        assert!(invoke.suppressed());
+        assert_eq!(invoke.active_tool_name(), Some("read"));
+        shown.push_str(&invoke.push("<|end_message|>"));
         shown.push_str(&invoke.flush());
         assert_eq!(shown, "Checking.");
-        assert!(invoke.suppressed());
+        assert!(!invoke.suppressed());
+        assert!(invoke.had_suppression());
         assert!(
             invoke
                 .take_suppressed()
@@ -2040,7 +3098,11 @@ mod tests {
 
         let mut cleared = ToolStreamFilter::new();
         assert_eq!(cleared.push("ok<tool_call>{}"), "ok");
+        assert!(cleared.suppressed());
+        assert!(cleared.had_suppression());
         cleared.clear_suppressed();
+        assert!(cleared.had_suppression());
+        assert_eq!(cleared.suppressed_bytes(), 0);
         assert_eq!(cleared.take_suppressed(), "");
 
         let mut normal = ToolStreamFilter::new();
@@ -2050,6 +3112,7 @@ mod tests {
         }
         assert_eq!(out, "<|message_model|><|content_text|>Hello");
         assert!(!normal.suppressed());
+        assert!(!normal.had_suppression());
 
         let mut spaced = ToolStreamFilter::new();
         assert_eq!(spaced.push("<|message_model|>read"), "");
@@ -2085,6 +3148,99 @@ mod tests {
         for chunk_size in [1usize, 2, 3, 5, 11, 29] {
             let mut filter = ToolStreamFilter::new();
             let mut shown = String::new();
+            let mut saw_suppressed = false;
+            let bytes = full.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let end = (i + chunk_size).min(bytes.len());
+                shown.push_str(&filter.push(&full[i..end]));
+                if filter.suppressed() {
+                    saw_suppressed = true;
+                }
+                i = end;
+            }
+            shown.push_str(&filter.flush());
+            assert_eq!(
+                shown, example_prefix,
+                "fenced example truncated for chunk_size={chunk_size}"
+            );
+            assert!(
+                saw_suppressed || chunk_size >= real_call.len(),
+                "expected active suppression mid-stream for chunk_size={chunk_size}"
+            );
+            assert!(!filter.suppressed());
+            assert!(filter.had_suppression());
+            assert_eq!(filter.take_suppressed(), real_call);
+        }
+    }
+
+    #[test]
+    fn stream_filter_qwen35_xml_streams_tool_name_and_unsuppresses_for_trailing_prose() {
+        let call = concat!(
+            "<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=path>a.js</parameter>\n",
+            "<parameter=content>console.log('hi');</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let full = format!("Before.\n{call}\nDone writing a.js!");
+
+        for chunk_size in [1usize, 2, 3, 5, 7, 13, 37] {
+            let mut filter = ToolStreamFilter::new();
+            let mut shown = String::new();
+            let mut saw_write_name = false;
+            let mut saw_suppressed_bytes = false;
+            let bytes = full.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let end = (i + chunk_size).min(bytes.len());
+                shown.push_str(&filter.push(&full[i..end]));
+                if filter.suppressed() {
+                    if filter.active_tool_name() == Some("write") {
+                        saw_write_name = true;
+                    }
+                    if filter.suppressed_bytes() > 0 {
+                        saw_suppressed_bytes = true;
+                    }
+                }
+                i = end;
+            }
+            shown.push_str(&filter.flush());
+            assert_eq!(
+                shown, "Before.\n\nDone writing a.js!",
+                "chunk_size={chunk_size}"
+            );
+            assert!(
+                saw_write_name,
+                "missed tool name for chunk_size={chunk_size}"
+            );
+            assert!(
+                saw_suppressed_bytes,
+                "missed suppressed bytes for chunk_size={chunk_size}"
+            );
+            assert!(!filter.suppressed());
+            assert!(filter.had_suppression());
+            assert_eq!(filter.active_tool_name(), None);
+            assert_eq!(filter.take_suppressed(), call);
+        }
+    }
+
+    #[test]
+    fn stream_filter_xml_parameter_with_literal_close_tags_does_not_unsuppress_early() {
+        let call = concat!(
+            "<tool_call><function=write>",
+            "<parameter=path>parser_test.txt</parameter>",
+            "<parameter=content>",
+            "example </tool_call> and </function> and </parameter> literal text",
+            "</parameter>",
+            "</function></tool_call>"
+        );
+        let full = format!("{call}\nTrailing prose.");
+
+        for chunk_size in [1usize, 2, 4, 9, 19] {
+            let mut filter = ToolStreamFilter::new();
+            let mut shown = String::new();
             let bytes = full.as_bytes();
             let mut i = 0;
             while i < bytes.len() {
@@ -2094,12 +3250,173 @@ mod tests {
             }
             shown.push_str(&filter.flush());
             assert_eq!(
-                shown, example_prefix,
-                "fenced example truncated for chunk_size={chunk_size}"
+                shown, "\nTrailing prose.",
+                "premature unsuppression for chunk_size={chunk_size}"
             );
-            assert!(filter.suppressed());
-            assert_eq!(filter.take_suppressed(), real_call);
+            assert!(!filter.suppressed());
+            assert!(filter.had_suppression());
+            assert_eq!(filter.take_suppressed(), call);
         }
+    }
+
+    #[test]
+    fn stream_filter_releases_false_positive_markers_in_prose() {
+        let cases = [
+            "<tool_call> is used for tools.",
+            "Models emit <tool_call> tags when invoking functions.",
+            "<tool_call>\nThis line is plain prose, not a call.",
+            "<tool_call>\n```python\nprint('hi')\n```\n",
+            "<tool_call><functions> are not tool calls",
+            "<start_function_call> is a Gemma 3 marker.",
+            "<|tool_call> is a Gemma 4 marker.",
+            "The tag [TOOL_CALLS] is used before [ARGS] in Mistral.",
+            "<|tool_call_start|> is LFM2.5 syntax.",
+            "<atem:function_calls> starts a Glimmer block.",
+            "Trailing bare marker at EOF: <tool_call>",
+        ];
+
+        for text in cases {
+            for chunk_size in [1usize, 3, 11, text.len()] {
+                let mut filter = ToolStreamFilter::new();
+                let mut shown = String::new();
+                let bytes = text.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let end = (i + chunk_size).min(bytes.len());
+                    shown.push_str(&filter.push(&text[i..end]));
+                    assert!(
+                        !filter.suppressed(),
+                        "false positive latched on {text:?} chunk_size={chunk_size}"
+                    );
+                    i = end;
+                }
+                shown.push_str(&filter.flush());
+                assert_eq!(
+                    shown, text,
+                    "prose corrupted on {text:?} chunk_size={chunk_size}"
+                );
+                assert!(!filter.suppressed());
+                assert!(!filter.had_suppression());
+                assert_eq!(filter.suppressed_bytes(), 0);
+                assert_eq!(filter.active_tool_name(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_filter_handles_consecutive_tool_calls_with_prose_between() {
+        let call1 =
+            "<tool_call><function=ls><parameter=path>src</parameter></function></tool_call>";
+        let call2 = "<tool_call><function=read><parameter=path>Cargo.toml</parameter></function></tool_call>";
+        let full = format!("Step 1:\n{call1}\nStep 2:\n{call2}\nAll done.");
+
+        for chunk_size in [1usize, 3, 8, 23, full.len()] {
+            let mut filter = ToolStreamFilter::new();
+            let mut shown = String::new();
+            let mut names_seen = Vec::new();
+            let bytes = full.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let end = (i + chunk_size).min(bytes.len());
+                shown.push_str(&filter.push(&full[i..end]));
+                if let Some(name) = filter.active_tool_name()
+                    && names_seen.last().map(String::as_str) != Some(name)
+                {
+                    names_seen.push(name.to_string());
+                }
+                i = end;
+            }
+            shown.push_str(&filter.flush());
+            assert_eq!(
+                shown, "Step 1:\n\nStep 2:\n\nAll done.",
+                "chunk_size={chunk_size}"
+            );
+            assert!(!filter.suppressed());
+            assert!(filter.had_suppression());
+            assert_eq!(filter.active_tool_name(), None);
+            assert_eq!(filter.take_suppressed(), format!("{call1}{call2}"));
+            if chunk_size <= 8 {
+                assert_eq!(names_seen, vec!["ls", "read"]);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_filter_unsuppresses_other_formats_and_peeks_tool_names() {
+        // Gemma 4 with embedded close tag inside delimited string.
+        let mut g4 = ToolStreamFilter::new();
+        let mut shown = String::new();
+        shown.push_str(&g4.push("Look: <|tool_call>call:grep{"));
+        assert!(g4.suppressed());
+        assert_eq!(g4.active_tool_name(), Some("grep"));
+        shown.push_str(&g4.push("pattern:<|\"|><tool_call|><|\"|>}<tool_call|> after"));
+        shown.push_str(&g4.flush());
+        assert_eq!(shown, "Look:  after");
+        assert!(!g4.suppressed());
+        assert!(g4.had_suppression());
+
+        // Gemma 3 (<start_function_call> ... <end_function_call>).
+        let mut g3 = ToolStreamFilter::new();
+        assert_eq!(g3.push("<start_function_call>call:read{"), "");
+        assert!(g3.suppressed());
+        assert_eq!(g3.active_tool_name(), Some("read"));
+        assert_eq!(
+            g3.push("path:<escape>a.rs<escape>}<end_function_call>OK"),
+            "OK"
+        );
+        assert!(!g3.suppressed());
+
+        // LFM2.5 (<|tool_call_start|> ... <|tool_call_end|>) with embedded end tag.
+        let mut lfm = ToolStreamFilter::new();
+        assert_eq!(lfm.push("<|tool_call_start|>[bash("), "");
+        assert!(lfm.suppressed());
+        assert_eq!(lfm.active_tool_name(), Some("bash"));
+        assert_eq!(
+            lfm.push("cmd=\"<|tool_call_end|>\")]<|tool_call_end|>done"),
+            "done"
+        );
+        assert!(!lfm.suppressed());
+
+        // Muse Glimmer (<atem:function_calls> ... </atem:function_calls>).
+        let mut atem = ToolStreamFilter::new();
+        assert_eq!(
+            atem.push(
+                "<atem:function_calls><atem:invoke name=\"grep\"><atem:parameter name=\"pattern\">"
+            ),
+            ""
+        );
+        assert!(atem.suppressed());
+        assert_eq!(atem.active_tool_name(), Some("grep"));
+        assert_eq!(
+            atem.push(
+                "</atem:function_calls></atem:parameter></atem:invoke></atem:function_calls>tail"
+            ),
+            "tail"
+        );
+        assert!(!atem.suppressed());
+
+        // Mistral [TOOL_CALLS]name[ARGS]{...} followed by prose.
+        let mut mistral = ToolStreamFilter::new();
+        assert_eq!(mistral.push("[TOOL_CALLS]ls[ARGS]{"), "");
+        assert!(mistral.suppressed());
+        assert_eq!(mistral.active_tool_name(), Some("ls"));
+        assert_eq!(mistral.push("\"path\":\"src\"}next"), "next");
+        assert!(!mistral.suppressed());
+
+        // JSON <tool_call> with fenced JSON and literal </tool_call> inside a string.
+        let mut fenced_json = ToolStreamFilter::new();
+        assert_eq!(
+            fenced_json.push("<tool_call>\n```json\n{\"name\": \"bash\", "),
+            ""
+        );
+        assert!(fenced_json.suppressed());
+        assert_eq!(fenced_json.active_tool_name(), Some("bash"));
+        assert_eq!(
+            fenced_json
+                .push("\"arguments\": {\"cmd\": \"echo </tool_call>\"}}\n```\n</tool_call>bye"),
+            "bye"
+        );
+        assert!(!fenced_json.suppressed());
     }
 
     #[test]

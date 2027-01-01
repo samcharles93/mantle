@@ -1197,44 +1197,55 @@ impl StreamAcc {
             }
         }
         let mut tool_calls = Vec::new();
+        let truncated = matches!(stop_reason, "length" | "context")
+            || (stop_reason == "cancelled" && !self.hit_stop_sequence);
         if self.tool_filter.is_some() {
-            let mut next_call_id = 1usize;
-            let unframed_raw = strip_framing_tokens(&self.framing, &self.raw_answer);
-            let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
-            if let Some(parser) = self.tool_stream.as_mut()
-                && !self.final_only
-                && let Some((index, call_id, name, collected)) = parser.take_open()
-            {
-                let arguments = parsed.calls.get(index).map_or(collected, |c| {
-                    super::wire::tool_call_arguments_json(c.function.arguments.as_ref())
-                });
-                emit(StreamEvent::ToolCallDone {
-                    index,
-                    call_id,
-                    name,
-                    arguments,
-                });
-            }
-            let streamed_count = self
-                .tool_stream
-                .as_ref()
-                .map_or(0, ToolStreamParser::completed_count);
-            if !parsed.calls.is_empty() {
+            if truncated {
+                // Generation stopped before EOS (token limit, context limit, or
+                // client cancel): never promote truncated/unclosed tool calls
+                // or emit a bogus ToolCallDone with partial arguments.
                 if let Some(filter) = self.tool_filter.as_mut() {
                     filter.clear_suppressed();
                 }
-                tool_calls = parsed.calls;
-                if !self.final_only && tool_calls.len() > streamed_count {
-                    emit(StreamEvent::ToolCalls(
-                        tool_calls[streamed_count..].to_vec(),
-                    ));
+            } else {
+                let mut next_call_id = 1usize;
+                let unframed_raw = strip_framing_tokens(&self.framing, &self.raw_answer);
+                let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
+                if let Some(parser) = self.tool_stream.as_mut()
+                    && !self.final_only
+                    && let Some((index, call_id, name, collected)) = parser.take_open()
+                {
+                    let arguments = parsed.calls.get(index).map_or(collected, |c| {
+                        super::wire::tool_call_arguments_json(c.function.arguments.as_ref())
+                    });
+                    emit(StreamEvent::ToolCallDone {
+                        index,
+                        call_id,
+                        name,
+                        arguments,
+                    });
                 }
-                self.emitted_text = parsed.text;
-            } else if let Some(filter) = self.tool_filter.as_mut() {
-                let suppressed = filter.take_suppressed();
-                if !suppressed.is_empty() && !self.hit_stop_sequence {
-                    let cleaned = strip_framing_tokens(&self.framing, &suppressed);
-                    self.emit_prose(&cleaned, emit);
+                let streamed_count = self
+                    .tool_stream
+                    .as_ref()
+                    .map_or(0, ToolStreamParser::completed_count);
+                if !parsed.calls.is_empty() {
+                    if let Some(filter) = self.tool_filter.as_mut() {
+                        filter.clear_suppressed();
+                    }
+                    tool_calls = parsed.calls;
+                    if !self.final_only && tool_calls.len() > streamed_count {
+                        emit(StreamEvent::ToolCalls(
+                            tool_calls[streamed_count..].to_vec(),
+                        ));
+                    }
+                    self.emitted_text = parsed.text;
+                } else if let Some(filter) = self.tool_filter.as_mut() {
+                    let suppressed = filter.take_suppressed();
+                    if !suppressed.is_empty() && !self.hit_stop_sequence {
+                        let cleaned = strip_framing_tokens(&self.framing, &suppressed);
+                        self.emit_prose(&cleaned, emit);
+                    }
                 }
             }
         }
@@ -4479,7 +4490,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stream_acc_streams_json_tool_call_arguments_incrementally_and_falls_back_for_xml() {
+    fn stream_acc_streams_json_and_xml_tool_calls_and_falls_back_for_gemma() {
         let session = load_tiny_fixture("tiny", &tiny_path(), &stub_opts(), None).expect("load");
         let loaded = &session.loaded;
         let tool_def: Vec<Value> = vec![
@@ -4547,13 +4558,14 @@ pub(crate) mod tests {
             "streamed tool calls must not emit duplicate ToolCalls"
         );
 
-        // XML <function=...> format falls back to end-of-turn ToolCalls.
+        // XML <function=...> format streams incrementally without duplicate ToolCalls.
         let mut rendered_xml = render_job(loaded, &job).expect("render");
         let mut acc_xml = StreamAcc::new(&job, &mut rendered_xml, loaded);
         let mut xml_events = Vec::new();
         for chunk in [
             "<tool_call><function=get_weather>",
-            "<parameter=city>Sydney</parameter>",
+            "<parameter=city>Syd",
+            "ney</parameter>",
             "</function></tool_call>",
         ] {
             acc_xml.push_chunk(chunk, &cancel, &mut |ev| xml_events.push(ev));
@@ -4570,17 +4582,132 @@ pub(crate) mod tests {
             &cancel,
             &mut |ev| xml_events.push(ev),
         );
+        assert_eq!(xml_outcome.stop_reason, "tool_calls");
         assert_eq!(xml_outcome.tool_calls.len(), 1);
-        assert!(
-            xml_events
-                .iter()
-                .any(|ev| matches!(ev, StreamEvent::ToolCalls(calls) if calls.len() == 1))
+        assert!(xml_events.iter().any(
+            |ev| matches!(ev, StreamEvent::ToolCallStart { name, .. } if name == "get_weather")
+        ));
+        assert!(xml_events.iter().any(
+            |ev| matches!(ev, StreamEvent::ToolCallDone { name, .. } if name == "get_weather")
+        ));
+        let xml_deltas: String = xml_events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ToolCallArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&xml_deltas).expect("valid xml json"),
+            serde_json::json!({"city": "Sydney"})
         );
         assert!(
             !xml_events
                 .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCalls(_))),
+            "streamed XML tool calls must not emit duplicate ToolCalls"
+        );
+
+        // Non-streamed Gemma format falls back to end-of-turn ToolCalls.
+        let mut rendered_gemma = render_job(loaded, &job).expect("render");
+        let mut acc_gemma = StreamAcc::new(&job, &mut rendered_gemma, loaded);
+        let mut gemma_events = Vec::new();
+        acc_gemma.push_chunk(
+            "<|tool_call>call:get_weather{city:<|\"|>Sydney<|\"|>}<tool_call|>",
+            &cancel,
+            &mut |ev| gemma_events.push(ev),
+        );
+        let gemma_outcome = acc_gemma.finish(
+            "tiny",
+            "cpu",
+            4,
+            4,
+            10,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            "eos",
+            &cancel,
+            &mut |ev| gemma_events.push(ev),
+        );
+        assert_eq!(gemma_outcome.stop_reason, "tool_calls");
+        assert_eq!(gemma_outcome.tool_calls.len(), 1);
+        assert!(
+            gemma_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCalls(calls) if calls.len() == 1))
+        );
+        assert!(
+            !gemma_events
+                .iter()
                 .any(|ev| matches!(ev, StreamEvent::ToolCallStart { .. }))
         );
+    }
+
+    #[test]
+    fn stream_acc_does_not_emit_truncated_unclosed_xml_tool_call_on_length_stop() {
+        let session = load_tiny_fixture("tiny", &tiny_path(), &stub_opts(), None).expect("load");
+        let loaded = &session.loaded;
+        let tool_def: Vec<Value> = vec![
+            serde_json::from_value(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "parameters": {"type": "object"}
+                }
+            }))
+            .expect("tool value"),
+        ];
+
+        for final_only in [false, true] {
+            for stop_reason in ["length", "context"] {
+                let mut job = make_job("write a file");
+                job.tools = tool_def.clone();
+                job.final_only = final_only;
+                let mut rendered = render_job(loaded, &job).expect("render");
+                let mut acc = StreamAcc::new(&job, &mut rendered, loaded);
+                let cancel = AtomicBool::new(false);
+                let mut events = Vec::new();
+                for chunk in [
+                    "<tool_call><function=write>",
+                    "<parameter=path>app.js</parameter>",
+                    "<parameter=content>partial...",
+                ] {
+                    acc.push_chunk(chunk, &cancel, &mut |ev| events.push(ev));
+                }
+                let outcome = acc.finish(
+                    "tiny",
+                    "cpu",
+                    4,
+                    4,
+                    10,
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    stop_reason,
+                    &cancel,
+                    &mut |ev| events.push(ev),
+                );
+                assert_eq!(
+                    outcome.stop_reason, stop_reason,
+                    "truncated stop must not become tool_calls (final_only={final_only})"
+                );
+                assert!(
+                    outcome.tool_calls.is_empty(),
+                    "truncated unclosed XML call must not be promoted into tool_calls (final_only={final_only})"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|ev| matches!(ev, StreamEvent::ToolCallDone { .. })),
+                    "truncated open call must not emit ToolCallDone (final_only={final_only})"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|ev| matches!(ev, StreamEvent::ToolCalls(_))),
+                    "truncated turn must not emit ToolCalls (final_only={final_only})"
+                );
+            }
+        }
     }
 
     #[test]

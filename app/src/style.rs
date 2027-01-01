@@ -26,6 +26,10 @@ use crate::human;
 /// Dim rather than a colour, to suit light and dark themes.
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
+/// Minimum interval between in-place TTY tool-suppression status redraws.
+const TOOL_STATUS_TTY_INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum interval between non-TTY heartbeat lines while a tool call streams.
+const TOOL_STATUS_NONTTY_HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// Set by `--quiet`: warnings and notices are dropped, errors still print.
 static QUIET: AtomicBool = AtomicBool::new(false);
@@ -80,6 +84,26 @@ pub struct Output<'a> {
     answered: bool,
     /// Optional filter that hides raw tool-call markup from stdout.
     tool_filter: Option<mantle_app::tools::parse::ToolStreamFilter>,
+    /// When the current suppressed tool-call block began.
+    tool_suppressed_since: Option<Instant>,
+    /// Suppressed chunks seen in the current tool-call block.
+    tool_suppressed_tokens: usize,
+    /// Last time the in-place TTY tool-suppression status line was redrawn.
+    tool_status_last_draw: Option<Instant>,
+    /// Whether an erasable TTY tool-suppression progress line is on stderr.
+    tool_status_shown: bool,
+    /// Whether a non-TTY start line has been emitted for the current block.
+    tool_nontty_announced: bool,
+    /// Last time a non-TTY tool-suppression status line was emitted.
+    tool_nontty_last_heartbeat: Option<Instant>,
+    /// Tool name most recently announced on non-TTY stderr for this block.
+    tool_nontty_last_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SuppressionUpdate {
+    TtyProgress(String),
+    NonTtyLine(String),
 }
 
 impl<'a> Output<'a> {
@@ -97,6 +121,13 @@ impl<'a> Output<'a> {
             thought_total: 0,
             answered: false,
             tool_filter: None,
+            tool_suppressed_since: None,
+            tool_suppressed_tokens: 0,
+            tool_status_last_draw: None,
+            tool_status_shown: false,
+            tool_nontty_announced: false,
+            tool_nontty_last_heartbeat: None,
+            tool_nontty_last_name: None,
         }
     }
 
@@ -104,6 +135,13 @@ impl<'a> Output<'a> {
     pub fn with_tool_filter(mut self, enabled: bool) -> Self {
         self.tool_filter = enabled.then(mantle_app::tools::parse::ToolStreamFilter::new);
         self
+    }
+
+    /// True if the tool-call stream filter suppressed any markup during this turn.
+    pub fn had_tool_suppression(&self) -> bool {
+        self.tool_filter
+            .as_ref()
+            .is_some_and(mantle_app::tools::parse::ToolStreamFilter::had_suppression)
     }
 
     /// Records when turn generation started so the first thinking block
@@ -139,18 +177,36 @@ impl<'a> Output<'a> {
     /// closes the thinking block.
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
-        let filtered = self.tool_filter.as_mut().map(|filter| filter.push(text));
+        let (filtered, suppression) = match self.tool_filter.as_mut() {
+            Some(filter) => {
+                let out = filter.push(text);
+                let state = filter
+                    .suppressed()
+                    .then(|| filter.active_tool_name().map(str::to_owned));
+                (Some(out), state)
+            }
+            None => (None, None),
+        };
         let cleaned = filter_framing(
             self.framing,
             &mut self.content_framing_pending,
             filtered.as_deref().unwrap_or(text),
         );
+        if suppression.is_none() {
+            self.reset_tool_suppression_status();
+        }
         let _ = self.write_answer(&cleaned);
+        if let Some(tool_name) = suppression
+            && !text.is_empty()
+        {
+            self.tick_tool_suppression(tool_name.as_deref());
+        }
     }
 
     /// Flushes any tail held back by the tool-call stream filter or framing
     /// prefix holdback.
     pub fn finish_content(&mut self) {
+        self.reset_tool_suppression_status();
         if let Some(filter) = self.tool_filter.as_mut() {
             let tail = filter.flush();
             let cleaned = filter_framing(self.framing, &mut self.content_framing_pending, &tail);
@@ -164,6 +220,7 @@ impl<'a> Output<'a> {
     /// (with framing tokens stripped), clears the suppressed buffer, and
     /// returns `true` if any non-empty text was printed.
     pub fn flush_suppressed(&mut self) -> bool {
+        self.reset_tool_suppression_status();
         let Some(filter) = self.tool_filter.as_mut() else {
             return false;
         };
@@ -182,9 +239,110 @@ impl<'a> Output<'a> {
 
     /// Discards held-back suppressed tool-call text without printing it.
     pub fn clear_suppressed(&mut self) {
+        self.reset_tool_suppression_status();
         if let Some(filter) = self.tool_filter.as_mut() {
             filter.clear_suppressed();
         }
+    }
+
+    fn clear_tool_status_line(&mut self) {
+        if self.tool_status_shown {
+            clear_progress_line();
+            self.tool_status_shown = false;
+        }
+    }
+
+    fn reset_tool_suppression_status(&mut self) {
+        self.clear_tool_status_line();
+        self.tool_suppressed_since = None;
+        self.tool_suppressed_tokens = 0;
+        self.tool_status_last_draw = None;
+        self.tool_nontty_announced = false;
+        self.tool_nontty_last_heartbeat = None;
+        self.tool_nontty_last_name = None;
+    }
+
+    fn tick_tool_suppression(&mut self, tool_name: Option<&str>) {
+        let Some(update) =
+            self.advance_tool_suppression(tool_name, Instant::now(), stderr_interactive())
+        else {
+            return;
+        };
+        match update {
+            SuppressionUpdate::TtyProgress(line) => progress_line(&line),
+            SuppressionUpdate::NonTtyLine(line) => {
+                let mut err = std::io::stderr();
+                let _ = writeln!(err, "{line}");
+                let _ = err.flush();
+            }
+        }
+    }
+
+    fn advance_tool_suppression(
+        &mut self,
+        tool_name: Option<&str>,
+        now: Instant,
+        interactive: bool,
+    ) -> Option<SuppressionUpdate> {
+        if self.hide_thinking || quiet() {
+            return None;
+        }
+        let tool_name = tool_name.filter(|name| !name.is_empty());
+        let since = *self.tool_suppressed_since.get_or_insert(now);
+        self.tool_suppressed_tokens += 1;
+        let elapsed = now.saturating_duration_since(since);
+
+        if interactive {
+            let should_draw = self
+                .tool_status_last_draw
+                .is_none_or(|last| now.saturating_duration_since(last) >= TOOL_STATUS_TTY_INTERVAL);
+            if should_draw {
+                self.tool_status_last_draw = Some(now);
+                self.tool_status_shown = true;
+                return Some(SuppressionUpdate::TtyProgress(
+                    format_tool_suppression_status(
+                        tool_name,
+                        self.tool_suppressed_tokens,
+                        elapsed.as_secs_f64(),
+                    ),
+                ));
+            }
+            return None;
+        }
+
+        if !self.tool_nontty_announced {
+            self.tool_nontty_announced = true;
+            self.tool_nontty_last_heartbeat = Some(now);
+            self.tool_nontty_last_name = tool_name.map(str::to_owned);
+            return Some(SuppressionUpdate::NonTtyLine(
+                format_tool_suppression_start(tool_name),
+            ));
+        }
+
+        if let Some(name) = tool_name
+            && self.tool_nontty_last_name.as_deref() != Some(name)
+        {
+            self.tool_nontty_last_name = Some(name.to_owned());
+            self.tool_nontty_last_heartbeat = Some(now);
+            return Some(SuppressionUpdate::NonTtyLine(
+                format_tool_suppression_start(Some(name)),
+            ));
+        }
+
+        let last_heartbeat = self.tool_nontty_last_heartbeat.unwrap_or(since);
+        if now.saturating_duration_since(last_heartbeat) >= TOOL_STATUS_NONTTY_HEARTBEAT {
+            self.tool_nontty_last_heartbeat = Some(now);
+            let active_name = tool_name.or(self.tool_nontty_last_name.as_deref());
+            return Some(SuppressionUpdate::NonTtyLine(
+                format_tool_suppression_heartbeat(
+                    active_name,
+                    self.tool_suppressed_tokens,
+                    elapsed.as_secs_f64(),
+                ),
+            ));
+        }
+
+        None
     }
 
     fn write_answer(&mut self, text: &str) -> bool {
@@ -196,6 +354,7 @@ impl<'a> Output<'a> {
         if text.is_empty() {
             return false;
         }
+        self.clear_tool_status_line();
         self.answered = true;
         self.thinking_origin = None;
         print!("{text}");
@@ -209,6 +368,7 @@ impl<'a> Output<'a> {
         if self.hide_thinking {
             return;
         }
+        self.clear_tool_status_line();
         self.thinking
             .get_or_insert_with(|| self.thinking_origin.take().unwrap_or_else(Instant::now));
         self.thinking_tokens += 1;
@@ -273,6 +433,41 @@ impl<'a> Output<'a> {
     pub fn thought_tokens(&self) -> usize {
         self.thought_total
     }
+}
+
+impl Drop for Output<'_> {
+    fn drop(&mut self) {
+        self.clear_tool_status_line();
+    }
+}
+
+fn format_tool_suppression_status(name: Option<&str>, tokens: usize, elapsed_secs: f64) -> String {
+    let count = human::count(tokens);
+    let elapsed = human::duration(elapsed_secs);
+    match name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("  generating tool call ({name})… {count} tok · {elapsed}"),
+        None => format!("  generating tool call… {count} tok · {elapsed}"),
+    }
+}
+
+fn format_tool_suppression_start(name: Option<&str>) -> String {
+    match name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("tool: generating {name}..."),
+        None => "tool: generating call...".to_string(),
+    }
+}
+
+fn format_tool_suppression_heartbeat(
+    name: Option<&str>,
+    tokens: usize,
+    elapsed_secs: f64,
+) -> String {
+    let target = name.filter(|name| !name.is_empty()).unwrap_or("call");
+    format!(
+        "tool: still generating {target} ({} tok, {:.1}s)...",
+        human::count(tokens),
+        elapsed_secs.max(0.0)
+    )
 }
 
 /// Strips all non-empty framing tokens from `text`.
@@ -1222,10 +1417,16 @@ mod tests {
         let mut out = Output::detect()
             .with_framing(&framing)
             .with_tool_filter(true);
-        out.content("<tool_call>not a valid call</tool_call>");
+        out.content("<tool_call>{not a valid call}</tool_call>");
         out.finish_content();
         assert!(out.flush_suppressed());
         assert!(!out.flush_suppressed());
+
+        let mut prose = Output::detect().with_tool_filter(true);
+        prose.content("<tool_call>not a valid call</tool_call>");
+        prose.finish_content();
+        assert!(!prose.had_tool_suppression());
+        assert!(!prose.flush_suppressed());
 
         let mut cleared = Output::detect().with_tool_filter(true);
         cleared.content("<tool_call>{}</tool_call>");
@@ -1389,5 +1590,187 @@ mod tests {
         let spinner = Spinner::start("loading test");
         let _elapsed = spinner.finish();
         assert!(!PROGRESS_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tool_suppression_status_formatting_covers_named_and_unnamed_calls() {
+        assert_eq!(
+            format_tool_suppression_status(None, 42, 1.2),
+            "  generating tool call… 42 tok · 1.2s"
+        );
+        assert_eq!(
+            format_tool_suppression_status(Some("write"), 42, 1.2),
+            "  generating tool call (write)… 42 tok · 1.2s"
+        );
+        assert_eq!(
+            format_tool_suppression_status(Some(""), 7, 0.5),
+            "  generating tool call… 7 tok · 500ms"
+        );
+        assert_eq!(
+            format_tool_suppression_start(None),
+            "tool: generating call..."
+        );
+        assert_eq!(
+            format_tool_suppression_start(Some("write")),
+            "tool: generating write..."
+        );
+        assert_eq!(
+            format_tool_suppression_heartbeat(Some("write"), 412, 15.0),
+            "tool: still generating write (412 tok, 15.0s)..."
+        );
+        assert_eq!(
+            format_tool_suppression_heartbeat(None, 10_500, 30.24),
+            "tool: still generating call (10.5k tok, 30.2s)..."
+        );
+    }
+
+    #[test]
+    fn tool_suppression_tty_throttles_and_clears_on_lifecycle_methods() {
+        let mut out = Output::detect();
+        out.hide_thinking = false;
+        let t0 = Instant::now();
+
+        let first = out.advance_tool_suppression(None, t0, true);
+        assert_eq!(
+            first,
+            Some(SuppressionUpdate::TtyProgress(
+                format_tool_suppression_status(None, 1, 0.0)
+            ))
+        );
+        assert!(out.tool_status_shown);
+        assert_eq!(out.tool_suppressed_tokens, 1);
+
+        // Within 250ms, token counter advances without redrawing.
+        let throttled =
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_millis(100), true);
+        assert_eq!(throttled, None);
+        assert_eq!(out.tool_suppressed_tokens, 2);
+
+        // At 250ms+, redraws with updated name, token count, and elapsed time.
+        let redrawn =
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_millis(250), true);
+        assert_eq!(
+            redrawn,
+            Some(SuppressionUpdate::TtyProgress(
+                format_tool_suppression_status(Some("write"), 3, 0.25)
+            ))
+        );
+
+        // write_answer clears the active TTY status line before printing prose.
+        assert!(out.write_answer("done"));
+        assert!(!out.tool_status_shown);
+
+        // finish_content, clear_suppressed, and flush_suppressed all clear and reset state.
+        out.tool_status_shown = true;
+        out.finish_content();
+        assert!(!out.tool_status_shown);
+        assert!(out.tool_suppressed_since.is_none());
+        assert_eq!(out.tool_suppressed_tokens, 0);
+
+        let _ = out.advance_tool_suppression(Some("read"), t0, true);
+        assert!(out.tool_status_shown);
+        out.clear_suppressed();
+        assert!(!out.tool_status_shown);
+        assert!(out.tool_suppressed_since.is_none());
+
+        let _ = out.advance_tool_suppression(Some("read"), t0, true);
+        assert!(out.tool_status_shown);
+        let _ = out.flush_suppressed();
+        assert!(!out.tool_status_shown);
+        assert!(out.tool_suppressed_since.is_none());
+    }
+
+    #[test]
+    fn tool_suppression_nontty_announces_name_and_emits_heartbeats() {
+        let mut out = Output::detect();
+        out.hide_thinking = false;
+        let t0 = Instant::now();
+
+        assert_eq!(
+            out.advance_tool_suppression(None, t0, false),
+            Some(SuppressionUpdate::NonTtyLine(
+                "tool: generating call...".to_string()
+            ))
+        );
+        // Same unnamed state within 15s stays quiet.
+        assert_eq!(
+            out.advance_tool_suppression(None, t0 + Duration::from_secs(1), false),
+            None
+        );
+        // Once the tool name becomes known, announce it once.
+        assert_eq!(
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_secs(2), false),
+            Some(SuppressionUpdate::NonTtyLine(
+                "tool: generating write...".to_string()
+            ))
+        );
+        // Repeating the same name within 15s of the announcement stays quiet.
+        assert_eq!(
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_secs(16), false),
+            None
+        );
+        // At >= 15s after the last notice, emit a periodic heartbeat.
+        assert_eq!(
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_secs(17), false),
+            Some(SuppressionUpdate::NonTtyLine(
+                "tool: still generating write (5 tok, 17.0s)...".to_string()
+            ))
+        );
+        // Next token right after the heartbeat stays quiet until another 15s pass.
+        assert_eq!(
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_secs(20), false),
+            None
+        );
+        assert_eq!(
+            out.advance_tool_suppression(Some("write"), t0 + Duration::from_secs(32), false),
+            Some(SuppressionUpdate::NonTtyLine(
+                "tool: still generating write (7 tok, 32.0s)...".to_string()
+            ))
+        );
+
+        // Resetting (as happens on </tool_call>) allows a second tool block to announce fresh.
+        out.reset_tool_suppression_status();
+        assert!(!out.tool_nontty_announced);
+        assert!(out.tool_nontty_last_name.is_none());
+        assert_eq!(
+            out.advance_tool_suppression(Some("bash"), t0 + Duration::from_secs(35), false),
+            Some(SuppressionUpdate::NonTtyLine(
+                "tool: generating bash...".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn tool_suppression_respects_hide_thinking() {
+        let mut out = Output::detect();
+        out.hide_thinking = true;
+        let t0 = Instant::now();
+        assert_eq!(out.advance_tool_suppression(Some("write"), t0, true), None);
+        assert_eq!(out.advance_tool_suppression(Some("write"), t0, false), None);
+        assert!(!out.tool_status_shown);
+        assert!(!out.tool_nontty_announced);
+        assert_eq!(out.tool_suppressed_tokens, 0);
+    }
+
+    #[test]
+    fn had_tool_suppression_tracks_filtered_markup_and_resets_live_ticker_after_close() {
+        let no_filter = Output::detect();
+        assert!(!no_filter.had_tool_suppression());
+
+        let mut out = Output::detect().with_tool_filter(true);
+        out.hide_thinking = false;
+        out.content("plain prose");
+        assert!(!out.had_tool_suppression());
+
+        out.content("<tool_call>{\"name\":\"write\"");
+        assert!(out.had_tool_suppression());
+        assert!(out.tool_suppressed_since.is_some());
+        assert_eq!(out.tool_suppressed_tokens, 1);
+
+        out.content(",\"arguments\":{}}</tool_call>");
+        assert!(out.had_tool_suppression());
+        assert!(out.tool_suppressed_since.is_none());
+        assert_eq!(out.tool_suppressed_tokens, 0);
+        assert!(!out.tool_status_shown);
     }
 }
