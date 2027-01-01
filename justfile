@@ -90,9 +90,9 @@ install-completions:
     target/release/mantle completions "$shell_name" > "$dest"
     echo "installed $shell_name completions to $dest"
 
-# Run the merge gate (fmt, clippy, layering/dupes, default tests)
+# Run the merge gate (fmt, clippy, layering/dupes, quant warnings, default tests)
 [group('check')]
-check: lint check-layering check-dupes test
+check: lint check-layering check-dupes check-quants test
 
 # Fast loop: fmt, clippy, and test only crates changed since main
 [group('check')]
@@ -278,6 +278,11 @@ check-dupes:
 [private]
 check-arch:
     {{ python }} scripts/check_arch_matrix.py
+
+# Warn on active quantised formats missing CPU/CUDA/Vulkan or stacked MoE support
+[group('check')]
+check-quants *args:
+    {{ python }} scripts/check_quant_support.py {{ args }}
 
 [private]
 check-cards:
