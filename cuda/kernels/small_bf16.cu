@@ -470,6 +470,21 @@ extern "C" int mantleCudaSmallBf16MatMul2F32(
     return launch_small_matmul2<Bf16WeightPolicy>(args, x, n, stream);
 }
 
+extern "C" int mantleCudaSmallF32MatVecF32(
+    const float* w,
+    const float* x,
+    float* y,
+    int rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    SmallMatArgs<float> args{w, nullptr, y, nullptr, rows, 0, 1, cols};
+    return launch_small_matvec<F32WeightPolicy>(args, x, stream);
+}
+
 extern "C" int mantleCudaSmallF32MatVec2F32(
     const float* w0,
     float* y0,

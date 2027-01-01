@@ -3551,6 +3551,40 @@ pub fn small_bf16_matmul2_f32(
     )
 }
 
+/// `y = W * x` for small F32 matrices and an F32 activation.
+pub fn small_f32_matvec_f32(
+    cuda: &Cuda,
+    w: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSmallF32MatVecF32";
+    require_dtype(OP, w, DType::F32, "w")?;
+    let need = rows
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows * cols overflows usize"))?;
+    require(OP, w, need, "w")?;
+    require(OP, x, cols, "x")?;
+    require(OP, y, rows, "y")?;
+    // SAFETY: `w` covers `rows * cols` F32 elements, `x` and `y` cover `cols`/`rows`,
+    // and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaSmallF32MatVecF32(
+                w.f32_const(OP)?,
+                x.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Fused two-segment `y0 = W0 * x`, `y1 = W1 * x` for small F32 matrices and shared F32 input.
 #[allow(clippy::too_many_arguments)]
 pub fn small_f32_matvec2_f32(

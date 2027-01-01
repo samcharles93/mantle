@@ -2188,6 +2188,112 @@ pub fn message_gate_up_blend(
     )
 }
 
+/// Fuses `message_gate_up_blend` + `rmsnorm` + optional Q8 activation
+/// quantisation into a single launch (8-CTA Hopper cluster on `sm_90+`,
+/// cooperative grid on `< sm_90`).
+#[allow(clippy::too_many_arguments)]
+pub fn message_gate_up_blend_rmsnorm_quant(
+    cuda: &Cuda,
+    input: &mut DeviceBuffer,
+    norm_out: &mut DeviceBuffer,
+    message: &DeviceBuffer,
+    message_offset: usize,
+    rank_in: &DeviceBuffer,
+    w_forget: &DeviceBuffer,
+    w_gain: &DeviceBuffer,
+    norm_w: &DeviceBuffer,
+    eps: f32,
+    hidden: usize,
+    rank: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMessageGateUpBlendRmsNormQuant";
+    if rank == 0 || rank > 256 || w_forget.dtype() != w_gain.dtype() {
+        return Err(CudaError::invalid(
+            OP,
+            "invalid rank or mismatched gate weight dtypes",
+        ));
+    }
+    let msg_end = message_offset
+        .checked_add(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "message_offset + hidden overflows"))?;
+    let w_elems = hidden
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * rank overflows"))?;
+    input.require_len(hidden, OP)?;
+    norm_out.require_len(hidden, OP)?;
+    norm_w.require_len(hidden, OP)?;
+    message.require_len(msg_end, OP)?;
+    rank_in.require_len(rank, OP)?;
+    if w_forget.len() < w_elems || w_gain.len() < w_elems {
+        return Err(CudaError::invalid(
+            OP,
+            format!("weights must hold {w_elems} elements"),
+        ));
+    }
+    let (xq_ptr, xs_ptr) = match quant {
+        Some(q) => {
+            if q.cols != hidden {
+                return Err(CudaError::invalid(OP, "quant cols must equal hidden"));
+            }
+            let blocks = hidden.div_ceil(32);
+            q.xq.require_len(blocks * 32, OP)?;
+            q.xs.require_len(blocks, OP)?;
+            (q.xq.i8_ptr(OP)?, q.xs.f32_ptr(OP)?)
+        }
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let msg_off_c = dim(OP, "message_offset", message_offset)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    // SAFETY: all device buffers cover the validated element counts on `cuda.stream`.
+    check(
+        unsafe {
+            match w_forget.dtype() {
+                DType::F32 => ffi::mantleCudaMessageGateUpBlendRmsNormQuantF32(
+                    input.f32_ptr(OP)?,
+                    norm_out.f32_ptr(OP)?,
+                    xq_ptr,
+                    xs_ptr,
+                    message.f32_const(OP)?,
+                    msg_off_c,
+                    rank_in.f32_const(OP)?,
+                    w_forget.f32_const(OP)?,
+                    w_gain.f32_const(OP)?,
+                    norm_w.f32_const(OP)?,
+                    eps,
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                DType::BF16 => ffi::mantleCudaMessageGateUpBlendRmsNormQuantBF16(
+                    input.f32_ptr(OP)?,
+                    norm_out.f32_ptr(OP)?,
+                    xq_ptr,
+                    xs_ptr,
+                    message.f32_const(OP)?,
+                    msg_off_c,
+                    rank_in.f32_const(OP)?,
+                    w_forget.typed_ptr(DType::BF16, OP)?.cast(),
+                    w_gain.typed_ptr(DType::BF16, OP)?.cast(),
+                    norm_w.f32_const(OP)?,
+                    eps,
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                other => {
+                    return Err(CudaError::invalid(
+                        OP,
+                        format!("unsupported gate dtype {other:?}"),
+                    ));
+                }
+            }
+        },
+        OP,
+    )
+}
+
 /// Fused 3-slot `message_gate_down` over Q, K, V inputs and contiguous
 /// `[3 * hidden]` messages into `out_rank[3 * rank]`.
 #[allow(clippy::too_many_arguments)]

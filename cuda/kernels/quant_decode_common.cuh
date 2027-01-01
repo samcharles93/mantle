@@ -15,21 +15,51 @@
 #define QD_ROWS_PER_BLOCK 8
 
 // Splits a single matrix row across W warps when `total_rows` cannot saturate
-// the device's SMs with 1 warp/row. Keeping `blocks_per_row >= 64` preserves the
-// exact 1-warp path on short rows, and 1-segment callers share the same `W` and
-// K-stride order so `table_dp4a` remains bit-identical to `dp4a`.
+// the device's SMs with 1 warp/row. Keeping `blocks_per_row >= 64` on consumer
+// GPUs (`sm_count < 64`) preserves the exact 1-warp path on short rows, and
+// 1-segment callers share the same `W` and K-stride order so `table_dp4a`
+// remains bit-identical to `dp4a`.
 static inline int qd_choose_warps_per_row(size_t total_rows, int blocks_per_row,
                                           int sm_count) {
-  if (blocks_per_row < 64 || sm_count <= 0)
+  if (sm_count <= 0)
     return 1;
+  if (blocks_per_row < 64) {
+    // On wide GPUs (64+ SMs, e.g. H200: 132 SMs), 32..63-block projections
+    // (such as 2048x1024 shared down_proj) launch only 256 CTAs with w = 1;
+    // splitting across 2 warps keeps >= 1 full 16-block step per warp and
+    // raises active warps/SM from 15.5 to 31.0.
+    if (sm_count >= 64 && blocks_per_row >= 32) {
+      const size_t target_blocks = static_cast<size_t>(sm_count) * 4;
+      if ((total_rows + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK <
+          target_blocks)
+        return 2;
+    }
+    return 1;
+  }
   const size_t target_blocks = static_cast<size_t>(sm_count) * 4;
   if ((total_rows + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK >= target_blocks)
     return 1;
-  if ((total_rows + 1) / 2 >= target_blocks)
+  // `w = 2` launches 4 warps/CTA (`rpb = 2`, vs 8 warps/CTA for `w = 1`).
+  // On 64+ SM GPUs, require >= 10 CTAs/SM (40 warps/SM) before settling for
+  // `w = 2`, so 2048-row projections (`o_proj`) split to `w = 4` (2048 CTAs =
+  // 15.5 CTAs/SM on H200) instead of stopping at 1024 CTAs (31 warps/SM).
+  const size_t target_blocks_w2 =
+      (sm_count >= 64) ? (static_cast<size_t>(sm_count) * 10) : target_blocks;
+  if ((total_rows + 1) / 2 >= target_blocks_w2)
     return 2;
   if (blocks_per_row >= 128 && total_rows <= static_cast<size_t>(sm_count) * 2)
     return 8;
   return 4;
+}
+
+inline int qd_device_sm_count() {
+  static int cached = -1;
+  if (cached >= 0) return cached;
+  int dev = 0, sm = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+    return cached = 0;
+  return cached = sm;
 }
 
 template <int W>
@@ -1411,8 +1441,9 @@ inline int qd_launch_table_dp4a_fmt(const QuantDecodeTableSegArray &sa,
   const size_t total = static_cast<size_t>(sa.totalRows);
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
   static constexpr bool kIsQ8 = std::is_same_v<Format, Q8Format>;
-  // Require grid >= smCount * 4 for kRows=4 on 64+ SM GPUs (e.g. H200) to avoid
-  // wave quantisation on 6k-row q/k/v while keeping lm_head on kRows=4.
+  // Require grid >= smCount * 4 for both kRows=4 (rpb=32 -> 128*smCount) and
+  // kRows=2 (rpb=16 -> 64*smCount) on 64+ SM GPUs (e.g. H200) to avoid wave
+  // quantisation on 5k..6k-row q/k/v while keeping large FFN/lm_head multi-row.
   const size_t hi_nq4 =
       (smCount >= 64) ? (static_cast<size_t>(smCount) * 128)
       : (smCount > 0) ? (static_cast<size_t>(smCount) * 32)
@@ -1421,7 +1452,7 @@ inline int qd_launch_table_dp4a_fmt(const QuantDecodeTableSegArray &sa,
       (smCount > 0) ? (static_cast<size_t>(smCount) * 128) : 1024;
   const size_t hi_q8 = (hi_q8_raw > 1024) ? hi_q8_raw : 1024;
   const size_t mid =
-      (smCount >= 64) ? (static_cast<size_t>(smCount) * 32)
+      (smCount >= 64) ? (static_cast<size_t>(smCount) * 64)
       : (smCount > 0) ? (static_cast<size_t>(smCount) * 16)
                       : 512;
   const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
@@ -1595,48 +1626,74 @@ inline int launch_moe_table_down_accum_dp4a(
       accumulate, rows, cols, blocksPerRow, topK, numExperts));
 }
 
-template <int FmtMode>
-inline int launch_moe_table_down_accum_dp4a_typed(
+template <int FmtMode, int kRows, int kSlotWarps>
+inline int launch_moe_table_down_accum_slot_dp4a(
     const uint8_t *qDown, const uint16_t *scalesDown,
     const QuantTableExpertDesc *descDown, const int *expertIds,
     const float *expertWeights, const int8_t *actXq, const float *actXs,
     float *out, int accumulate, int rows, int cols, int blocksPerRow,
     int nTokens, int topK, int numExperts, cudaStream_t stream) {
+  const unsigned rowBlocks =
+      static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
+  const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, kSlotWarps * QD_WARP, 0,
+      moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>, qDown,
+      scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+      accumulate, rows, cols, blocksPerRow, topK, numExperts));
+}
+
+template <int FmtMode>
+inline int launch_moe_table_down_accum_dp4a_typed_for_sm(
+    const uint8_t *qDown, const uint16_t *scalesDown,
+    const QuantTableExpertDesc *descDown, const int *expertIds,
+    const float *expertWeights, const int8_t *actXq, const float *actXs,
+    float *out, int accumulate, int rows, int cols, int blocksPerRow,
+    int nTokens, int topK, int numExperts, int smCount, cudaStream_t stream) {
   if (topK >= 8 && rows >= 256) {
-    constexpr int kRows = 4;
-    const unsigned rowBlocks =
-        static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
-    const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
+    // On wide GPUs (smCount >= 64, e.g. H200: 132 SMs), kRows=4 produces only
+    // 512 CTAs for rows=2048 and pushes NQ4 (80 regs), TQ/TC2 (72 regs), and
+    // TC3 (93 regs) into 2..3 CTAs/SM (16..24 warps/SM, 64.6% wave eff).
+    // kRows=2 doubles grid to 1024 CTAs and drops registers to 56..64 (4
+    // CTAs/SM = 32 warps/SM, 97% wave eff). For short-row TC2/TC3 (bpr <= 16),
+    // kRows=2/kSlotWarps=4 raises active warps/SM from 7.76 (4x2) to 31.0
+    // (1 full wave, 64 regs) while keeping 2 slots/warp LUT amortisation.
+    if constexpr (FmtMode != TABLE_FMT_DYNAMIC) {
+      if (smCount >= 64) {
+        if constexpr (FmtMode == TABLE_FMT_TC2 || FmtMode == TABLE_FMT_TC3) {
+          if (blocksPerRow <= 16) {
+            return launch_moe_table_down_accum_slot_dp4a<FmtMode, 2, 4>(
+                qDown, scalesDown, descDown, expertIds, expertWeights, actXq,
+                actXs, out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
+                numExperts, stream);
+          }
+        }
+        return launch_moe_table_down_accum_slot_dp4a<FmtMode, 2, 8>(
+            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
+            out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
+            numExperts, stream);
+      }
+    }
     if constexpr (FmtMode == TABLE_FMT_TC2 || FmtMode == TABLE_FMT_TC3 ||
                   FmtMode == TABLE_FMT_TQ) {
       if (blocksPerRow <= 16) {
         // Amortise the 2 KiB SMEM LUT load across 4+ slots per warp on short
         // rows instead of running 8 warps for a single 16-block step each.
-        constexpr int kSlotWarps = 2;
-        return static_cast<int>(mantle_launch_pdl(
-            stream, grid, kSlotWarps * QD_WARP, 0,
-            moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>,
+        return launch_moe_table_down_accum_slot_dp4a<FmtMode, 4, 2>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-            out, accumulate, rows, cols, blocksPerRow, topK, numExperts));
+            out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
+            numExperts, stream);
       }
     }
-    constexpr int kSlotWarps = 8;
-    return static_cast<int>(mantle_launch_pdl(
-        stream, grid, kSlotWarps * QD_WARP, 0,
-        moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>,
+    return launch_moe_table_down_accum_slot_dp4a<FmtMode, 4, 8>(
         qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-        out, accumulate, rows, cols, blocksPerRow, topK, numExperts));
+        out, accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+        stream);
   } else if (topK >= 4 && rows >= 256) {
-    constexpr int kRows = 2;
-    constexpr int kSlotWarps = 4;
-    const unsigned rowBlocks =
-        static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
-    const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    return static_cast<int>(mantle_launch_pdl(
-        stream, grid, kSlotWarps * QD_WARP, 0,
-        moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>,
+    return launch_moe_table_down_accum_slot_dp4a<FmtMode, 2, 4>(
         qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-        out, accumulate, rows, cols, blocksPerRow, topK, numExperts));
+        out, accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+        stream);
   } else {
     const bool useHalfWarp = (blocksPerRow <= 16 && topK >= 2);
     if (rows >= 512) {
@@ -1663,6 +1720,19 @@ inline int launch_moe_table_down_accum_dp4a_typed(
           stream);
     }
   }
+}
+
+template <int FmtMode>
+inline int launch_moe_table_down_accum_dp4a_typed(
+    const uint8_t *qDown, const uint16_t *scalesDown,
+    const QuantTableExpertDesc *descDown, const int *expertIds,
+    const float *expertWeights, const int8_t *actXq, const float *actXs,
+    float *out, int accumulate, int rows, int cols, int blocksPerRow,
+    int nTokens, int topK, int numExperts, cudaStream_t stream) {
+  return launch_moe_table_down_accum_dp4a_typed_for_sm<FmtMode>(
+      qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+      accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+      qd_device_sm_count(), stream);
 }
 
 template <typename Format>

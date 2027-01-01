@@ -47,12 +47,13 @@ use crate::{
     l2_clip_headwise_in_place, l2_clip_log_scale_headwise_in_place,
     l2_clip_log_scale_headwise_in_place_dev, log_scale_positions_in_place, logit_softcap,
     logit_softcap_n, message_gate_down, message_gate_down_batch3, message_gate_up_blend,
-    message_gate_up_blend_batch3, mul_sigmoid, mul_sigmoid_quant, rel_bias_table, rms0_concat_pair,
-    rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
-    set_u8_at, small_bf16_matvec_f32, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
-    store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
-    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
-    supports_fused_out_gate_quant, tanh_gated_blend_in_place,
+    message_gate_up_blend_batch3, message_gate_up_blend_rmsnorm_quant, mul_sigmoid,
+    mul_sigmoid_quant, rel_bias_table, rms0_concat_pair, rms0_headwise_in_place, rmsnorm,
+    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, set_u8_at, small_bf16_matvec_f32,
+    store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_fp4, store_kv_pairs_fp4_dev, store_kv_pairs_q8_row_broadcast,
+    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, supports_fused_out_gate_quant,
+    tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -4828,52 +4829,124 @@ fn run_looped_layer(
             .controllers
             .as_ref()
             .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
-        run_message_gate(
-            cuda,
-            blas,
-            mode,
-            &ctrl.mlp,
-            &mut ls.mlp_input,
-            &ls.message_out,
-            3,
-            hidden,
-            eps,
-            &mut ls.gate_concat,
-            &mut ls.gate_rank,
-            &mut ls.gate_forget,
-            &mut ls.gate_gain,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
-        drop(_mg);
-        let section = span!(
-            cuda,
-            Op::RmsNorm,
-            cost::norm(hidden, ffn_ready),
-            "L{index} ffn_norm [1x{hidden}]"
-        );
-        let _p = PhaseScope::new(cuda, Phase::FfnNorm);
-        ResidualRmsNorm {
-            x: &mut ls.mlp_input,
-            branch: None,
-            post_weight: None,
-            scale: 1.0,
-            norm_weight: ffn_norm,
-            out: &mut ls.mlp_normed,
-            quant: ffn_ready.map(|cols| QuantTarget {
-                xq: &mut scratch.x_quant,
-                xs: &mut scratch.x_scale,
-                cols,
-            }),
-            eps,
-            n: hidden,
-            round_x: false,
-            round_norm: false,
+        let can_fuse_mg_norm = ctrl.mlp.rank <= 256
+            && matches!(
+                (&ctrl.mlp.forget.layout, &ctrl.mlp.gain.layout),
+                (ResidentLayout::DenseBf16, ResidentLayout::DenseBf16)
+                    | (ResidentLayout::DenseF32, ResidentLayout::DenseF32)
+            )
+            && ctrl.mlp.forget.stride == ctrl.mlp.rank
+            && ctrl.mlp.gain.stride == ctrl.mlp.rank
+            && ffn_ready.is_none_or(|cols| cols == hidden);
+        if can_fuse_mg_norm {
+            let msg_offset = 3 * hidden;
+            if matches!(
+                ctrl.mlp.down.layout,
+                ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+            ) && ctrl.mlp.down.stride == 2 * hidden
+            {
+                message_gate_down(
+                    cuda,
+                    &mut ls.gate_rank,
+                    &ls.mlp_input,
+                    &ls.message_out,
+                    msg_offset,
+                    &ctrl.mlp.down.buffers.primary,
+                    eps,
+                    hidden,
+                    ctrl.mlp.rank,
+                )?;
+            } else {
+                rms0_concat_pair(
+                    cuda,
+                    &mut ls.gate_concat,
+                    &ls.mlp_input,
+                    &ls.message_out,
+                    msg_offset,
+                    eps,
+                    hidden,
+                    1,
+                )?;
+                project(
+                    cuda,
+                    blas,
+                    mode,
+                    &ctrl.mlp.down,
+                    &mut ls.gate_rank,
+                    &ls.gate_concat,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                )?;
+            }
+            message_gate_up_blend_rmsnorm_quant(
+                cuda,
+                &mut ls.mlp_input,
+                &mut ls.mlp_normed,
+                &ls.message_out,
+                msg_offset,
+                &ls.gate_rank,
+                &ctrl.mlp.forget.buffers.primary,
+                &ctrl.mlp.gain.buffers.primary,
+                ffn_norm,
+                eps,
+                hidden,
+                ctrl.mlp.rank,
+                ffn_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+            )?;
+            drop(_mg);
+        } else {
+            run_message_gate(
+                cuda,
+                blas,
+                mode,
+                &ctrl.mlp,
+                &mut ls.mlp_input,
+                &ls.message_out,
+                3,
+                hidden,
+                eps,
+                &mut ls.gate_concat,
+                &mut ls.gate_rank,
+                &mut ls.gate_forget,
+                &mut ls.gate_gain,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+            drop(_mg);
+            let section = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(hidden, ffn_ready),
+                "L{index} ffn_norm [1x{hidden}]"
+            );
+            let _p = PhaseScope::new(cuda, Phase::FfnNorm);
+            ResidualRmsNorm {
+                x: &mut ls.mlp_input,
+                branch: None,
+                post_weight: None,
+                scale: 1.0,
+                norm_weight: ffn_norm,
+                out: &mut ls.mlp_normed,
+                quant: ffn_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps,
+                n: hidden,
+                round_x: false,
+                round_norm: false,
+            }
+            .run(cuda)?;
+            drop(_p);
+            drop(section);
         }
-        .run(cuda)?;
-        drop(_p);
-        drop(section);
     }
     let _p = PhaseScope::new(cuda, Phase::Ffn);
     let mut ran_routed = false;

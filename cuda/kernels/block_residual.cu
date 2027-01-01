@@ -550,48 +550,50 @@ __global__ void message_gate_down_batch3_kernel(MessageGateBatch3Params p) {
     MANTLE_PDL_TRIGGER();
 }
 
+__device__ __forceinline__ float stream_mix_bf16_dot8(
+    uint4 w, float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7
+) {
+    float d = 0.0f;
+    d = fmaf(__uint_as_float((w.x & 0xffffu) << 16), x0, d);
+    d = fmaf(__uint_as_float(w.x & 0xffff0000u), x1, d);
+    d = fmaf(__uint_as_float((w.y & 0xffffu) << 16), x2, d);
+    d = fmaf(__uint_as_float(w.y & 0xffff0000u), x3, d);
+    d = fmaf(__uint_as_float((w.z & 0xffffu) << 16), x4, d);
+    d = fmaf(__uint_as_float(w.z & 0xffff0000u), x5, d);
+    d = fmaf(__uint_as_float((w.w & 0xffffu) << 16), x6, d);
+    d = fmaf(__uint_as_float(w.w & 0xffff0000u), x7, d);
+    return d;
+}
+
 template <bool IsBf16>
-__device__ __forceinline__ void mg_up_blend_slot(
-    float* __restrict__ input,
+__device__ __forceinline__ float mg_up_blend_row(
+    const float* __restrict__ input,
     const float* __restrict__ msg,
-    const float* __restrict__ rank_in,
+    const float* __restrict__ s_rank,
     const void* __restrict__ w_forget,
     const void* __restrict__ w_gain,
-    int hidden,
-    int rank
+    int i,
+    int rank,
+    int lane
 ) {
-    __shared__ float s_rank[256];
-    const int tid = threadIdx.x;
-    for (int r = tid; r < rank; r += blockDim.x) {
-        s_rank[r] = rank_in[r];
-    }
-    __syncthreads();
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int i = blockIdx.x * 4 + warp;
-    if (i >= hidden) return;
-
     const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(rank);
     float f_acc = 0.0f;
     float g_acc = 0.0f;
     if constexpr (IsBf16) {
         const uint16_t* wf = static_cast<const uint16_t*>(w_forget) + row_off;
         const uint16_t* wg = static_cast<const uint16_t*>(w_gain) + row_off;
-        if ((rank & 1) == 0 &&
-            (((reinterpret_cast<uintptr_t>(wf) | reinterpret_cast<uintptr_t>(wg)) & 3u) == 0)) {
-            const int r2 = rank >> 1;
-            const uint32_t* wf2 = reinterpret_cast<const uint32_t*>(wf);
-            const uint32_t* wg2 = reinterpret_cast<const uint32_t*>(wg);
-            for (int k2 = lane; k2 < r2; k2 += 32) {
-                const uint32_t fp = __ldg(wf2 + k2);
-                const uint32_t gp = __ldg(wg2 + k2);
-                const float r0 = s_rank[k2 * 2];
-                const float r1 = s_rank[k2 * 2 + 1];
-                f_acc = fmaf(__uint_as_float((fp & 0xffffu) << 16), r0, f_acc);
-                f_acc = fmaf(__uint_as_float(fp & 0xffff0000u), r1, f_acc);
-                g_acc = fmaf(__uint_as_float((gp & 0xffffu) << 16), r0, g_acc);
-                g_acc = fmaf(__uint_as_float(gp & 0xffff0000u), r1, g_acc);
+        if ((rank & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(wf) | reinterpret_cast<uintptr_t>(wg)) & 15u) == 0)) {
+            const int r8 = rank >> 3;
+            const uint4* wf8 = reinterpret_cast<const uint4*>(wf);
+            const uint4* wg8 = reinterpret_cast<const uint4*>(wg);
+            for (int k8 = lane; k8 < r8; k8 += 32) {
+                const uint4 fp = __ldg(wf8 + k8);
+                const uint4 gp = __ldg(wg8 + k8);
+                const float4 r0 = *reinterpret_cast<const float4*>(s_rank + k8 * 8);
+                const float4 r1 = *reinterpret_cast<const float4*>(s_rank + k8 * 8 + 4);
+                f_acc += stream_mix_bf16_dot8(fp, r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w);
+                g_acc += stream_mix_bf16_dot8(gp, r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w);
             }
         } else {
             for (int r = lane; r < rank; r += 32) {
@@ -610,7 +612,37 @@ __device__ __forceinline__ void mg_up_blend_slot(
     f_acc = warp_reduce_sum(f_acc);
     g_acc = warp_reduce_sum(g_acc);
     if (lane == 0) {
-        input[i] = (1.0f - tanhf(f_acc)) * input[i] + tanhf(g_acc) * msg[i];
+        return (1.0f - tanhf(f_acc)) * input[i] + tanhf(g_acc) * msg[i];
+    }
+    return 0.0f;
+}
+
+template <bool IsBf16>
+__device__ __forceinline__ void mg_up_blend_slot(
+    float* __restrict__ input,
+    const float* __restrict__ msg,
+    const float* __restrict__ rank_in,
+    const void* __restrict__ w_forget,
+    const void* __restrict__ w_gain,
+    int hidden,
+    int rank
+) {
+    __shared__ __align__(16) float s_rank[256];
+    const int tid = threadIdx.x;
+    for (int r = tid; r < rank; r += blockDim.x) {
+        s_rank[r] = rank_in[r];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int i = blockIdx.x * 4 + warp;
+    if (i >= hidden) return;
+
+    const float blended = mg_up_blend_row<IsBf16>(
+        input, msg, s_rank, w_forget, w_gain, i, rank, lane);
+    if (lane == 0) {
+        input[i] = blended;
     }
 }
 
@@ -901,21 +933,6 @@ int launch_message_gate_up_blend(
 // and `mixer.inject` in DenseBf16, so the DenseBf16 resident stages every
 // activation through a f32->bf16 copy and a cuBLAS matvec. These kernels read
 // the f32 activation directly against the bf16 weight rows.
-__device__ __forceinline__ float stream_mix_bf16_dot8(
-    uint4 w, float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7
-) {
-    float d = 0.0f;
-    d = fmaf(__uint_as_float((w.x & 0xffffu) << 16), x0, d);
-    d = fmaf(__uint_as_float(w.x & 0xffff0000u), x1, d);
-    d = fmaf(__uint_as_float((w.y & 0xffffu) << 16), x2, d);
-    d = fmaf(__uint_as_float(w.y & 0xffff0000u), x3, d);
-    d = fmaf(__uint_as_float((w.z & 0xffffu) << 16), x4, d);
-    d = fmaf(__uint_as_float(w.z & 0xffff0000u), x5, d);
-    d = fmaf(__uint_as_float((w.w & 0xffffu) << 16), x6, d);
-    d = fmaf(__uint_as_float(w.w & 0xffff0000u), x7, d);
-    return d;
-}
-
 __device__ __forceinline__ float stream_mix_bf16_dot_f32(
     const uint16_t* __restrict__ row,
     const float* __restrict__ x,
@@ -1157,6 +1174,229 @@ __global__ void stream_mix_up_reduce_quant_bf16_kernel(
         }
     }
     MANTLE_PDL_TRIGGER();
+}
+
+constexpr int kMgNormMaxCoopCtas = 128;
+__device__ float g_mg_norm_sum_sq[2] = {0.0f, 0.0f};
+__device__ uint32_t g_mg_norm_epoch = 0u;
+
+// Fused MessageGateUpBlend + RMSNorm + optional Q8 quantisation.
+// Each CTA owns a contiguous span of 32-element Q8 blocks so quantisation stays
+// local to a single warp.
+//   SYNC_MODE == 0: single-CTA fallback (small hidden or no coop launch).
+//   SYNC_MODE == 1: Hopper (sm_90+) 8-CTA Thread Block Cluster via DSMEM.
+//   SYNC_MODE == 2: multi-CTA cooperative grid (< sm_90) via ping-pong scalar.
+template <bool IsBf16, int SYNC_MODE, int SMEM_CAP>
+__global__ void message_gate_up_blend_rmsnorm_quant_kernel(
+    float* __restrict__ input,
+    float* __restrict__ norm_out,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    const float* __restrict__ msg,
+    const float* __restrict__ rank_vec,
+    const void* __restrict__ w_forget,
+    const void* __restrict__ w_gain,
+    const float* __restrict__ norm_w,
+    float eps,
+    int hidden,
+    int rank
+) {
+    __shared__ __align__(16) float s_rank[256];
+    __shared__ float s_blended[SMEM_CAP];
+    __shared__ float s_warp_sq[32];
+    __shared__ float s_sum_sq;
+    __shared__ float s_inv_rms;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int num_warps = blockDim.x >> 5;
+
+    const int n_ctas = (SYNC_MODE == 1) ? 8 : ((SYNC_MODE == 2) ? static_cast<int>(gridDim.x) : 1);
+    const int cta_rank = (SYNC_MODE == 0) ? 0 : static_cast<int>(blockIdx.x);
+    const uint32_t slot = (SYNC_MODE == 2) ? (g_mg_norm_epoch & 1u) : 0u;
+    const int n_blocks32 = (hidden + 31) >> 5;
+    const int blks_per_cta = (n_blocks32 + n_ctas - 1) / n_ctas;
+    const int cta_blk_start = cta_rank * blks_per_cta;
+    const int cta_blk_end = min(cta_blk_start + blks_per_cta, n_blocks32);
+    const int col_start = cta_blk_start << 5;
+    const int col_end = min(cta_blk_end << 5, hidden);
+    const int local_n = (col_end > col_start) ? (col_end - col_start) : 0;
+    const bool use_smem = (local_n <= SMEM_CAP);
+
+    MANTLE_PDL_WAIT();
+    if constexpr (SYNC_MODE == 2) {
+        if (cta_rank == 0 && tid == 0) {
+            g_mg_norm_sum_sq[slot ^ 1u] = 0.0f;
+        }
+    }
+    for (int r = tid; r < rank; r += blockDim.x) {
+        s_rank[r] = __ldg(rank_vec + r);
+    }
+    __syncthreads();
+
+    float local_sum_sq = 0.0f;
+    for (int local_i = warp; local_i < local_n; local_i += num_warps) {
+        const int i = col_start + local_i;
+        const float blended = mg_up_blend_row<IsBf16>(
+            input, msg, s_rank, w_forget, w_gain, i, rank, lane);
+        if (lane == 0) {
+            if (use_smem) {
+                s_blended[local_i] = blended;
+            } else {
+                input[i] = blended;
+            }
+            local_sum_sq = fmaf(blended, blended, local_sum_sq);
+        }
+    }
+
+    if (lane == 0) {
+        s_warp_sq[warp] = local_sum_sq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < num_warps) ? s_warp_sq[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) {
+            if constexpr (SYNC_MODE == 1) {
+                s_sum_sq = v;
+            } else if constexpr (SYNC_MODE == 2) {
+                atomicAdd(&g_mg_norm_sum_sq[slot], v);
+            } else {
+                s_inv_rms = rsqrtf(v / static_cast<float>(hidden) + eps);
+            }
+        }
+    }
+
+    float inv_rms = 0.0f;
+    if constexpr (SYNC_MODE == 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        namespace cg = cooperative_groups;
+        cg::cluster_group cluster = cg::this_cluster();
+        cluster.sync();
+        if (tid == 0) {
+            float total_sq = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                total_sq += *cluster.map_shared_rank(&s_sum_sq, r);
+            }
+            s_inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+        }
+        cluster.sync();
+#else
+        __syncthreads();
+        if (tid == 0) {
+            s_inv_rms = rsqrtf(s_sum_sq / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+#endif
+        inv_rms = s_inv_rms;
+    } else if constexpr (SYNC_MODE == 2) {
+        namespace cg = cooperative_groups;
+        cg::this_grid().sync();
+        inv_rms = rsqrtf(g_mg_norm_sum_sq[slot] / static_cast<float>(hidden) + eps);
+        if (cta_rank == 0 && tid == 0) {
+            g_mg_norm_epoch = slot ^ 1u;
+        }
+    } else {
+        __syncthreads();
+        inv_rms = s_inv_rms;
+    }
+
+    const int n_local_blks = (cta_blk_end > cta_blk_start) ? (cta_blk_end - cta_blk_start) : 0;
+    for (int b = warp; b < n_local_blks; b += num_warps) {
+        const int blk = cta_blk_start + b;
+        const int i = (blk << 5) + lane;
+        const int valid = i < hidden;
+        float val = 0.0f;
+        if (valid) {
+            const float x = use_smem ? s_blended[(b << 5) + lane] : input[i];
+            if (use_smem) {
+                input[i] = x;
+            }
+            val = x * inv_rms * __ldg(norm_w + i);
+            norm_out[i] = val;
+        }
+        if (xq != nullptr) {
+            mantle_quantize_block_32(val, valid, lane, xq, xs, blk);
+        }
+    }
+    MANTLE_PDL_TRIGGER();
+}
+
+template <bool BF16>
+inline int mg_norm_coop_max_ctas() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        int coop = 0;
+        int sm = bf16_stream_mix_sm_count();
+        int bpsm = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess &&
+            coop != 0 && sm > 0 &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &bpsm, message_gate_up_blend_rmsnorm_quant_kernel<BF16, 2, 256>, 256, 0) ==
+                cudaSuccess &&
+            bpsm > 0) {
+            const int max_ctas = sm * bpsm;
+            cached = (max_ctas > kMgNormMaxCoopCtas) ? kMgNormMaxCoopCtas : max_ctas;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached;
+}
+
+template <bool BF16, typename WeightPtr>
+int launch_message_gate_up_blend_rmsnorm_quant(
+    float* input,
+    float* norm_out,
+    int8_t* xq,
+    float* xs,
+    const float* message_all,
+    int message_offset,
+    const float* rank_vec,
+    WeightPtr w_forget,
+    WeightPtr w_gain,
+    const float* norm_w,
+    float eps,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    if (!input || !norm_out || !message_all || message_offset < 0 || !rank_vec ||
+        !w_forget || !w_gain || !norm_w || hidden <= 0 || rank <= 0 || rank > 256) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && !xs) {
+        return cudaErrorInvalidValue;
+    }
+    const float* msg = message_all + static_cast<size_t>(message_offset);
+    if (mantle_device_cc_at_least<9>()) {
+        return static_cast<int>(launch_cluster_pdl(
+            stream, dim3(8), dim3(512), 8,
+            message_gate_up_blend_rmsnorm_quant_kernel<BF16, 1, 1024>,
+            input, norm_out, xq, xs, msg, rank_vec, w_forget, w_gain, norm_w, eps, hidden, rank));
+    }
+    const int n_blocks32 = (hidden + 31) >> 5;
+    const int max_coop = mg_norm_coop_max_ctas<BF16>();
+    if (n_blocks32 > 1 && max_coop >= 2) {
+        const int grid = (n_blocks32 < max_coop) ? n_blocks32 : max_coop;
+        const void* wf_void = static_cast<const void*>(w_forget);
+        const void* wg_void = static_cast<const void*>(w_gain);
+        void* args[] = {
+            &input, &norm_out, &xq, &xs, &msg, &rank_vec,
+            &wf_void, &wg_void, &norm_w, &eps, &hidden, &rank
+        };
+        return static_cast<int>(cudaLaunchCooperativeKernel(
+            reinterpret_cast<void*>(message_gate_up_blend_rmsnorm_quant_kernel<BF16, 2, 256>),
+            dim3(grid), dim3(256), args, 0, stream));
+    }
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(1), dim3(512), 0,
+        message_gate_up_blend_rmsnorm_quant_kernel<BF16, 0, 4096>,
+        input, norm_out, xq, xs, msg, rank_vec, w_forget, w_gain, norm_w, eps, hidden, rank));
 }
 
 } // namespace
@@ -1489,6 +1729,48 @@ int mantleCudaMessageGateUpBlendBF16(
 ) {
     return launch_message_gate_up_blend<true>(
         input, message, message_offset, rank_in, w_forget, w_gain, hidden, rank, stream);
+}
+
+int mantleCudaMessageGateUpBlendRmsNormQuantF32(
+    float* input,
+    float* norm_out,
+    int8_t* xq,
+    float* xs,
+    const float* message_all,
+    int message_offset,
+    const float* rank_vec,
+    const float* w_forget,
+    const float* w_gain,
+    const float* norm_w,
+    float eps,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    return launch_message_gate_up_blend_rmsnorm_quant<false>(
+        input, norm_out, xq, xs, message_all, message_offset, rank_vec, w_forget, w_gain, norm_w,
+        eps, hidden, rank, stream);
+}
+
+int mantleCudaMessageGateUpBlendRmsNormQuantBF16(
+    float* input,
+    float* norm_out,
+    int8_t* xq,
+    float* xs,
+    const float* message_all,
+    int message_offset,
+    const float* rank_vec,
+    const uint16_t* w_forget,
+    const uint16_t* w_gain,
+    const float* norm_w,
+    float eps,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    return launch_message_gate_up_blend_rmsnorm_quant<true>(
+        input, norm_out, xq, xs, message_all, message_offset, rank_vec, w_forget, w_gain, norm_w,
+        eps, hidden, rank, stream);
 }
 
 int mantleCudaBlockResidualRmsNormQuantF32(

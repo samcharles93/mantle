@@ -3231,6 +3231,40 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateUpBlendRmsNormQuantF32(
+        input: *mut f32,
+        norm_out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        message_all: *const f32,
+        message_offset: i32,
+        rank_vec: *const f32,
+        w_forget: *const f32,
+        w_gain: *const f32,
+        norm_w: *const f32,
+        eps: f32,
+        hidden: i32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateUpBlendRmsNormQuantBF16(
+        input: *mut f32,
+        norm_out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        message_all: *const f32,
+        message_offset: i32,
+        rank_vec: *const f32,
+        w_forget: *const u16,
+        w_gain: *const u16,
+        norm_w: *const f32,
+        eps: f32,
+        hidden: i32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaBlockResidualRmsNormQuantF32(
         stack: *const f32,
         cur: *const f32,
@@ -3500,6 +3534,14 @@ unsafe extern "C" {
         rows1: i32,
         x: *const f32,
         n: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaSmallF32MatVecF32(
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
         cols: i32,
         stream: CudaStream,
     ) -> i32;

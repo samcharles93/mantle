@@ -31,7 +31,7 @@ __global__ void rmsnorm_grouped_reg_f32_kernel(
     float* os = out + x_offset;
     const float* wb_row = WRITE_BACK ? (wb_out + (size_t)row * (size_t)hidden) : nullptr;
 
-    __shared__ float shmem[8];
+    __shared__ float shmem[32];
     __shared__ float scale;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -307,27 +307,33 @@ static int launch_rmsnorm_grouped(
     if (hidden < 128) block = 64;
     int grid = n_rows * streams;
     if (inject_bf16 == nullptr) {
-        const int per_thread = (hidden + block - 1) / block;
+        int reg_block = block;
+        if (hidden >= 1024) {
+            reg_block = 1024;
+        } else if (hidden >= 512) {
+            reg_block = 512;
+        }
+        const int per_thread = (hidden + reg_block - 1) / reg_block;
         if (per_thread <= 1) {
             return static_cast<int>(mantle_launch_pdl(
-                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 1>,
-                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+                stream, dim3(grid), dim3(reg_block), 0,
+                rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 1>, out, x, wb_out, wb_inject, weight,
+                xq, xs, eps, hidden, streams));
         } else if (per_thread <= 2) {
             return static_cast<int>(mantle_launch_pdl(
-                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 2>,
-                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+                stream, dim3(grid), dim3(reg_block), 0,
+                rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 2>, out, x, wb_out, wb_inject, weight,
+                xq, xs, eps, hidden, streams));
         } else if (per_thread <= 4) {
             return static_cast<int>(mantle_launch_pdl(
-                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 4>,
-                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+                stream, dim3(grid), dim3(reg_block), 0,
+                rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 4>, out, x, wb_out, wb_inject, weight,
+                xq, xs, eps, hidden, streams));
         } else if (per_thread <= 8) {
             return static_cast<int>(mantle_launch_pdl(
-                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 8>,
-                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
-        } else if (per_thread <= 16) {
-            return static_cast<int>(mantle_launch_pdl(
-                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 16>,
-                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+                stream, dim3(grid), dim3(reg_block), 0,
+                rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 8>, out, x, wb_out, wb_inject, weight,
+                xq, xs, eps, hidden, streams));
         }
     }
     return static_cast<int>(mantle_launch_pdl(
@@ -375,55 +381,6 @@ inline cudaError_t launch_cluster_pdl(
     cfg.attrs = attrs;
     cfg.numAttrs = 2;
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<ActTypes>(args)...);
-}
-
-// 4-CTA Hopper cluster quantisation: each CTA owns 8 contiguous columns, so a
-// 4-CTA cluster owns one 32-element block (`blk = blockIdx.x >> 2`). Matches
-// `mantle_quantize_block_32` bit-for-bit using DSMEM without global scratch.
-template <bool CLUSTER_QUANT>
-__device__ __forceinline__ void stream_mix_cluster_quant_8(
-    int col_base,
-    int8_t* __restrict__ out_xq,
-    float* __restrict__ out_xs,
-    int warp,
-    int lane,
-    const float* s_out,
-    float* s_amax) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (CLUSTER_QUANT) {
-        __syncthreads();
-        if (warp == 0) {
-            float amax = (lane < 8) ? fabsf(s_out[lane]) : 0.0f;
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            if (lane == 0) *s_amax = amax;
-        }
-        __syncthreads();
-        auto cluster = cooperative_groups::this_cluster();
-        cluster.sync();
-        if (warp == 0 && lane < 8) {
-            const float g_amax = fmaxf(
-                fmaxf(*cluster.map_shared_rank(s_amax, 0), *cluster.map_shared_rank(s_amax, 1)),
-                fmaxf(*cluster.map_shared_rank(s_amax, 2), *cluster.map_shared_rank(s_amax, 3)));
-            const float d = g_amax > 0.0f ? g_amax * (1.0f / 127.0f) : 0.0f;
-            int quantized = 0;
-            if (d > 0.0f) {
-                const float scaled = s_out[lane] * (1.0f / d);
-                quantized = __float2int_rn(scaled);
-                quantized = max(-127, min(127, quantized));
-            }
-            out_xq[static_cast<size_t>(col_base) + lane] = static_cast<int8_t>(quantized);
-            if (cluster.block_rank() == 0 && lane == 0) {
-                out_xs[static_cast<int>(blockIdx.x) >> 2] = d;
-            }
-        }
-        cluster.sync();
-    }
-#else
-    (void)col_base; (void)out_xq; (void)out_xs;
-    (void)warp; (void)lane; (void)s_out; (void)s_amax;
-#endif
 }
 
 // 8-CTA Hopper cluster RHT-64 quantisation: each CTA owns 8 contiguous columns,
@@ -670,7 +627,7 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
 // 512 threads (32 half-warps) cover all 32 output columns in one pass. For
 // STREAMS == 4, swizzling the stream index by `warp` spreads accesses across
 // the 512 KiB power-of-two stream stride while keeping register count <= 32.
-template <int STREAMS, int COLS_PER_CTA = 32, bool CLUSTER_QUANT = false>
+template <int STREAMS, int COLS_PER_CTA = 32>
 __global__ void __launch_bounds__(COLS_PER_CTA * 16, (COLS_PER_CTA == 32) ? 3 : 8)
 stream_mix_up_reduce_quant_dp4a_256_kernel(
     float* __restrict__ mixed,
@@ -685,12 +642,10 @@ stream_mix_up_reduce_quant_dp4a_256_kernel(
     int up_bpr,
     int streams) {
     static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8, "unsupported COLS_PER_CTA");
-    static_assert(!CLUSTER_QUANT || COLS_PER_CTA == 8, "CLUSTER_QUANT requires COLS_PER_CTA == 8");
     constexpr int NWARPS = COLS_PER_CTA / 2;
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
-    __shared__ float s_out[(COLS_PER_CTA == 32) ? 32 : (CLUSTER_QUANT ? 8 : 1)];
-    __shared__ float s_amax;
+    __shared__ float s_out[(COLS_PER_CTA == 32) ? 32 : 1];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -737,7 +692,6 @@ stream_mix_up_reduce_quant_dp4a_256_kernel(
                 s_out[c] = out_val;
             } else {
                 mixed[col] = out_val;
-                if constexpr (CLUSTER_QUANT) s_out[c] = out_val;
             }
         }
     } else {
@@ -762,7 +716,6 @@ stream_mix_up_reduce_quant_dp4a_256_kernel(
                 s_out[c] = out_val;
             } else {
                 mixed[col] = out_val;
-                if constexpr (CLUSTER_QUANT) s_out[c] = out_val;
             }
         }
     }
@@ -776,8 +729,6 @@ stream_mix_up_reduce_quant_dp4a_256_kernel(
                 mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
             }
         }
-    } else if constexpr (CLUSTER_QUANT) {
-        stream_mix_cluster_quant_8<true>(col_base, out_xq, out_xs, warp, lane, s_out, &s_amax);
     }
     MANTLE_PDL_TRIGGER();
 }
@@ -906,7 +857,8 @@ stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     int up_gshift,
     int streams) {
     static_assert(COLS_PER_CTA == 32 || COLS_PER_CTA == 8, "unsupported COLS_PER_CTA");
-    static_assert(!CLUSTER_QUANT || COLS_PER_CTA == 8, "CLUSTER_QUANT requires COLS_PER_CTA == 8");
+    static_assert(!CLUSTER_QUANT || (COLS_PER_CTA == 8 && OUT_RHT64),
+                  "CLUSTER_QUANT requires COLS_PER_CTA == 8 and OUT_RHT64");
     static_assert(!OUT_RHT64 || COLS_PER_CTA == 32 || CLUSTER_QUANT,
                   "OUT_RHT64 requires COLS_PER_CTA == 32 or CLUSTER_QUANT");
     constexpr int NWARPS = COLS_PER_CTA / 2;
@@ -916,7 +868,6 @@ stream_mix_up_reduce_quant_table_dp4a_256_kernel(
     __shared__ alignas(16) int8_t s_low_q[256];
     __shared__ float s_low_s[8];
     __shared__ float s_out[(COLS_PER_CTA == 32) ? (OUT_RHT64 ? 64 : 32) : (CLUSTER_QUANT ? 8 : 1)];
-    __shared__ float s_amax;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1023,11 +974,7 @@ stream_mix_up_reduce_quant_table_dp4a_256_kernel(
             }
         }
     } else if constexpr (CLUSTER_QUANT) {
-        if constexpr (OUT_RHT64) {
-            stream_mix_cluster_rht64_quant_8(out_xq, out_xs, warp, lane, s_out);
-        } else {
-            stream_mix_cluster_quant_8<true>(col_base, out_xq, out_xs, warp, lane, s_out, &s_amax);
-        }
+        stream_mix_cluster_rht64_quant_8(out_xq, out_xs, warp, lane, s_out);
     }
     MANTLE_PDL_TRIGGER();
 }
@@ -1708,9 +1655,11 @@ static int launch_rmsnorm_grouped_rht64(
     if constexpr (WRITE_BACK) {
         if (!wb_out || !wb_inject) return cudaErrorInvalidValue;
     }
-    int block = 256;
-    if (hidden < 512) block = 128;
-    if (hidden < 256) block = 64;
+    int block = 1024;
+    if (hidden <= 1024) block = 512;
+    if (hidden <= 512) block = 256;
+    if (hidden <= 256) block = 128;
+    if (hidden <= 128) block = 64;
     const int grid = n_rows * streams;
     const int per_thread = (hidden + block - 1) / block;
     if (per_thread <= 2) {
@@ -1832,22 +1781,6 @@ static int launch_stream_mix_up_reduce_quant_table(
             return static_cast<int>(mantle_launch_pdl(
                 stream, dim3(grid64), dim3(512), 0,
                 stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 32, false, true>,
-                mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
-                streams));
-        }
-        if (out_xq != nullptr && mantle_device_cc_at_least<9>() && grid < sms &&
-            (hidden % 32) == 0) {
-            const int grid8 = hidden / 8;
-            if (streams == 4) {
-                return static_cast<int>(launch_cluster_pdl<4>(
-                    stream, dim3(grid8), dim3(128), 0,
-                    stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 4, 8, true>,
-                    mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
-                    streams));
-            }
-            return static_cast<int>(launch_cluster_pdl<4>(
-                stream, dim3(grid8), dim3(128), 0,
-                stream_mix_up_reduce_quant_table_dp4a_256_kernel<Format, 0, 8, true>,
                 mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, up_gpr, up_gshift,
                 streams));
         }
@@ -2484,20 +2417,6 @@ int mantleCudaStreamMixUpReduceQuantDp4aF32(
     int grid = hidden / 32;
     const int sms = stream_mix_sm_count();
     if (rank == 256 && streams <= 4) {
-        if (out_xq != nullptr && mantle_device_cc_at_least<9>() && grid < sms &&
-            (hidden % 32) == 0) {
-            const int grid8 = hidden / 8;
-            if (streams == 4) {
-                return static_cast<int>(launch_cluster_pdl<4>(
-                    stream, dim3(grid8), dim3(128), 0,
-                    stream_mix_up_reduce_quant_dp4a_256_kernel<4, 8, true>, mixed, out_xq, out_xs,
-                    low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
-            }
-            return static_cast<int>(launch_cluster_pdl<4>(
-                stream, dim3(grid8), dim3(128), 0,
-                stream_mix_up_reduce_quant_dp4a_256_kernel<0, 8, true>, mixed, out_xq, out_xs, low,
-                normed, up_q, up_s, hidden, rank, up_bpr, streams));
-        }
         if (out_xq == nullptr && grid < sms && (hidden % 8) == 0) {
             const int grid8 = hidden / 8;
             if (streams == 4) {

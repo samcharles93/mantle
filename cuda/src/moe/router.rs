@@ -2,7 +2,7 @@
 
 use crate::{
     Blas, Cuda, CudaError, DType, DeviceBuffer, GemmShape, convert_f32_to_bf16_n, moe_router,
-    small_bf16_matvec_f32,
+    small_bf16_matvec_f32, small_f32_matvec_f32,
 };
 use mantle_engine::RouterScore;
 
@@ -56,7 +56,7 @@ pub(super) fn project_router_row(
 
 pub(super) fn project_router_row_opt(
     cuda: &Cuda,
-    blas: Option<&Blas>,
+    _blas: Option<&Blas>,
     logits: &mut DeviceBuffer,
     router: &DeviceBuffer,
     x: &DeviceBuffer,
@@ -65,12 +65,7 @@ pub(super) fn project_router_row_opt(
 ) -> Result<(), CudaError> {
     match router.dtype() {
         DType::BF16 => small_bf16_matvec_f32(cuda, router, x, logits, experts, hidden),
-        DType::F32 => {
-            let blas = blas.ok_or_else(|| {
-                CudaError::invalid("router matvec", "F32 router matvec requires cuBLAS handle")
-            })?;
-            blas.matvec_f32(logits, router, x, experts, hidden, hidden)
-        }
+        DType::F32 => small_f32_matvec_f32(cuda, router, x, logits, experts, hidden),
         other => Err(CudaError::invalid(
             "router matvec",
             format!("unsupported router dtype {other:?}"),
