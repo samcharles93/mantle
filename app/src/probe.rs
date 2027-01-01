@@ -860,11 +860,9 @@ fn collect_with_mode(
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(_) => unreachable!("probe inspects the instance before device upload"),
     };
-    let reachable_weights: HashSet<String> = instance
-        .weight_slots()
-        .iter()
-        .map(|slot| slot.weight.name().to_string())
-        .collect();
+    // Runtime-exact: only tensors a matvec reads get buffers, spools or warnings.
+    let reachable_weights: HashSet<String> =
+        instance.calibratable_weight_names().into_iter().collect();
     let mut reachable_stacked: HashSet<String> = HashSet::new();
     for (name, info) in targets {
         if info.shape.len() == 3 && !instance.stacked_slots_named(name).is_empty() {
