@@ -60,7 +60,7 @@ pub struct BenchmarkArgs {
         long = "backend",
         env = "MANTLE_BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda", "vulkan"],
+        value_parser = ["auto", "cpu", "cuda", "metal", "vulkan"],
         help_heading = "Model"
     )]
     pub backend: String,
@@ -660,6 +660,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         Engine::Cpu(_) => "cpu",
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => "cuda",
+        #[cfg(feature = "metal")]
+        Engine::Metal(_) => "metal",
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(_) => "vulkan",
     };
@@ -869,6 +871,35 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
             (results, conv_meta, rss_mib, vram, sc_stats, report)
+        }
+        #[cfg(feature = "metal")]
+        Engine::Metal(device) => {
+            if batch_steps.is_some() {
+                return Err("benchmark: the Metal backend does not support --batch > 1 yet".into());
+            }
+            let handle = device.profiler_handle();
+            let mut generator = Generator::new(*device, sampler, decoder, stop);
+            let (results, conv_meta) =
+                bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
+            let rss_mib = resident_mib();
+            let res = generator.model().residency();
+            let vram = Some(VramReport {
+                used_bytes: res.weights_bytes + res.kv_bytes + res.scratch_bytes,
+                total_bytes: res.total_memory_bytes,
+                weight_bytes: res.weights_bytes,
+                kv_bytes: res.kv_bytes,
+                scratch_bytes: res.scratch_bytes,
+                host_weight_bytes: 0,
+                device_expert_layers: 0,
+                host_expert_layers: 0,
+                device_dense_ffn_layers: 0,
+                host_dense_ffn_layers: 0,
+            });
+            let report = handle.map(|handle| {
+                Box::new(move || handle.lock().map(|g| g.clone()).unwrap_or_default())
+                    as ProfileReport
+            });
+            (results, conv_meta, rss_mib, vram, None, report)
         }
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(device) => {

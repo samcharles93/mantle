@@ -1,0 +1,35 @@
+[package]
+name = "mantle-metal"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mantle_metal"
+
+[features]
+# Device model-loading tests. Needs the model corpus and a Metal GPU.
+full-parity = []
+
+[dependencies]
+human-repr = { version = "1", features = ["iec"] }
+mantle-engine = { path = "../engine" }
+# The activation quantiser and the `k4` payload layout the shader mirrors.
+mantle-kernels = { path = "../kernels" }
+mcf = { path = "../mcf" }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+metal = "0.31"
+
+[dev-dependencies]
+mantle-decoding = { path = "../decoding" }
+mantle-model = { path = "../model" }
+mantle-ops = { path = "../ops" }
+mantle-testkit = { path = "../testkit" }
+serde_json = "1"
+
+# Standalone crate on purpose: root `Cargo.toml` lists `exclude = ["cuda", "metal", "vulkan"]`,
+# so the workspace gates (`cargo test`, clippy with `--features full-parity`) never build
+# this crate or its tests on Linux/Windows hosts. Build and test it on macOS with
+# `--manifest-path metal/Cargo.toml` (see `just check-metal`).

@@ -64,6 +64,7 @@ ALLOWED = {
         "mantle-decoding",
         "mantle-engine",
         "mantle-kernels",
+        "mantle-metal",
         "mantle-tokenizer",
         "mantle-vulkan",
     },
@@ -75,6 +76,7 @@ FOLDED = {"mantle-gemm", "mantle-attn"}
 
 # The device crates live outside the workspace on purpose.
 CUDA_MEMBERS = {"mantle-engine", "mantle-kernels", "mcf"}
+METAL_MEMBERS = {"mantle-engine", "mantle-kernels", "mcf"}
 VULKAN_MEMBERS = {"mantle-engine", "mantle-kernels", "mcf"}
 
 
@@ -130,7 +132,7 @@ def main() -> int:
 
     for package in sorted(meta["packages"], key=lambda p: p["name"]):
         name = package["name"]
-        deps = normal_deps(package, known | {"mantle-cuda", "mantle-vulkan"})
+        deps = normal_deps(package, known | {"mantle-cuda", "mantle-metal", "mantle-vulkan"})
         if args.verbose:
             print(f"{name:18} -> {sorted(deps)}")
         if name not in ALLOWED:
@@ -147,8 +149,8 @@ def main() -> int:
     # The workspace manifest must keep the device crates out, and `mantle-app`
     # must reach them only through optional backend features.
     workspace_manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    if 'exclude = ["cuda", "vulkan"]' not in workspace_manifest:
-        violations.append('Cargo.toml must keep `exclude = ["cuda", "vulkan"]`')
+    if 'exclude = ["cuda", "metal", "vulkan"]' not in workspace_manifest:
+        violations.append('Cargo.toml must keep `exclude = ["cuda", "metal", "vulkan"]`')
 
     cuda = cargo_metadata(ROOT / "cuda" / "Cargo.toml")
     cuda_names = workspace_names(cuda)
@@ -166,6 +168,23 @@ def main() -> int:
             )
         if "mantle-cuda" in deps:
             violations.append("mantle-cuda must not depend on itself")
+
+    metal = cargo_metadata(ROOT / "metal" / "Cargo.toml")
+    metal_names = workspace_names(metal)
+    if "mantle-metal" not in metal_names:
+        violations.append("metal/ must still be a `mantle-metal` package")
+    for package in metal["packages"]:
+        if package["name"] != "mantle-metal":
+            continue
+        deps = normal_deps(package, metal_names | known)
+        extra = deps - METAL_MEMBERS
+        if extra:
+            violations.append(
+                f"mantle-metal depends on {', '.join(sorted(extra))}, outside "
+                f"{', '.join(sorted(METAL_MEMBERS))}"
+            )
+        if "mantle-metal" in deps:
+            violations.append("mantle-metal must not depend on itself")
 
     vulkan = cargo_metadata(ROOT / "vulkan" / "Cargo.toml")
     vulkan_names = workspace_names(vulkan)

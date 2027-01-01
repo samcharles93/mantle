@@ -496,7 +496,7 @@ struct RunArgs {
     models_path: Option<String>,
 
     /// Where to run: `auto` uses CUDA when it can, else the CPU
-    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"], help_heading = ADVANCED)]
+    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "metal", "vulkan"], help_heading = ADVANCED)]
     backend: String,
 
     /// KV cache precision, default q8 (CUDA treats f32 as f16; also `-ct`)
@@ -2223,31 +2223,45 @@ fn load_engine(
         kind.check_backend(&backend, "load")
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     }
-    if matches!(backend.as_str(), "cuda" | "vulkan")
+    if matches!(backend.as_str(), "cuda" | "metal" | "vulkan")
         && let Some(why) = req.cpu_only
     {
         return Err(why.into());
     }
-    if req.mtp && backend == "vulkan" {
-        return Err(
-            "--mtp is not supported on the Vulkan backend (use --backend cpu or --backend cuda)"
-                .into(),
-        );
+    if req.mtp && matches!(backend.as_str(), "metal" | "vulkan") {
+        let label = if backend == "metal" {
+            "Metal"
+        } else {
+            "Vulkan"
+        };
+        return Err(format!(
+            "--mtp is not supported on the {label} backend (use --backend cpu or --backend cuda)"
+        )
+        .into());
     }
-    if req.fp4_kv && matches!(backend.as_str(), "cpu" | "vulkan") {
+    if req.fp4_kv && matches!(backend.as_str(), "cpu" | "metal" | "vulkan") {
         return Err(format!("--cache-type fp4 is only supported on CUDA, not {backend}").into());
     }
     let force_cuda = matches!(draft_kind, Some(DraftModelKind::Sidecar(_)));
     let try_cuda = match backend.as_str() {
-        "cpu" | "vulkan" => false,
+        "cpu" | "metal" | "vulkan" => false,
         "cuda" => true,
         _ => force_cuda || req.cpu_only.is_none(),
+    };
+    let try_metal = if draft_kind.is_some() {
+        false
+    } else {
+        match backend.as_str() {
+            "cpu" | "cuda" | "vulkan" => false,
+            "metal" => true,
+            _ => req.cpu_only.is_none() && cfg!(feature = "metal"),
+        }
     };
     let try_vulkan = if draft_kind.is_some() {
         false
     } else {
         match backend.as_str() {
-            "cpu" | "cuda" => false,
+            "cpu" | "cuda" | "metal" => false,
             "vulkan" => true,
             _ => req.cpu_only.is_none() && cfg!(feature = "vulkan"),
         }
@@ -2262,7 +2276,7 @@ fn load_engine(
                         CudaLoadError::Load(err) | CudaLoadError::Failed(err) => Err(err),
                     };
                 }
-                if backend == "cuda" || !try_vulkan {
+                if backend == "cuda" || (!try_metal && !try_vulkan) {
                     if let Some(notice) =
                         resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
                     {
@@ -2270,6 +2284,23 @@ fn load_engine(
                     }
                 } else if let CudaLoadError::Load(err) = error {
                     return Err(err);
+                }
+            }
+        }
+    }
+    if try_metal {
+        match load_metal(req, container, load_opts) {
+            Ok(engine) => {
+                if req.mtp {
+                    style::notice(
+                        "backend auto: --mtp is not supported on Metal; running without MTP",
+                    );
+                }
+                return Ok(engine);
+            }
+            Err(error) => {
+                if let Some(notice) = resolve_metal_fallback(&backend, error)? {
+                    style::notice(&notice);
                 }
             }
         }
@@ -2297,6 +2328,76 @@ fn load_engine(
     let label = req.model.display().to_string();
     let instance = load_model_from_set(container, &label, req.max_context.unwrap_or(0), load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
+}
+
+fn resolve_metal_fallback(
+    backend: &str,
+    error: CudaLoadError,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let label = if backend == "metal" { "metal" } else { "auto" };
+    match error {
+        CudaLoadError::Unsupported(reason) => {
+            Ok(Some(format!("backend {label}: using CPU ({reason})")))
+        }
+        CudaLoadError::Load(error) => Err(error),
+        CudaLoadError::Failed(error) if backend == "metal" => Err(error),
+        CudaLoadError::Failed(error) => Ok(Some(format!("backend {label}: using CPU ({error})"))),
+    }
+}
+
+#[cfg(feature = "metal")]
+fn load_metal(
+    req: &BackendRequest<'_>,
+    container: &ContainerSet,
+    load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
+    use mantle_metal::{MetalDeviceOptions, MetalError, MetalKvType, MetalModel};
+    let kv_type = match load_opts.cache_type {
+        KvDtype::Q8 => MetalKvType::Q8,
+        KvDtype::F16 | KvDtype::F32 => MetalKvType::F16,
+    };
+    let mut options = MetalDeviceOptions {
+        max_context: match req.max_context {
+            None | Some(0) => usize::MAX,
+            Some(context) => context,
+        },
+        kv_type,
+        disable_swa: load_opts.disable_swa,
+        fit_context: req
+            .max_context
+            .is_none()
+            .then_some(crate::fit::MIN_FITTED_CONTEXT),
+        profile: req.profile,
+        ..MetalDeviceOptions::default()
+    };
+    let label = req.model.display().to_string();
+    let mut loaded = MetalModel::load_from_set(container, &label, &options);
+    if matches!(
+        &loaded,
+        Err(MetalError::Unsupported(reason))
+            if options.kv_type == MetalKvType::Q8 && reason.contains("Q8")
+    ) {
+        eprintln!("mantle: model geometry is not 32-aligned for Q8 KV; using F16 KV on Metal");
+        options.kv_type = MetalKvType::F16;
+        loaded = MetalModel::load_from_set(container, &label, &options);
+    }
+    match loaded {
+        Ok(device) => Ok(Engine::Metal(Box::new(device))),
+        Err(MetalError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
+        Err(MetalError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
+        Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
+    }
+}
+
+#[cfg(not(feature = "metal"))]
+fn load_metal(
+    _req: &BackendRequest<'_>,
+    _container: &ContainerSet,
+    _load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
+    Err(CudaLoadError::Failed(
+        "this binary was built without Metal (cargo build --features metal)".into(),
+    ))
 }
 
 fn resolve_vulkan_fallback(

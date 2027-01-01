@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["cuda", "vulkan"]
+exclude = ["cuda", "metal", "vulkan"]
 members = ["app", "audio", "decoding", "engine", "kernels", "mcf", "model", "ops", "testkit", "tokenizer"]
 
 [workspace.package]

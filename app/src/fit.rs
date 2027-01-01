@@ -100,6 +100,43 @@ pub(crate) fn cpu_plan(
 }
 
 /// Compact one-line residency summary for the interactive chat startup banner.
+#[cfg(feature = "metal")]
+pub(crate) fn metal_banner_residency(report: &mantle_metal::MetalResidencyReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let used = report
+        .weights_bytes
+        .saturating_add(report.kv_bytes)
+        .saturating_add(report.scratch_bytes);
+    format!(
+        "all gpu ({}) · unified {} · {} free",
+        report.device_name,
+        bytes(used),
+        bytes(report.free_memory_bytes),
+    )
+}
+
+/// A Metal run's placement, for `--show-plan`.
+#[cfg(feature = "metal")]
+pub(crate) fn metal_plan(report: &mantle_metal::MetalResidencyReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let fitted = report
+        .requested_context
+        .map_or_else(String::new, |requested| {
+            format!(", fitted from {}", crate::human::count(requested))
+        });
+    format!(
+        "plan: {} (metal) · weights {} · KV {} ({}, {}{fitted}) · scratch {} · free {}",
+        report.device_name,
+        bytes(report.weights_bytes),
+        bytes(report.kv_bytes),
+        report.kv_type,
+        crate::human::count(report.context),
+        bytes(report.scratch_bytes),
+        bytes(report.free_memory_bytes),
+    )
+}
+
+/// Compact one-line residency summary for the interactive chat startup banner.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_banner_residency(report: &mantle_vulkan::VulkanResidencyReport) -> String {
     let bytes = |n: usize| crate::human::bytes(n as u64);

@@ -13,6 +13,8 @@ path = "src/main.rs"
 # The CUDA backend for `run --backend`. Needs nvcc and the CUDA runtime at
 # build time; without it the binary is CPU-only and says so.
 cuda = ["dep:mantle-cuda"]
+# The Metal backend for `run --backend`. Compiles MSL shaders on macOS/iOS.
+metal = ["dep:mantle-metal"]
 # The Vulkan backend for `run --backend`. Uses dynamic `libvulkan.so` loading.
 vulkan = ["dep:mantle-vulkan"]
 # Model-corpus integration tests (needs /work/models).
@@ -29,6 +31,7 @@ mantle-decoding = { path = "../decoding" }
 mantle-engine = { path = "../engine" }
 mantle-kernels = { path = "../kernels" }
 mantle-cuda = { path = "../cuda", optional = true }
+mantle-metal = { path = "../metal", optional = true }
 mantle-vulkan = { path = "../vulkan", optional = true }
 mantle-tokenizer = { path = "../tokenizer" }
 # `probe` scores tensors in parallel; engine and kernels already use it.

@@ -857,6 +857,8 @@ fn collect_with_mode(
         Engine::Cpu(instance) => *instance,
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => unreachable!("probe inspects the instance before device upload"),
+        #[cfg(feature = "metal")]
+        Engine::Metal(_) => unreachable!("probe inspects the instance before device upload"),
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(_) => unreachable!("probe inspects the instance before device upload"),
     };
@@ -1030,6 +1032,8 @@ fn collect_with_mode(
                     let cpu_instance = match cpu_prepared.engine {
                         Engine::Cpu(inst) => *inst,
                         Engine::Cuda(_) => unreachable!("CPU fallback returned CUDA"),
+                        #[cfg(feature = "metal")]
+                        Engine::Metal(_) => unreachable!("CPU fallback returned Metal"),
                         #[cfg(feature = "vulkan")]
                         Engine::Vulkan(_) => unreachable!("CPU fallback returned Vulkan"),
                     };

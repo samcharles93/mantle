@@ -1130,6 +1130,34 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 residency,
             ));
         }
+        #[cfg(feature = "metal")]
+        Engine::Metal(device) => {
+            let report = device.residency();
+            if let Some(requested) = report.requested_context {
+                style::notice(&fit::lowered_notice(report.context, requested));
+            }
+            if let Some(notice) = fit::clamped_notice(opts.max_context, report.context) {
+                style::notice(&notice);
+            }
+            if opts.show_plan {
+                style::notice(&fit::metal_plan(report));
+            }
+            let residency = Some(fit::metal_banner_residency(report));
+            let profile = device.profiler_handle().map(|handle| {
+                Box::new(move || handle.lock().map(|g| g.clone()).unwrap_or_default())
+                    as ProfileReport
+            });
+            let mut session = Session::new(*device, sampler, codec, stop);
+            session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
+            session.set_lookup_index(lookup_index);
+            return Ok(live(
+                boxed(session, &tokenizer),
+                profile,
+                "metal",
+                None,
+                residency,
+            ));
+        }
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(device) => {
             let report = device.residency();

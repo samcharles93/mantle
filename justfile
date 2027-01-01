@@ -6,6 +6,7 @@ python := if os() == "windows" { "python" } else { "python3" }
 # without the feature, so a shared `target/` would otherwise swap a measuring
 # binary for a CPU one between runs.
 bin_cuda := "target/release/mantle-cuda"
+bin_metal := "target/release/mantle-metal"
 bin_vulkan := "target/release/mantle-vulkan"
 
 # A bare `just` lists recipes instead of building and clobbering the binary.
@@ -23,6 +24,12 @@ build:
 build-cuda:
     cargo build --release -p mantle-app --features cuda
     cp target/release/mantle {{ bin_cuda }}
+
+# Build with Metal and keep a copy at target/release/mantle-metal (needs macOS/Xcode)
+[group('build')]
+build-metal:
+    cargo build --release -p mantle-app --features metal
+    cp target/release/mantle {{ bin_metal }}
 
 # Build with Vulkan and keep a copy at target/release/mantle-vulkan (needs glslc)
 [group('build')]
@@ -44,6 +51,14 @@ install-cuda:
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
     @just install-completions
     @echo "installed $HOME/.local/bin/mantle (cuda)"
+
+# Build and install Metal `mantle` to ~/.local/bin
+[group('build')]
+install-metal:
+    cargo build --release -p mantle-app --features metal
+    install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+    @just install-completions
+    @echo "installed $HOME/.local/bin/mantle (metal)"
 
 # Build and install Vulkan `mantle` to ~/.local/bin
 [group('build')]
@@ -125,11 +140,12 @@ wt-check *args:
         cargo test --manifest-path "$dir/Cargo.toml"
     done
 
-# Format the workspace, CUDA crate, and Vulkan crate
+# Format the workspace, CUDA crate, Metal crate, and Vulkan crate
 [group('check')]
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path cuda/Cargo.toml
+    cargo fmt --manifest-path metal/Cargo.toml
     cargo fmt --manifest-path vulkan/Cargo.toml
 
 # Default test tier (workspace)
@@ -258,11 +274,12 @@ release:
 
 # --- Internal steps composed by `check` (still callable directly by name) ---
 
-# Format check on workspace + CUDA + Vulkan crates; clippy on workspace (dev profile, shared with `test`)
+# Format check on workspace + CUDA + Metal + Vulkan crates; clippy on workspace (dev profile, shared with `test`)
 [private]
 lint:
     cargo fmt --all --check
     cargo fmt --manifest-path cuda/Cargo.toml --check
+    cargo fmt --manifest-path metal/Cargo.toml --check
     cargo fmt --manifest-path vulkan/Cargo.toml --check
     cargo clippy --all-targets -- -D warnings
 
