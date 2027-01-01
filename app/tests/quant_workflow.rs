@@ -1544,14 +1544,22 @@ fn help_hides_engine_tools_until_all_help_is_requested() {
             .nth(1)
             .and_then(|rest| rest.split("Options:").next())
             .unwrap_or("");
-        let hidden = ["inspect", "probe", "allocate", "compare", "trace"]
+        let visible = ["pull", "inspect", "compare"]
+            .iter()
+            .filter(|name| commands.contains(&format!("  {name}")))
+            .count();
+        assert_eq!(
+            visible, 3,
+            "help missed visible container/pull tools: {commands}"
+        );
+        let hidden = ["probe", "allocate", "trace"]
             .iter()
             .filter(|name| commands.contains(&format!("  {name}")));
         let count = hidden.count();
         if args.as_slice() == ["--help"] {
             assert_eq!(count, 0, "default help leaked engine tools: {commands}");
         } else {
-            assert_eq!(count, 5, "all help missed engine tools: {commands}");
+            assert_eq!(count, 3, "all help missed engine tools: {commands}");
         }
     }
     let quant = run_mantle(&["q", "--help", "--all"], &[]);

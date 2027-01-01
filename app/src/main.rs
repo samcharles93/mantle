@@ -45,6 +45,7 @@ mod picker;
 mod probe;
 mod probe_kl;
 mod prompt;
+mod pull;
 mod quantize;
 mod remote;
 mod self_update;
@@ -223,6 +224,9 @@ enum Commands {
     /// List the models, grouped by family
     #[command(name = "list-models", aliases = ["ls", "models"])]
     ListModels(show::ListModelsArgs),
+    /// Download and verify an .mcf model from Hugging Face
+    #[command(alias = "download")]
+    Pull(pull::PullArgs),
     /// Show one model's details
     Show(show::ShowArgs),
     /// Measure a model's speed
@@ -250,7 +254,6 @@ enum Commands {
     /// Print a shell completion script
     Completions(CompletionsArgs),
     /// Inspect the contents of an .mcf container
-    #[command(hide = true)]
     Inspect(inspect::InspectArgs),
     /// Test how much each quantisation method would degrade each weight matrix
     ///
@@ -268,7 +271,7 @@ enum Commands {
     ///
     /// Reports KL divergence, top-1 agreement and perplexity over a text file
     /// or the built-in calibration corpus.
-    #[command(alias = "cmp", hide = true)]
+    #[command(alias = "cmp")]
     Compare(compare::CompareArgs),
     /// Trace prompt activations for runtime debugging
     #[command(hide = true)]
@@ -1290,6 +1293,7 @@ fn main() {
                 | Commands::Version
                 | Commands::Serve(_)
                 | Commands::Worker(_)
+                | Commands::Pull(_)
                 | Commands::Config(_)
         )
     ) {
@@ -1311,6 +1315,7 @@ fn main() {
             tensor_share: args.tensor_share,
         }),
         Some(Commands::Inspect(args)) => inspect::run(args),
+        Some(Commands::Pull(args)) => pull::run(args),
         Some(Commands::Quantize(args)) => quantize::run(args).map_err(Into::into),
         Some(Commands::Probe(args)) => probe::run(args),
         Some(Commands::Allocate(args)) => allocate::run(args),
@@ -4503,6 +4508,39 @@ for line in sys.stdin:
                 bits: 2,
             })
         );
+    }
+
+    #[test]
+    fn pull_and_visible_diagnostic_subcommands_parse() {
+        let cmd = Cli::command();
+        for name in ["pull", "compare", "inspect"] {
+            let sub = cmd.find_subcommand(name).expect("subcommand");
+            assert!(!sub.is_hide_set(), "{name} must be visible");
+        }
+        for hidden in ["probe", "allocate", "trace"] {
+            let sub = cmd.find_subcommand(hidden).expect("subcommand");
+            assert!(sub.is_hide_set(), "{hidden} must stay hidden");
+        }
+
+        let cli = parse_cli_no_env(&[
+            "mantle",
+            "pull",
+            "samcharles93/LFM3-1.7B-MCF",
+            "--file",
+            "nq4",
+            "-y",
+        ])
+        .expect("pull parse");
+        let Some(Commands::Pull(args)) = cli.command else {
+            panic!("expected Pull");
+        };
+        assert_eq!(args.model.as_deref(), Some("samcharles93/LFM3-1.7B-MCF"));
+        assert_eq!(args.file.as_deref(), Some("nq4"));
+        assert!(args.yes);
+
+        let alias = parse_cli_no_env(&["mantle", "download", "samcharles93/LFM3-1.7B-MCF"])
+            .expect("download alias");
+        assert!(matches!(alias.command, Some(Commands::Pull(_))));
     }
 
     #[test]
