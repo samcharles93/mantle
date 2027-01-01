@@ -6453,6 +6453,7 @@ fn run_shortconv_batch(
         })?;
         let ptrs_view = ptrs_buf.view(sc_slot * n, n)?;
         let can_fuse_quant = gemm.can_reuse_single_term(&conv.out_proj, scratch, n)
+            && !weight_wants_rht64(&conv.out_proj)
             && embd.is_multiple_of(32)
             && embd == conv.out_proj.cols;
         if can_fuse_quant {
@@ -6689,6 +6690,7 @@ fn run_delta_net_batch(
         1
     };
     let can_fuse_quant = gemm.can_reuse_single_term(&dn.out_proj, scratch, n)
+        && !weight_wants_rht64(&dn.out_proj)
         && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
         && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols;
     let sigmoid_gate = dn.output_gate == mantle_engine::runtime::GateActivation::Sigmoid;

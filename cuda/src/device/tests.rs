@@ -1599,6 +1599,131 @@ fn deltanet_and_fused_q_gate_device_matches_cpu_decode_prefill_and_reset() {
     );
 }
 
+#[test]
+fn deltanet_tc3_batched_prefill_matches_cpu() {
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let build_inst = || {
+        let mut inst = supported_instance_with_heads(4, 2, 16);
+        let hidden = inst.config.embedding_length;
+        let vocab = inst.config.vocab_size;
+        let ffn = inst.layers[0].ffn_up.as_ref().expect("ffn_up").rows();
+
+        // head_value_dim = 32 and value_dim = 64 satisfy both the fused
+        // rmsnorm_gated_heads_quant_opt predicate (head_value_dim % 32 == 0)
+        // and block-64 RHT for tc3-64 out_proj.
+        let key_heads = 2;
+        let value_heads = 2;
+        let head_key_dim = 32;
+        let head_value_dim = 32;
+        let key_dim = key_heads * head_key_dim;
+        let value_dim = value_heads * head_value_dim;
+        let conv_dim = 2 * key_dim + value_dim;
+        let klen = 3;
+
+        let out_src = det_values(hidden * value_dim, 35);
+        let (tc_dt, tc_raw) =
+            mcf::encode_tc_tensor(&out_src, hidden, value_dim, 3, 64).expect("encode tc3-64");
+        let out_proj = Weight::QuantRaw {
+            name: "l0.out".to_string(),
+            mat: Mat::from_owned_raw(hidden, value_dim, tc_dt, tc_raw).expect("tc3 mat"),
+        };
+
+        let mut attn_layer = inst.layers.pop().expect("layer 0");
+        attn_layer.index = 1;
+        let mut dn_layer = supported_instance_with_heads(4, 2, 16)
+            .layers
+            .pop()
+            .expect("layer 0");
+        dn_layer.is_recurrent = true;
+        dn_layer.head_kv = 0;
+        dn_layer.wq = None;
+        dn_layer.wk = None;
+        dn_layer.wv = None;
+        dn_layer.wo = None;
+        dn_layer.ffn_up = Some(det_weight("l0.up", ffn, hidden, 21));
+        dn_layer.ffn_gate = Some(det_weight("l0.gate", ffn, hidden, 22));
+        dn_layer.ffn_down = Some(det_weight("l0.down", hidden, ffn, 23));
+        dn_layer.delta_net = Some(super::DeltaNetLayer {
+            qkv_proj: det_weight("l0.qkv", conv_dim, hidden, 31),
+            a_proj: det_weight("l0.a", value_heads, hidden, 32),
+            b_proj: det_weight("l0.b", value_heads, hidden, 33),
+            z_proj: det_weight("l0.z", value_dim, hidden, 34),
+            out_proj,
+            conv: ConvKernel {
+                name: "l0.conv".to_string(),
+                dtype: ModelDType::F32,
+                rows: conv_dim,
+                cols: klen,
+                data: det_values(conv_dim * klen, 36),
+            },
+            norm: LoadedVec {
+                name: "l0.norm".to_string(),
+                dtype: ModelDType::F32,
+                values: vec![1.0; head_value_dim],
+            },
+            a_log: LoadedVec {
+                name: "l0.a_log".to_string(),
+                dtype: ModelDType::F32,
+                values: det_values(value_heads, 37),
+            },
+            dt_bias: LoadedVec {
+                name: "l0.dt_bias".to_string(),
+                dtype: ModelDType::F32,
+                values: det_values(value_heads, 38),
+            },
+            num_key_heads: key_heads,
+            num_value_heads: value_heads,
+            head_key_dim,
+            head_value_dim,
+            key_dim,
+            value_dim,
+            conv_state: vec![0.0; (klen - 1) * conv_dim],
+            recurrent_state: vec![0.0; value_heads * head_key_dim * head_value_dim],
+            output_gate: mantle_engine::runtime::GateActivation::Silu,
+        });
+
+        inst.embeddings = det_weight("embed", vocab, hidden, 41);
+        inst.output = det_weight("lm_head", vocab, hidden, 42);
+        inst.layers = vec![dn_layer, attn_layer];
+        inst
+    };
+
+    let inst = build_inst();
+    let opts = DeviceOptions {
+        max_context: inst.max_context,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::from_instance(cuda, inst, &opts).expect("device model");
+    let mut cpu = mantle_engine::forward::Model::new(build_inst()).expect("cpu model");
+
+    // 16 tokens exceed QUANT_MMA_MIN_ROWS so batched prefill exercises the
+    // single-term MMA gate (`can_reuse_single_term`) on `dn.out_proj`.
+    let prompt: Vec<u32> = (0..16).map(|i| (i * 3 + 1) % 24).collect();
+    let mut cpu_last = Vec::new();
+    for &tok in &prompt {
+        cpu_last = cpu.forward_token(tok as i32).expect("cpu token");
+    }
+
+    let dev_prefill = device.prefill(&prompt).expect("dev prefill");
+    assert!(device.last_prefill().batched);
+    let max_abs = cpu_last
+        .iter()
+        .zip(dev_prefill.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let scale = cpu_last
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+        .max(1e-30);
+    let rel = max_abs / scale;
+    assert!(
+        rel < 2e-2,
+        "tc3-64 deltanet batched prefill rel diff {rel} (abs {max_abs}) exceeds 2e-2"
+    );
+}
+
 fn encode_stacked_moe_nq4(moe: &mut mantle_engine::runtime::MoELayer, hidden: usize, width: usize) {
     let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts else {
         panic!("expected stacked MoE experts");
