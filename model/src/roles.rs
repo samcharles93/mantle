@@ -43,6 +43,18 @@ pub enum RoleAction {
 pub struct TensorClassification {
     pub role: TensorRole,
     pub default_action: RoleAction,
+    /// True when the text forward pass runs a matvec against this tensor, so an
+    /// input activation vector `x` exists and column importance or a Hessian
+    /// `X^T X` can be captured for it. False for row-lookup tables (token,
+    /// per-layer and n-gram embeddings), non-matrices and sub-models the text
+    /// forward pass never executes.
+    ///
+    /// A tied embedding (`tie_word_embeddings` not `false`) is also the output
+    /// head's matvec weight, so it stays calibratable; an untied one is only a
+    /// lookup table. The static answer is conservative when the config leaves
+    /// tying unstated: `Instance::calibratable_weight_names` in `mantle-engine`
+    /// is the exact runtime inventory.
+    pub calibratable: bool,
 }
 
 /// Parses a role name from the CLI (snake_case, kebab-case or camel no-case).
@@ -100,10 +112,68 @@ const AUDIO_PREFIXES: &[&str] = &[
 ];
 
 fn classification(role: TensorRole, action: RoleAction) -> TensorClassification {
+    let calibratable = !matches!(
+        role,
+        TensorRole::NonMatrix
+            | TensorRole::VisionTower
+            | TensorRole::AudioTower
+            | TensorRole::PredictionHead
+            | TensorRole::DiffusionControl
+    );
     TensorClassification {
         role,
         default_action: action,
+        calibratable,
     }
+}
+
+/// Highest n-gram shard index probed when matching `names.ngram_embed`.
+const MAX_NGRAM_SHARDS: i64 = 256;
+
+/// True for per-layer and n-gram row-lookup tables, which no matvec reads.
+fn is_row_lookup_table(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
+    let n = &spec.names;
+    if name == n.per_layer_embedding
+        || name.contains("embed_tokens_per_layer")
+        || name.contains("ngram_embedding.shard_")
+    {
+        return true;
+    }
+    if let Some(ngram) = &n.ngram_embed
+        && name.contains("ngram_embed")
+    {
+        return layers.iter().any(|&layer| {
+            (0..MAX_NGRAM_SHARDS).any(|shard| (ngram.table_shard)(layer, shard) == name)
+        });
+    }
+    false
+}
+
+/// True for the token embedding lookup table, which is also a matvec weight
+/// only when the output head is tied to it.
+fn is_token_lookup_table(spec: &ArchSpec, name: &str) -> bool {
+    name == spec.names.embedding
+        || name == "tok_embeddings.weight"
+        || name.ends_with("embed_tokens.weight")
+}
+
+fn refine_calibratable(
+    cfg: Option<&HFConfig>,
+    spec: &ArchSpec,
+    name: &str,
+    layers: &[i64],
+    mut c: TensorClassification,
+) -> TensorClassification {
+    if !c.calibratable {
+        return c;
+    }
+    if is_row_lookup_table(spec, name, layers) {
+        c.calibratable = false;
+    } else if c.role == TensorRole::Embedding && is_token_lookup_table(spec, name) {
+        // Only a tied head runs a matvec against the embedding matrix.
+        c.calibratable = cfg.is_some_and(|hf| hf.tie_word_embeddings != Some(false));
+    }
+    c
 }
 
 fn is_diffusion_control(name: &str) -> bool {
@@ -392,6 +462,24 @@ fn classify_sidecar_tensor(name: &str) -> TensorClassification {
 
 /// Classifies a tensor from its architecture config/spec and shape.
 pub fn classify_tensor_role_shape(
+    cfg: Option<&HFConfig>,
+    spec: Option<&ArchSpec>,
+    name: &str,
+    shape: &[usize],
+) -> TensorClassification {
+    let c = classify_role_shape(cfg, spec, name, shape);
+    let default_spec;
+    let spec = match spec {
+        Some(spec) => spec,
+        None => {
+            default_spec = ArchSpec::default();
+            &default_spec
+        }
+    };
+    refine_calibratable(cfg, spec, name, &layer_range(cfg), c)
+}
+
+fn classify_role_shape(
     cfg: Option<&HFConfig>,
     spec: Option<&ArchSpec>,
     name: &str,
@@ -1219,6 +1307,149 @@ mod tests {
             let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
             assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
             assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
+    }
+
+    fn calibratable_for(spec: &ArchSpec, tie: Option<bool>, name: &str, shape: &[usize]) -> bool {
+        let tie = tie.map_or(String::new(), |t| format!(",\"tie_word_embeddings\":{t}"));
+        let raw = format!("{{\"model_type\":\"test\",\"num_hidden_layers\":4{tie}}}");
+        let cfg = load_hf_config_bytes(raw.as_bytes()).expect("config");
+        classify_tensor_role_shape(Some(&cfg), Some(spec), name, shape).calibratable
+    }
+
+    #[test]
+    fn qwen4_lookup_tables_are_not_calibratable_but_projections_are() {
+        let spec = crate::modelspec::qwen4_moe_spec();
+        let p = "model.language_model.";
+        let shard = format!("{p}layers.0.ple.ple_embedding.ngram_embedding.shard_1.weight");
+        let untied = Some(false);
+        for (name, shape, want) in [
+            (shard.as_str(), &[128usize, 16][..], false),
+            (
+                "model.language_model.embed_tokens.weight",
+                &[128, 64][..],
+                false,
+            ),
+            ("lm_head.weight", &[128, 64][..], true),
+            (
+                "model.language_model.layers.0.ple.key_proj.weight",
+                &[64, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.ple.value_proj.weight",
+                &[64, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                &[4, 256, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.mlp.gate.weight",
+                &[8, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                &[64, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                &[96, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+                &[2, 64][..],
+                true,
+            ),
+            (
+                "model.language_model.layers.0.input_layernorm.weight",
+                &[64][..],
+                false,
+            ),
+        ] {
+            assert_eq!(calibratable_for(&spec, untied, name, shape), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn tied_embeddings_stay_calibratable_as_the_head_matvec() {
+        let spec = crate::modelspec::lfm2_moe_spec();
+        let name = "model.embed_tokens.weight";
+        assert!(calibratable_for(&spec, Some(true), name, &[128, 64]));
+        assert!(calibratable_for(&spec, None, name, &[128, 64]));
+        assert!(!calibratable_for(&spec, Some(false), name, &[128, 64]));
+        assert!(calibratable_for(
+            &spec,
+            Some(false),
+            "lm_head.weight",
+            &[128, 64]
+        ));
+        // Without a config there is no evidence of tying.
+        assert!(
+            !classify_tensor_role_shape(None, None, "embed_tokens.weight", &[128, 64]).calibratable
+        );
+    }
+
+    #[test]
+    fn gemma_per_layer_lookup_is_not_calibratable_but_its_projections_are() {
+        for spec in [gemma4_spec(), crate::modelspec::gemma3n_spec()] {
+            let p = "model.language_model.";
+            let lookup = format!("{p}embed_tokens_per_layer.weight");
+            assert!(
+                !calibratable_for(&spec, Some(true), &lookup, &[128, 256]),
+                "{}",
+                spec.name
+            );
+            for leaf in [
+                "per_layer_model_projection.weight",
+                "layers.0.per_layer_input_gate.weight",
+                "layers.0.per_layer_projection.weight",
+            ] {
+                let name = format!("{p}{leaf}");
+                assert!(
+                    calibratable_for(&spec, Some(true), &name, &[64, 64]),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vision_tower_and_prediction_heads_are_not_calibratable() {
+        let spec = lfm3_vl_spec();
+        for name in [
+            "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
+            "mtp.layers.0.proj.weight",
+        ] {
+            let c = classify_tensor_role_shape(None, Some(&spec), name, &[64, 64]);
+            assert!(!c.calibratable, "{name}: {:?}", c.role);
+        }
+        assert!(calibratable_for(
+            &spec,
+            Some(true),
+            "model.language_model.layers.0.conv.in_proj.weight",
+            &[192, 64]
+        ));
+    }
+
+    #[test]
+    fn mistral_large5_head_and_experts_are_calibratable() {
+        let raw = include_str!("../../testdata/mistral5/params-nano.json");
+        let mut cfg = load_hf_config_bytes(raw.as_bytes()).expect("config");
+        let spec = detect_arch(&mut cfg).expect("mistral5 spec");
+        for (name, shape, want) in [
+            ("output.weight", &[262144usize, 3072][..], true),
+            ("layers.5.experts.w1.weight", &[512, 4096, 768][..], true),
+            ("layers.5.attention.wq.weight", &[4096, 3072][..], true),
+            ("layers.5.shared_experts.w1.weight", &[4096, 3072][..], true),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.calibratable, want, "{name}");
         }
     }
 }

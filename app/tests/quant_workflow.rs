@@ -1689,3 +1689,46 @@ fn quantize_calibrate_streams_only_target_tensors_and_cleans_up_spools() {
         "expected transient spool dirs to be cleaned up, found {leftover_spools:?}"
     );
 }
+
+#[test]
+fn quantize_calibrate_skips_the_pass_when_every_target_is_a_lookup_table() {
+    let dir = TempDir::new("mantle-qworkflow-lookup-only-calib");
+    let dir = dir.0.as_path();
+    let src = tokenized_qwen4(dir);
+    let text = sample_text(dir);
+    let out = dir.join("qwen4-shards.mcf");
+    let shard = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+
+    let text_arg = text.to_string_lossy().into_owned();
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--only",
+            "*ngram_embedding.shard_*",
+            "--method",
+            "nq4-32",
+            "--calibrate",
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "32",
+            "--backend",
+            "cpu",
+        ],
+        &[&src, &out],
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "quantize failed: {stderr}");
+    assert!(
+        stderr.contains("skipping the calibration pass"),
+        "expected the skip diagnostic: {stderr}"
+    );
+    assert!(
+        !stderr.contains("probe: loading") && !stderr.contains("probe: capturing"),
+        "the model was loaded for a no-op calibration pass: {stderr}"
+    );
+    assert_eq!(
+        tensor_dtype(&out, shard),
+        mcf::nq_dtype(32).expect("nq4-32 dtype")
+    );
+}

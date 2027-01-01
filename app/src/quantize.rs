@@ -550,7 +550,13 @@ fn create_transient_dir_near(anchor: &Path, prefix: &str) -> Result<ScratchDir, 
 }
 
 /// Lists the quantizable tensors in `input` whose resolved method consumes
-/// activation calibration (`nq4*`, `tq*`, `tc*`).
+/// activation calibration (`nq4*`, `tq*`, `tc*`) and that the text forward pass
+/// feeds an activation vector (see `TensorClassification::calibratable`).
+///
+/// This is the static, spec-derived half: it runs before the model loads, so a
+/// run whose targets are all lookup tables skips the calibration pass. The
+/// capture session narrows it further with the loaded model's exact matvec
+/// inventory.
 fn calibration_target_names(
     input: &Path,
     effective_method: &QuantMethod,
@@ -588,7 +594,10 @@ fn calibration_target_names(
         let should_quantize = roles.is_quantizable(name, &info.shape)
             && is_quantizable_dtype(info.dtype)
             && !method.keep;
-        if should_quantize && matches!(method.family, 'n' | 't' | 'c') {
+        if should_quantize
+            && matches!(method.family, 'n' | 't' | 'c')
+            && roles.classify(name, &info.shape).calibratable
+        {
             out.insert(name.to_string());
         }
     }
@@ -1024,6 +1033,9 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         let target_names =
             calibration_target_names(&input, &effective_method, recipe, assignments.as_ref())?;
         if target_names.is_empty() {
+            eprintln!(
+                "quantize: note: no targeted tensor consumes activation calibration (lookup tables and unexercised sub-models have no input activations); skipping the calibration pass"
+            );
             (None, None)
         } else {
             let spool_anchor = args.save_calibration.as_deref().unwrap_or(&out_path);

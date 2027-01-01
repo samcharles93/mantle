@@ -2103,6 +2103,55 @@ impl Instance {
             .collect()
     }
 
+    /// The names of every tensor the text forward pass runs a matvec against,
+    /// so an input activation vector exists for it: the set a calibration or
+    /// tap session can ever record.
+    ///
+    /// Covers the layer projections, routers, experts (separate and stacked),
+    /// recurrent and indexer projections, per-layer input gates and
+    /// projections, the n-gram key and value projections and the output head.
+    /// Row-lookup tables (`embeddings`, the per-layer embedding, the n-gram
+    /// shards) are excluded unless the head is tied to one, in which case the
+    /// head's matvec reads it under the same name. The audio and vision towers
+    /// and `nextn_mtp` are not part of the text forward pass.
+    pub fn calibratable_weight_names(&mut self) -> std::collections::BTreeSet<String> {
+        let mut lookups: Vec<String> = vec![self.embeddings.name().to_string()];
+        if let Some(ple) = &self.per_layer_inputs {
+            lookups.push(ple.embeddings.name().to_string());
+        }
+        let head = self.output.name().to_string();
+        let mut names: std::collections::BTreeSet<String> = self
+            .weight_slots()
+            .iter()
+            .map(|slot| slot.weight.name().to_string())
+            .collect();
+        for lookup in lookups {
+            if lookup != head {
+                names.remove(&lookup);
+            }
+        }
+        for layer in &self.layers {
+            if let Some(moe) = &layer.moe
+                && let MoEExperts::Stacked(stacked) = &moe.experts
+            {
+                names.extend([stacked.gate_up_name.clone(), stacked.down_name.clone()]);
+            }
+            if let Some(zmoe) = &layer.zaya_moe {
+                names.extend([
+                    zmoe.experts.gate_up_name.clone(),
+                    zmoe.experts.down_name.clone(),
+                ]);
+            }
+            if let Some(m5) = &layer.mistral5
+                && let Mistral5Ffn::Moe { moe, .. } = &m5.ffn
+                && let LatentMoeExperts::Stacked(stacked) = &moe.experts
+            {
+                names.extend([stacked.w1_name.clone(), stacked.w2_name.clone()]);
+            }
+        }
+        names
+    }
+
     /// Every slot holding the weight called `name`. A head tied to the
     /// embedding is a second slot with the embedding's name, so swapping a
     /// tensor means swapping all of them, as a container with that tensor
