@@ -991,6 +991,45 @@ Decision:
 Consequences: Every quantisation format `mantle pack` and `mantle quantize`
 produce runs on GPU as well as CPU.
 
+## ADR-036: Quantisation support tiers and mandatory backend coverage
+
+Status: accepted (2027-01-01), owner-approved.
+
+Context: Removing `uq*`, `k2`, `k3`, `int4`, `int8`, and `gq*` (ADR-034,
+ADR-035) eliminates half-wired and CPU-only formats. Without an explicit
+support contract, new formats can re-introduce silent CPU-only fallbacks or
+uneven backend behaviour.
+
+Decision:
+
+Partition all active quantised dtypes into two tiers:
+
+1. **Tier 1 (Core Mantle-produced):** `q8`, `k6`, `k4`, `nq4-{32,64,128}`,
+   `tc3-{64,128}`, `tc2-{64,128}`, `tq-{64,128,256}`.
+   - Every Tier 1 format MUST have 100% 2D projection and embedding kernel
+     support with parity tests across **CPU, CUDA, and Vulkan**.
+   - No new quantisation method may be added to `mantle quantize` without CPU,
+     CUDA, and Vulkan kernels and parity tests.
+   - Stacked rank-3 MoE support (`mcf::is_stacked_quant_dtype`) is mandatory on
+     `q8`, `nq4-*`, `tc*-*`, and `tq-*` across CPU, CUDA, and Vulkan. `k4` and
+     `k6` remain dense-only unless explicitly extended to rank-3 stacks.
+2. **Tier 2 (Lossless lab-import):** `aq4-256`, `aq4m-32`, `nvfp4`, `mxfp8`,
+   `mxfp4`.
+   - Produced only by `mantle pack` when importing pre-quantised checkpoints
+     without re-quantisation (`aq4*` for Muse Glimmer 1.5 and 4-bit
+     `compressed-tensors`; `nvfp4`/`mxfp8`/`mxfp4` for Inkling-2-Mini and
+     Mistral 5).
+   - `aq4-256` and `aq4m-32` carry full 2D + embedding support across CPU,
+     CUDA, and Vulkan.
+   - Native FP4/FP8 (`nvfp4`, `mxfp8`, `mxfp4`) carry CPU and CUDA support;
+     Vulkan and mobile users re-quantise to a Tier 1 format via
+     `mantle quantize`.
+
+Known backend gaps are tracked explicitly in `docs/quantization.md`.
+
+Consequences: Users and agents can rely on every `mantle quantize` output
+running natively on CPU, CUDA, and Vulkan without silent fallbacks.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

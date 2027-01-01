@@ -13,6 +13,29 @@ Mantle supports uniform quantisation, single-command `--budget` mixed-precision 
 
 The encoders for `nq4-*`, `tq-*`, and `tc*-*` consume `--calibration` and `--importance`. Other methods, including `q8`, `k4`, and `k6`, ignore them.
 
+## Backend support tiers and known gaps
+
+Active quantised dtypes follow the two-tier contract in [DECISIONS.md](../DECISIONS.md) (ADR-036).
+
+- **Tier 1 (Core Mantle-produced):** every format produced by `mantle quantize` must have 100% 2D projection and embedding kernel support with parity tests across CPU, CUDA, and Vulkan.
+- **Tier 2 (Lossless lab-import):** formats produced only by `mantle pack` to import published pre-quantised checkpoints without re-quantisation.
+
+| Tier | Format | CPU 2D & embed | CUDA 2D & embed | Vulkan 2D & embed | Stacked MoE (CPU / CUDA / Vulkan) | Known gaps |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Tier 1 | `q8` | Yes | Yes | Yes | Yes / Yes / Yes | None |
+| Tier 1 | `k6` | Yes | Yes | Yes | No / No / No | Dense-only (not in `is_stacked_quant_dtype`) |
+| Tier 1 | `k4` | Yes | Yes | Yes | No / No / No | Dense-only (not in `is_stacked_quant_dtype`; Vulkan validator allows `K4` stacks, `mcf`/`engine`/`cuda` do not) |
+| Tier 1 | `nq4-{32,64,128}` | Yes | Yes | Yes | Yes / Yes / Yes | None |
+| Tier 1 | `tc3-{64,128}` | Yes | Yes | Yes | Yes / Yes / Yes | None |
+| Tier 1 | `tc2-{64,128}` | Yes | Yes | Yes | Yes / Yes / Yes | None |
+| Tier 1 | `tq-{64,128,256}` | Yes | Yes | Yes | Yes / Yes / Yes | None |
+| Tier 2 | `aq4-256`, `aq4m-32` | Yes | Yes | Yes | No / No / Partial | Unstacked MoE only (`mcf::is_stacked_quant_dtype` and CUDA `TableFormat` do not include `aq4*`) |
+| Tier 2 | `nvfp4` | Yes | Yes | No | Yes / Yes / No | No Vulkan native kernel (re-quantise to Tier 1 for Vulkan) |
+| Tier 2 | `mxfp8` | Yes | Yes | No | Yes / Yes / No | No Vulkan native kernel (re-quantise to Tier 1 for Vulkan) |
+| Tier 2 | `mxfp4` | Yes | Partial | No | Yes / Partial / No | CUDA supports Mistral 5 latent MoE and single-expert matvec, but generic routed/grouped MoE kernels (`cuda/src/moe/native.rs`) reject `MXFP4`; no Vulkan native kernel |
+
+Legacy `q4` (block-32 4-bit) is scheduled for removal next.
+
 ## Standalone calibration capture
 
 Use `--capture-only` to capture activation statistics once without scoring candidate methods:
