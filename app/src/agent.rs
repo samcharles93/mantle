@@ -2654,7 +2654,7 @@ pub(crate) mod tests {
             "<tool_call>\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n</tool_call>",
             "Wrapped up after repeat guard.",
         ]);
-        let cli = crate::turn::tests::run_args(&["-q"]);
+        let cli = crate::turn::tests::run_args(&["-q", "--max-repeated-tool-calls", "3"]);
         let agent = read_only_agent(dir.clone(), 10, false);
         let cancel = AtomicBool::new(false);
         let mut messages = vec![crate::user_message("Loop", &MediaInput::default())];

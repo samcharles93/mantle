@@ -440,7 +440,7 @@ struct RunArgs {
     decide_threshold: f32,
 
     /// Maximum tool-call rounds per prompt; 0 means unlimited
-    #[arg(long = "max-tool-turns", default_value_t = 16, help_heading = TOOLS)]
+    #[arg(long = "max-tool-turns", default_value_t = 0, help_heading = TOOLS)]
     max_tool_turns: usize,
 
     /// Maximum wall-clock seconds for the agent loop per prompt; 0 means unlimited
@@ -452,7 +452,7 @@ struct RunArgs {
     max_agent_tokens: usize,
 
     /// Stop the agent loop after this many consecutive identical tool-call rounds; 0 disables
-    #[arg(long = "max-repeated-tool-calls", default_value_t = 3, value_name = "N", help_heading = TOOLS)]
+    #[arg(long = "max-repeated-tool-calls", default_value_t = 0, value_name = "N", help_heading = TOOLS)]
     max_repeated_tool_calls: usize,
 
     /// Root directory for built-in tools; paths outside it are rejected (defaults to the current directory)
@@ -3942,7 +3942,7 @@ mod tests {
         let cli = parse_run(&["--agent", "m.mcf", "hi"]);
         let cfg = resolve_agent_config(&cli).expect("agent config");
         assert_eq!(cfg.tools, ToolSet::read_only());
-        assert_eq!(cfg.max_turns, 16);
+        assert_eq!(cfg.max_turns, 0);
         assert!(!cfg.confirm);
 
         let cli = parse_run(&[
@@ -3977,6 +3977,10 @@ mod tests {
         let disabled = parse_run(&["m.mcf", "hi"]);
         let cfg = resolve_agent_config(&disabled).expect("tools disabled config");
         assert!(cfg.tools.is_empty());
+        assert_eq!(disabled.max_tool_turns, 0);
+        assert_eq!(disabled.max_agent_secs, 0);
+        assert_eq!(disabled.max_agent_tokens, 0);
+        assert_eq!(disabled.max_repeated_tool_calls, 0);
 
         let bad_dir = parse_run(&["--workdir", "/nonexistent-mantle-dir-xyz", "m.mcf", "hi"]);
         let err = resolve_agent_config(&bad_dir).unwrap_err().to_string();
