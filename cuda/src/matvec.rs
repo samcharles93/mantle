@@ -225,34 +225,6 @@ fn check_k_layout(
     require(operation, sub_scales, blocks, "sub_scales")
 }
 
-/// Layout check shared by the packed 4-bit formats whose scales are one
-/// 16-bit value per entry: `scale_count` of them, named `scales_name`.
-fn check_packed4_layout(
-    operation: &'static str,
-    q_data: &DeviceBuffer,
-    scales: &DeviceBuffer,
-    scales_name: &'static str,
-    scale_count: usize,
-    rows: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    let data_bytes = rows
-        .checked_mul(blocks_per_row)
-        .and_then(|blocks| blocks.checked_mul(16))
-        .ok_or_else(|| CudaError::invalid(operation, "rows * blocks_per_row overflows"))?;
-    check_packed_layout(
-        operation,
-        q_data,
-        data_bytes,
-        scales,
-        scales_name,
-        scale_count,
-        cols,
-        blocks_per_row,
-    )
-}
-
 /// Packed weight bytes plus 16-bit scales covering `cols` in
 /// `blocks_per_row` 32-column blocks.
 fn check_packed_layout(
@@ -278,26 +250,6 @@ fn check_packed_layout(
     require_dtype(operation, scales, DType::F16, scales_name)?;
     require(operation, q_data, data_bytes, "q_data")?;
     require(operation, scales, scale_count, scales_name)
-}
-
-fn check_q4_layout(
-    operation: &'static str,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    rows: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    check_packed4_layout(
-        operation,
-        q_data,
-        scales_f16,
-        "scales_f16",
-        rows * blocks_per_row,
-        rows,
-        cols,
-        blocks_per_row,
-    )
 }
 
 /// `y = W * x` for the cached-int8 layout with `f32` activations.
@@ -1041,47 +993,6 @@ pub fn quant_matvec_int8_blocks_multi(
     )
 }
 
-/// `y = W * x` for the raw Q4 layout with `f32` activations.
-pub fn quant_matvec_q4(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    x: &DeviceBuffer,
-    y: &mut DeviceBuffer,
-    rows: usize,
-    blocks_per_row: usize,
-    cols: usize,
-) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantMatVecQ4F32";
-    check_q4_layout(OP, q_data, scales_f16, rows, cols, blocks_per_row)?;
-    require(OP, x, cols, "x")?;
-    require(OP, y, rows, "y")?;
-    let rows_cuda = dim(OP, "rows", rows)?;
-    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let q_ptr = q_data.u8_const(OP)?;
-    let scales_ptr = scales_f16.u16_const(OP)?;
-    let x_ptr = x.f32_const(OP)?;
-    let y_ptr = y.f32_ptr(OP)?;
-    // SAFETY: the Q4 layout and activation lengths are checked above and the
-    // stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantMatVecQ4F32(
-                q_ptr,
-                scales_ptr,
-                x_ptr,
-                y_ptr,
-                rows_cuda,
-                bpr_cuda,
-                cols_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn quant_matvec_k_f32(
     cuda: &Cuda,
@@ -1197,50 +1108,6 @@ pub fn quant_matvec_k6(
     )
 }
 
-/// Dequantizes the raw Q4 layout into `f16` values.
-#[allow(clippy::too_many_arguments)]
-pub fn dequantize_q4_to_f16(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    out_f16: &mut DeviceBuffer,
-    rows: usize,
-    blocks_per_row: usize,
-    cols: usize,
-) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaDequantizeQ4ToF16";
-    check_q4_layout(OP, q_data, scales_f16, rows, cols, blocks_per_row)?;
-    if out_f16.dtype() != DType::F16 {
-        return Err(CudaError::invalid(OP, "out_f16 must be F16"));
-    }
-    let total = rows
-        .checked_mul(cols)
-        .ok_or_else(|| CudaError::invalid(OP, "rows * cols overflows usize"))?;
-    require(OP, out_f16, total, "out_f16")?;
-    let rows_cuda = dim(OP, "rows", rows)?;
-    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let q_ptr = q_data.u8_const(OP)?;
-    let scales_ptr = scales_f16.u16_const(OP)?;
-    let out_ptr: *mut u16 = out_f16.typed_ptr(DType::F16, OP)?.cast();
-    // SAFETY: q/scales fit the layout, out covers rows*cols f16 elements, and
-    // the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaDequantizeQ4ToF16(
-                q_ptr,
-                scales_ptr,
-                out_ptr,
-                rows_cuda,
-                bpr_cuda,
-                cols_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
-}
-
 /// Dequantizes the raw K4 layout into `f16` values.
 #[allow(clippy::too_many_arguments)]
 pub fn dequantize_k4_to_f16(
@@ -1327,10 +1194,6 @@ impl BatchEngine {
             ("k6", Self::Dp4a) => "mantleCudaQuantMatVecK6BatchDp4a",
             ("k6", Self::Mma) => "mantleCudaQuantMatVecK6BatchMMA",
             ("k6", Self::MmaHilo) => "mantleCudaQuantMatVecK6BatchMMAHilo",
-            ("q4", Self::F32) => "mantleCudaQuantMatVecQ4Batch",
-            ("q4", Self::Dp4a) => "mantleCudaQuantMatVecQ4BatchDp4a",
-            ("q4", Self::Mma) => "mantleCudaQuantMatVecQ4BatchMMA",
-            ("q4", Self::MmaHilo) => "mantleCudaQuantMatVecQ4BatchMMAHilo",
             _ => "mantleCudaQuantMatVecBatch",
         }
     }
@@ -1722,9 +1585,8 @@ fn launch_raw(
     cuda: &Cuda,
     layout: &'static str,
     q_data: &DeviceBuffer,
-    super_scales: Option<&DeviceBuffer>,
-    sub_scales: Option<&DeviceBuffer>,
-    scales_f16: Option<&DeviceBuffer>,
+    super_scales: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
     x: &DeviceBuffer,
     xq: Option<&mut DeviceBuffer>,
     xsc: Option<&mut DeviceBuffer>,
@@ -1739,26 +1601,16 @@ fn launch_raw(
 ) -> Result<(), CudaError> {
     let op = engine.name(layout);
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
-    match layout {
-        "k4" | "k6" => check_k_layout(
-            op,
-            q_data,
-            super_scales.ok_or_else(|| CudaError::invalid(op, "super_scales is required"))?,
-            sub_scales.ok_or_else(|| CudaError::invalid(op, "sub_scales is required"))?,
-            rows,
-            cols,
-            blocks_per_row,
-            if layout == "k6" { 24 } else { 16 },
-        )?,
-        _ => check_q4_layout(
-            op,
-            q_data,
-            scales_f16.ok_or_else(|| CudaError::invalid(op, "scales_f16 is required"))?,
-            rows,
-            cols,
-            blocks_per_row,
-        )?,
-    }
+    check_k_layout(
+        op,
+        q_data,
+        super_scales,
+        sub_scales,
+        rows,
+        cols,
+        blocks_per_row,
+        if layout == "k6" { 24 } else { 16 },
+    )?;
     shape.validate(op, x, y, engine)?;
     let rows_cuda = dim(op, "rows", rows)?;
     let n_cuda = dim(op, "n", n)?;
@@ -1767,62 +1619,29 @@ fn launch_raw(
     let q_ptr = q_data.u8_const(op)?;
     let x_ptr = x.f32_const(op)?;
     let y_ptr = y.f32_ptr(op)?;
-
-    let is_k = matches!(layout, "k4" | "k6");
-    let (super_ptr, sub_ptr, scales_ptr) = if is_k {
-        (
-            super_scales
-                .map(|buffer| buffer.u16_const(op))
-                .transpose()?,
-            sub_scales.map(|buffer| buffer.u8_const(op)).transpose()?,
-            None,
-        )
-    } else {
-        (
-            None,
-            None,
-            scales_f16.map(|buffer| buffer.u16_const(op)).transpose()?,
-        )
-    };
+    let super_ptr = super_scales.u16_const(op)?;
+    let sub_ptr = sub_scales.u8_const(op)?;
 
     if !engine.needs_scratch() {
-        let code = if is_k {
-            let launch = if layout == "k6" {
-                ffi::mantleCudaQuantMatVecK6Batch
-            } else {
-                ffi::mantleCudaQuantMatVecK4Batch
-            };
-            // SAFETY: K4/K6 layout and activation lengths are checked; unused
-            // pointers are null.
-            unsafe {
-                launch(
-                    q_ptr,
-                    super_ptr.unwrap(),
-                    sub_ptr.unwrap(),
-                    x_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
+        let launch = if layout == "k6" {
+            ffi::mantleCudaQuantMatVecK6Batch
         } else {
-            // SAFETY: Q4 layout and activation lengths are checked.
-            unsafe {
-                ffi::mantleCudaQuantMatVecQ4Batch(
-                    q_ptr,
-                    scales_ptr.unwrap(),
-                    x_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
+            ffi::mantleCudaQuantMatVecK4Batch
+        };
+        // SAFETY: K4/K6 layout and activation lengths are checked above.
+        let code = unsafe {
+            launch(
+                q_ptr,
+                super_ptr,
+                sub_ptr,
+                x_ptr,
+                y_ptr,
+                rows_cuda,
+                n_cuda,
+                cols_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
         };
         return check(code, op);
     }
@@ -1835,105 +1654,42 @@ fn launch_raw(
     let xsc_ptr = xsc.f32_ptr(op)?;
     let code = if engine.needs_second_scratch() {
         let (xq2_ptr, xsc2_ptr) = residual_ptrs(op, xq2, xsc2)?;
-        if is_k {
-            let launch = if layout == "k6" {
-                ffi::mantleCudaQuantMatVecK6BatchMMAHilo
-            } else {
-                ffi::mantleCudaQuantMatVecK4BatchMMAHilo
-            };
-            // SAFETY: all buffers meet the checked layout and scratch lengths.
-            unsafe {
-                launch(
-                    q_ptr,
-                    super_ptr.unwrap(),
-                    sub_ptr.unwrap(),
-                    x_ptr,
-                    xq_ptr,
-                    xsc_ptr,
-                    xq2_ptr,
-                    xsc2_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
-        } else {
-            // SAFETY: all buffers meet the checked layout and scratch lengths.
-            unsafe {
-                ffi::mantleCudaQuantMatVecQ4BatchMMAHilo(
-                    q_ptr,
-                    scales_ptr.unwrap(),
-                    x_ptr,
-                    xq_ptr,
-                    xsc_ptr,
-                    xq2_ptr,
-                    xsc2_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
-        }
-    } else if matches!(engine, BatchEngine::Dp4a) {
-        if is_k {
-            let launch = if layout == "k6" {
-                ffi::mantleCudaQuantMatVecK6BatchDp4a
-            } else {
-                ffi::mantleCudaQuantMatVecK4BatchDp4a
-            };
-            // SAFETY: all buffers meet the checked layout and scratch lengths.
-            unsafe {
-                launch(
-                    q_ptr,
-                    super_ptr.unwrap(),
-                    sub_ptr.unwrap(),
-                    x_ptr,
-                    xq_ptr,
-                    xsc_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
-        } else {
-            // SAFETY: all buffers meet the checked layout and scratch lengths.
-            unsafe {
-                ffi::mantleCudaQuantMatVecQ4BatchDp4a(
-                    q_ptr,
-                    scales_ptr.unwrap(),
-                    x_ptr,
-                    xq_ptr,
-                    xsc_ptr,
-                    y_ptr,
-                    rows_cuda,
-                    n_cuda,
-                    cols_cuda,
-                    bpr_cuda,
-                    cuda.stream,
-                )
-            }
-        }
-    } else if is_k {
         let launch = if layout == "k6" {
-            ffi::mantleCudaQuantMatVecK6BatchMMA
+            ffi::mantleCudaQuantMatVecK6BatchMMAHilo
         } else {
-            ffi::mantleCudaQuantMatVecK4BatchMMA
+            ffi::mantleCudaQuantMatVecK4BatchMMAHilo
         };
         // SAFETY: all buffers meet the checked layout and scratch lengths.
         unsafe {
             launch(
                 q_ptr,
-                super_ptr.unwrap(),
-                sub_ptr.unwrap(),
+                super_ptr,
+                sub_ptr,
+                x_ptr,
+                xq_ptr,
+                xsc_ptr,
+                xq2_ptr,
+                xsc2_ptr,
+                y_ptr,
+                rows_cuda,
+                n_cuda,
+                cols_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
+        }
+    } else if matches!(engine, BatchEngine::Dp4a) {
+        let launch = if layout == "k6" {
+            ffi::mantleCudaQuantMatVecK6BatchDp4a
+        } else {
+            ffi::mantleCudaQuantMatVecK4BatchDp4a
+        };
+        // SAFETY: all buffers meet the checked layout and scratch lengths.
+        unsafe {
+            launch(
+                q_ptr,
+                super_ptr,
+                sub_ptr,
                 x_ptr,
                 xq_ptr,
                 xsc_ptr,
@@ -1946,11 +1702,17 @@ fn launch_raw(
             )
         }
     } else {
+        let launch = if layout == "k6" {
+            ffi::mantleCudaQuantMatVecK6BatchMMA
+        } else {
+            ffi::mantleCudaQuantMatVecK4BatchMMA
+        };
         // SAFETY: all buffers meet the checked layout and scratch lengths.
         unsafe {
-            ffi::mantleCudaQuantMatVecQ4BatchMMA(
+            launch(
                 q_ptr,
-                scales_ptr.unwrap(),
+                super_ptr,
+                sub_ptr,
                 x_ptr,
                 xq_ptr,
                 xsc_ptr,
@@ -1984,9 +1746,8 @@ fn launch_k_f32_batch(
         cuda,
         layout,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
         None,
         None,
@@ -2025,9 +1786,8 @@ fn launch_k_quant_batch(
         cuda,
         layout,
         q_data,
-        Some(super_scales_f16),
-        Some(sub_scales),
-        None,
+        super_scales_f16,
+        sub_scales,
         x,
         Some(xq),
         Some(xsc),
@@ -2314,146 +2074,6 @@ pub fn quant_matvec_k6_batch_mma_hilo(
         n,
         cols,
         blocks_per_row,
-    )
-}
-
-/// Q4 raw batch, `f32` activations.
-pub fn quant_matvec_q4_batch(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    x: &DeviceBuffer,
-    y: &mut DeviceBuffer,
-    rows: usize,
-    n: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    launch_raw(
-        cuda,
-        "q4",
-        q_data,
-        None,
-        None,
-        Some(scales_f16),
-        x,
-        None,
-        None,
-        None,
-        None,
-        y,
-        rows,
-        n,
-        cols,
-        blocks_per_row,
-        BatchEngine::F32,
-    )
-}
-
-/// Q4 raw batch with dp4a activation quantization.
-pub fn quant_matvec_q4_batch_dp4a(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    x: &DeviceBuffer,
-    xq: &mut DeviceBuffer,
-    xsc: &mut DeviceBuffer,
-    y: &mut DeviceBuffer,
-    rows: usize,
-    n: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    launch_raw(
-        cuda,
-        "q4",
-        q_data,
-        None,
-        None,
-        Some(scales_f16),
-        x,
-        Some(xq),
-        Some(xsc),
-        None,
-        None,
-        y,
-        rows,
-        n,
-        cols,
-        blocks_per_row,
-        BatchEngine::Dp4a,
-    )
-}
-
-/// Q4 raw batch on sm_80+ tensor cores.
-pub fn quant_matvec_q4_batch_mma(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    x: &DeviceBuffer,
-    xq: &mut DeviceBuffer,
-    xsc: &mut DeviceBuffer,
-    y: &mut DeviceBuffer,
-    rows: usize,
-    n: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    launch_raw(
-        cuda,
-        "q4",
-        q_data,
-        None,
-        None,
-        Some(scales_f16),
-        x,
-        Some(xq),
-        Some(xsc),
-        None,
-        None,
-        y,
-        rows,
-        n,
-        cols,
-        blocks_per_row,
-        BatchEngine::Mma,
-    )
-}
-
-/// Q4 raw batch with two-term (14-bit; no residual buffers selects the single Q8 term) tensor cores.
-pub fn quant_matvec_q4_batch_mma_hilo(
-    cuda: &Cuda,
-    q_data: &DeviceBuffer,
-    scales_f16: &DeviceBuffer,
-    x: &DeviceBuffer,
-    xq: &mut DeviceBuffer,
-    xsc: &mut DeviceBuffer,
-    xq2: Option<&mut DeviceBuffer>,
-    xsc2: Option<&mut DeviceBuffer>,
-    y: &mut DeviceBuffer,
-    rows: usize,
-    n: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    launch_raw(
-        cuda,
-        "q4",
-        q_data,
-        None,
-        None,
-        Some(scales_f16),
-        x,
-        Some(xq),
-        Some(xsc),
-        xq2,
-        xsc2,
-        y,
-        rows,
-        n,
-        cols,
-        blocks_per_row,
-        BatchEngine::MmaHilo,
     )
 }
 
@@ -3020,60 +2640,6 @@ pub fn quant_matvec_k4_gate_up_act_batch_mma(
                 q_up.u8_const(op)?,
                 super_up.u16_const(op)?,
                 sub_up.u8_const(op)?,
-                x.f32_const(op)?,
-                xq.i8_ptr(op)?,
-                xsc.f32_ptr(op)?,
-                y.f32_ptr(op)?,
-                out_xq_ptr,
-                out_xsc_ptr,
-                dim(op, "rows", rows)?,
-                dim(op, "n", n)?,
-                dim(op, "cols", cols)?,
-                dim(op, "blocks_per_row", blocks_per_row)?,
-                act.code(),
-                cuda.stream,
-            )
-        },
-        op,
-    )
-}
-
-/// Fused single-term tensor-core batch `y = act(x @ W_gate^T) * (x @ W_up^T)`
-/// for raw Q4 weights, optionally quantizing the activated epilogue into
-/// `out_quant`.
-#[allow(clippy::too_many_arguments)]
-pub fn quant_matvec_q4_gate_up_act_batch_mma(
-    cuda: &Cuda,
-    q_gate: &DeviceBuffer,
-    scales_gate: &DeviceBuffer,
-    q_up: &DeviceBuffer,
-    scales_up: &DeviceBuffer,
-    x: &DeviceBuffer,
-    xq: &mut DeviceBuffer,
-    xsc: &mut DeviceBuffer,
-    y: &mut DeviceBuffer,
-    out_quant: Option<(&mut DeviceBuffer, &mut DeviceBuffer)>,
-    rows: usize,
-    n: usize,
-    cols: usize,
-    blocks_per_row: usize,
-    act: QuantActivation,
-) -> Result<(), CudaError> {
-    let op = "mantleCudaQuantMatVecQ4GateUpActBatchMMA";
-    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
-    check_q4_layout(op, q_gate, scales_gate, rows, cols, blocks_per_row)?;
-    check_q4_layout(op, q_up, scales_up, rows, cols, blocks_per_row)?;
-    shape.validate(op, x, y, BatchEngine::MmaHilo)?;
-    check_scratch(op, &shape, xq, xsc, None, None)?;
-    let (out_xq_ptr, out_xsc_ptr) = check_out_quant(op, rows, n, out_quant)?;
-    // SAFETY: both Q4 layouts, activations, and scratch lengths are checked above.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantMatVecQ4GateUpActBatchMMA(
-                q_gate.u8_const(op)?,
-                scales_gate.u16_const(op)?,
-                q_up.u8_const(op)?,
-                scales_up.u16_const(op)?,
                 x.f32_const(op)?,
                 xq.i8_ptr(op)?,
                 xsc.f32_ptr(op)?,
@@ -5819,81 +5385,7 @@ mod tests {
                 assert!(wrong > 1.0, "k4 discrimination {wrong}");
             }
 
-            // 2. Q4
-            let q4_sg = upload_f16(&make_f16_scales(rows * bpr, 7));
-            let q4_su = upload_f16(&make_f16_scales(rows * bpr, 23));
-            quant_matvec_q4_batch_mma_hilo(
-                &cuda,
-                &qg,
-                &q4_sg,
-                &d_x,
-                &mut d_xq,
-                &mut d_xsc,
-                None,
-                None,
-                &mut d_gate_out,
-                rows,
-                n,
-                cols,
-                bpr,
-            )
-            .expect("q4 gate");
-            quant_matvec_q4_batch_mma_hilo(
-                &cuda,
-                &qu,
-                &q4_su,
-                &d_x,
-                &mut d_xq,
-                &mut d_xsc,
-                None,
-                None,
-                &mut d_up_out,
-                rows,
-                n,
-                cols,
-                bpr,
-            )
-            .expect("q4 up");
-            for act in [QuantActivation::Silu, QuantActivation::Gelu] {
-                match act {
-                    QuantActivation::Silu => {
-                        crate::silu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
-                            .expect("silu")
-                    }
-                    QuantActivation::Gelu => {
-                        crate::gelu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
-                            .expect("gelu")
-                    }
-                    QuantActivation::None => unreachable!(),
-                }
-                quant_matvec_q4_gate_up_act_batch_mma(
-                    &cuda,
-                    &qg,
-                    &q4_sg,
-                    &qu,
-                    &q4_su,
-                    &d_x,
-                    &mut d_xq,
-                    &mut d_xsc,
-                    &mut d_fused,
-                    None,
-                    rows,
-                    n,
-                    cols,
-                    bpr,
-                    act,
-                )
-                .expect("q4 fused");
-                let got = download(&cuda, &d_fused, n * rows);
-                let want = download(&cuda, &d_ref, n * rows);
-                let diff = max_abs_diff(&got, &want);
-                let wrong = max_abs_diff(&got, &download(&cuda, &d_up_out, n * rows));
-                println!("q4 fused {act:?} ({rows}x{n}x{cols}): diff={diff:.3e} wrong={wrong:.3e}");
-                assert_eq!(diff, 0.0, "q4 fused {act:?} ({rows}x{n}x{cols})");
-                assert!(wrong > 1.0, "q4 discrimination {wrong}");
-            }
-
-            // 3. Nq4 (group 32 and group 64)
+            // 2. Nq4 (group 32 and group 64)
             for group in [32usize, 64] {
                 let fmt = nq4(group);
                 let gpr = cols.div_ceil(group);

@@ -7157,9 +7157,10 @@ mod tests {
             assert!(is_stacked_quant_dtype(mcf::tc_dtype(bits, group).unwrap()));
         }
 
-        // Unsupported quant dtypes remain rejected by both checks.
+        // Unsupported and removed quant dtypes remain rejected by both checks.
         assert!(is_stacked_quant_dtype(DType::Q8));
-        assert!(!is_stacked_quant_dtype(DType::Q4));
+        assert!(!is_stacked_quant_dtype(DType::K4));
+        assert!(!is_stacked_quant_dtype(DType(0x0021)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

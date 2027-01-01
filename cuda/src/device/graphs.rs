@@ -36,7 +36,6 @@ impl QuantGraphMatrix {
     pub(super) fn new(weight: &Resident) -> Option<Self> {
         match weight.layout {
             ResidentLayout::CachedInt8 { .. }
-            | ResidentLayout::RawQ4 { .. }
             | ResidentLayout::RawK4 { .. }
             | ResidentLayout::RawK6 { .. }
             | ResidentLayout::RawTable { .. }

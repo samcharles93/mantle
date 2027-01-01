@@ -12,8 +12,6 @@ pub(super) enum ResidentLayout {
     /// Dequantized int8 codes (`rows * blocks_per_row * 32`) and one f32 scale
     /// per 32-element block.
     CachedInt8 { blocks_per_row: usize },
-    /// The raw `q4` payload: f16 scales and 16-byte packed blocks.
-    RawQ4 { blocks_per_row: usize },
     /// The raw `k4` payload: f16 super scales, u8 sub scales and 16-byte packed
     /// blocks.
     RawK4 { blocks_per_row: usize },
@@ -41,7 +39,6 @@ impl ResidentLayout {
             Self::DenseBf16 => 1,
             Self::DenseF32 => 2,
             Self::CachedInt8 { .. } => 3,
-            Self::RawQ4 { .. } => 4,
             Self::RawK4 { .. } => 5,
             Self::RawK6 { .. } => 8,
             Self::RawTable { format, .. } if format.wants_rht64() => 7,
@@ -60,7 +57,6 @@ impl ResidentLayout {
     pub(super) fn blocks_per_row(self) -> Option<usize> {
         match self {
             Self::CachedInt8 { blocks_per_row }
-            | Self::RawQ4 { blocks_per_row }
             | Self::RawK4 { blocks_per_row }
             | Self::RawK6 { blocks_per_row }
             | Self::RawTable { blocks_per_row, .. }
@@ -74,8 +70,8 @@ impl ResidentLayout {
 #[derive(Clone)]
 pub(super) struct ResidentBuffers {
     pub(super) primary: Rc<DeviceBuffer>,
-    /// f32 per-block scales (int8 cache), f16 block scales (q4), f16 super
-    /// scales (k4) or bf16 group scales (nq4, tq).
+    /// f32 per-block scales (int8 cache), f16 super scales (k4, k6), f16 group
+    /// scales (aq4) or bf16 group scales (nq4, tq, tc).
     pub(super) scales: Option<Rc<DeviceBuffer>>,
     /// k4 per-block u8 sub scales.
     pub(super) sub_scales: Option<Rc<DeviceBuffer>>,
@@ -298,23 +294,6 @@ impl Resident {
                     self.cols,
                 )?;
             }
-            ResidentLayout::RawQ4 { blocks_per_row } => {
-                let scales = self
-                    .buffers
-                    .scales
-                    .as_ref()
-                    .ok_or_else(|| shape(&self.name, "q4 matrix has no scales"))?;
-                quant_matvec_q4(
-                    cuda,
-                    &self.buffers.primary,
-                    scales,
-                    x,
-                    out,
-                    self.rows,
-                    blocks_per_row,
-                    self.cols,
-                )?;
-            }
             ResidentLayout::RawK4 { blocks_per_row } => {
                 let super_scales = self
                     .buffers
@@ -427,12 +406,12 @@ pub(super) fn embedding_format(table: &Resident) -> Result<(EmbeddingFormat, usi
         }
         ResidentLayout::RawK4 { blocks_per_row } => Ok((EmbeddingFormat::K4, blocks_per_row)),
         ResidentLayout::RawK6 { blocks_per_row } => Ok((EmbeddingFormat::K6, blocks_per_row)),
-        ResidentLayout::RawQ4 { .. }
-        | ResidentLayout::RawTable { .. }
-        | ResidentLayout::RawAq4 { .. } => Err(unsupported(format!(
-            "{}: no device row decoder for this embedding layout",
-            table.name
-        ))),
+        ResidentLayout::RawTable { .. } | ResidentLayout::RawAq4 { .. } => {
+            Err(unsupported(format!(
+                "{}: no device row decoder for this embedding layout",
+                table.name
+            )))
+        }
     }
 }
 
@@ -491,9 +470,9 @@ pub(super) fn gather_embedding_row_dev(
     gather_embedding_row_inner(cuda, table, None, Some(step_meta), out, multiplier, mu_p)
 }
 
-/// Whether the device can dequantize a row of this embedding table itself.
-/// A q4 or level-table payload has no device row decoder and keeps the host
-/// path.
+/// Whether the device can dequantise a row of this embedding table itself.
+/// A level-table or asymmetric 4-bit payload has no device row decoder and
+/// keeps the host path.
 pub(super) fn embedding_gatherable(weight: &Weight) -> bool {
     match weight {
         Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
@@ -717,18 +696,6 @@ pub(super) fn raw_quant_buffer_sizes(
         .checked_mul(blocks_per_row)
         .ok_or_else(|| quant_error(weight.name(), "block count overflows"))?;
     match mat.dtype {
-        ModelDType::Q4 => {
-            let data_bytes = total_blocks
-                .checked_mul(16)
-                .ok_or_else(|| quant_error(weight.name(), "q4 data size overflows"))?;
-            let scale_bytes = total_blocks
-                .checked_mul(2)
-                .ok_or_else(|| quant_error(weight.name(), "q4 scale size overflows"))?;
-            Ok((
-                ResidentLayout::RawQ4 { blocks_per_row },
-                [data_bytes, scale_bytes, 0],
-            ))
-        }
         ModelDType::K4 | ModelDType::K6 => {
             let block_bytes = if mat.dtype == ModelDType::K6 {
                 K6_BLOCK_BYTES
@@ -800,13 +767,13 @@ pub(super) fn raw_quant_buffer_sizes(
             ))
         }
         other => Err(unsupported(format!(
-            "{}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4 or tq",
+            "{}: raw quantised dtype {other} is not k4, k6, q8, nq4, tq, tc or aq",
             weight.name()
         ))),
     }
 }
 
-/// Residency bytes for a raw q4/k4 payload, computed from the shape so a
+/// Residency bytes for a raw quantised payload, computed from the shape so a
 /// malformed payload is rejected before any allocation.
 pub(super) fn raw_quant_residency(
     weight: &Weight,
@@ -838,8 +805,8 @@ pub(super) fn table_region_bytes(
     Ok((scale_bytes, data_bytes))
 }
 
-/// Splits a raw q4/k4 payload into its scale, sub-scale and data regions with
-/// the expected payload alignment.
+/// Splits a raw quantised payload into its scale, sub-scale and data regions
+/// with the expected payload alignment.
 pub(super) fn raw_quant_regions<'a>(
     weight: &Weight,
     mat: &'a Mat,
@@ -857,30 +824,6 @@ pub(super) fn raw_quant_regions<'a>(
         .checked_mul(16)
         .ok_or_else(|| quant_error(weight.name(), "data size overflows"))?;
     match layout {
-        ResidentLayout::RawQ4 { .. } => {
-            let scale_bytes = total_blocks
-                .checked_mul(2)
-                .ok_or_else(|| quant_error(weight.name(), "q4 scale size overflows"))?;
-            let data_off = align64(scale_bytes)
-                .ok_or_else(|| quant_error(weight.name(), "q4 layout overflows"))?;
-            let end = data_off
-                .checked_add(data_bytes)
-                .ok_or_else(|| quant_error(weight.name(), "q4 layout overflows"))?;
-            if end > raw.len() {
-                return Err(quant_error(
-                    weight.name(),
-                    format!("q4 payload {} bytes, layout needs {end}", raw.len()),
-                ));
-            }
-            Ok((
-                layout,
-                RawRegions {
-                    data: &raw[data_off..end],
-                    scales: &raw[..scale_bytes],
-                    sub: None,
-                },
-            ))
-        }
         ResidentLayout::RawK4 { .. } => {
             let super_blocks_per_row = blocks_per_row.div_ceil(8);
             let super_count = mat

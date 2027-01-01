@@ -1,7 +1,7 @@
 //! Batched prompt prefill on the device.
 //!
 //! Supports dense attention layers with a SiLU or GELU feed-forward (bf16, f32,
-//! q8, q4, k4 weights), the LFM2/LFM3 short-conv block and Gemma 4: per-layer
+//! q8, k4 weights), the LFM2/LFM3 short-conv block and Gemma 4: per-layer
 //! inputs, BF16 activation rounding at the per-token path's points, a value
 //! stream taken from the key, the weightless V head norm, per-layer widths and
 //! shared-KV layers.
@@ -84,7 +84,6 @@ use crate::{
     quant_matvec_aq4_gate_up_act_batch_mma, quant_matvec_cached_batch,
     quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
     quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
     quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
     quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
@@ -156,7 +155,6 @@ fn prefill_quant_ready(
             ResidentLayout::CachedInt8 { .. }
                 | ResidentLayout::RawK4 { .. }
                 | ResidentLayout::RawK6 { .. }
-                | ResidentLayout::RawQ4 { .. }
                 | ResidentLayout::RawAq4 { .. }
                 | ResidentLayout::RawTable {
                     format: TableFormat::Nq4 { .. } | TableFormat::Tq { .. },
@@ -5369,47 +5367,6 @@ impl<'a> Gemm<'a> {
                     )?;
                 }
             }
-            ResidentLayout::RawQ4 { blocks_per_row } => {
-                let scales = scales_of(weight)?;
-                if self.hilo(
-                    weight,
-                    blocks_per_row,
-                    n,
-                    [primary.address(), xq.address(), xq2.address()],
-                ) {
-                    reuse.held = Some(key);
-                    if skip_quantise {
-                        quant_reuse_next();
-                    }
-                    quant_matvec_q4_batch_mma_hilo(
-                        self.cuda,
-                        primary,
-                        scales,
-                        x,
-                        xq,
-                        xsc,
-                        self.residual(xq2),
-                        self.residual(xsc2),
-                        out,
-                        rows,
-                        n,
-                        cols,
-                        blocks_per_row,
-                    )?;
-                } else {
-                    quant_matvec_q4_batch(
-                        self.cuda,
-                        primary,
-                        scales,
-                        x,
-                        out,
-                        rows,
-                        n,
-                        cols,
-                        blocks_per_row,
-                    )?;
-                }
-            }
             ResidentLayout::RawTable {
                 blocks_per_row,
                 format,
@@ -5592,7 +5549,7 @@ impl<'a> Gemm<'a> {
     }
 
     /// Fused `out = act(x @ gate^T) * (x @ up^T)` for single-term packed 4-bit
-    /// tensor-core weights (`K4`, `Q4`, `Nq4`). When `quant_out` is set and
+    /// tensor-core weights (`K4`, `Nq4`, `Aq4`). When `quant_out` is set and
     /// `rows` is a multiple of 32, quantizes the activated epilogue into
     /// `(xq2, xsc2)` and swaps it into `(xq, xsc)` with reuse armed so the
     /// following `down` projection skips `quantize_x_flat_kernel`. Returns
@@ -5711,40 +5668,6 @@ impl<'a> Gemm<'a> {
                     &up.buffers.primary,
                     sup_u,
                     sub_u,
-                    x,
-                    xq,
-                    xsc,
-                    out,
-                    out_q,
-                    rows,
-                    n,
-                    cols,
-                    bpr_g,
-                    act,
-                )?;
-                true
-            }
-            (
-                ResidentLayout::RawQ4 {
-                    blocks_per_row: bpr_g,
-                },
-                ResidentLayout::RawQ4 {
-                    blocks_per_row: bpr_u,
-                },
-            ) if bpr_g == bpr_u => {
-                let (sc_g, sc_u) = (scales_of(gate)?, scales_of(up)?);
-                if !aligned(bpr_g, &[sc_g.address(), sc_u.address()]) || (rows * bpr_g) >= (1 << 30)
-                {
-                    return Ok(false);
-                }
-                let _range = begin(reuse, false);
-                let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
-                quant_matvec_q4_gate_up_act_batch_mma(
-                    self.cuda,
-                    &gate.buffers.primary,
-                    sc_g,
-                    &up.buffers.primary,
-                    sc_u,
                     x,
                     xq,
                     xsc,
@@ -5953,7 +5876,6 @@ impl<'a> Gemm<'a> {
         }
         let bpr = match weight.layout {
             ResidentLayout::CachedInt8 { blocks_per_row }
-            | ResidentLayout::RawQ4 { blocks_per_row }
             | ResidentLayout::RawTable { blocks_per_row, .. }
             | ResidentLayout::RawK4 { blocks_per_row }
             | ResidentLayout::RawK6 { blocks_per_row }

@@ -247,13 +247,6 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
     )?;
     reg.register(
         dev,
-        "q4_matvec",
-        quant_spv!("q4_matvec", "q4_matvec_sg", use_sg, dp4a),
-        4,
-        size_of::<matmul::Q8Q4GemvParams>(),
-    )?;
-    reg.register(
-        dev,
         "k4_matvec_raw",
         quant_spv!("k4_matvec_raw", "k4_matvec_raw_sg", use_sg, dp4a),
         4,
@@ -319,13 +312,6 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         )?;
         reg.register(
             dev,
-            "q4_matvec_wide",
-            dp_spv!("q4_matvec_wide", dp4a),
-            4,
-            size_of::<matmul::Q8Q4GemvParams>(),
-        )?;
-        reg.register(
-            dev,
             "nq4_matvec_wide",
             dp_spv!("nq4_matvec_wide", dp4a),
             4,
@@ -358,13 +344,6 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         dev,
         "q8_gemm",
         spv!("q8_gemm"),
-        3,
-        size_of::<matmul::Q8Q4GemmParams>(),
-    )?;
-    reg.register(
-        dev,
-        "q4_gemm",
-        spv!("q4_gemm"),
         3,
         size_of::<matmul::Q8Q4GemmParams>(),
     )?;
@@ -451,18 +430,6 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
             ][idx],
             3,
             size_of::<matmul::K4K6GemmParams>(),
-        )?;
-        reg.register(
-            dev,
-            "q4_gemm_coop",
-            [
-                &spv!("q4_gemm_coop_sg8")[..],
-                &spv!("q4_gemm_coop_sg16")[..],
-                &spv!("q4_gemm_coop_sg32")[..],
-                &spv!("q4_gemm_coop_sg64")[..],
-            ][idx],
-            3,
-            size_of::<matmul::Q8Q4GemmParams>(),
         )?;
         reg.register(
             dev,

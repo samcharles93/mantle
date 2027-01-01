@@ -461,7 +461,7 @@ fn quantized_gemv_all_formats_match_cpu() {
     h.cmd.submit_and_wait(&h.dev).unwrap();
 
     let nq4 = nq_dtype(32).unwrap();
-    for dtype in [DType::Q8, DType::K4, DType::Q4, DType::K6, nq4] {
+    for dtype in [DType::Q8, DType::K4, DType::K6, nq4] {
         let (raw, meta) = build_quant_fixture(rows, cols, dtype);
         let buf_w = h.upload(&raw);
 
@@ -820,7 +820,7 @@ fn wide_and_vectorized_gemv_all_formats_match_cpu() {
         .unwrap();
         h.cmd.submit_and_wait(&h.dev).unwrap();
 
-        for dtype in [DType::Q8, DType::K4, DType::Q4, nq4] {
+        for dtype in [DType::Q8, DType::K4, nq4] {
             let (raw, meta) = build_quant_fixture(rows, cols, dtype);
             let buf_w = h.upload(&raw);
 
@@ -940,9 +940,9 @@ fn tiled_gemm_all_formats_match_cpu() {
         }
     }
 
-    // Quantized GEMM (Q8, K4, Q4, K6, NQ4) vs row-by-row CPU matvec
+    // Quantized GEMM (Q8, K4, K6, NQ4) vs row-by-row CPU matvec
     let nq4 = DType(0x0090);
-    for dtype in [DType::Q8, DType::K4, DType::Q4, DType::K6, nq4] {
+    for dtype in [DType::Q8, DType::K4, DType::K6, nq4] {
         let (raw, meta) = build_quant_fixture(n, k, dtype);
         let buf_qw = h.upload(&raw);
         h.cmd.begin(&h.dev).unwrap();

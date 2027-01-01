@@ -1222,10 +1222,9 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         _ => None,
     };
     if trimmed == "q4" {
-        // The reader still loads q4 containers; only producing them stopped.
         return Err(QuantizeError::invalid(
-            "method \"q4\" is retired: k4 runs on the same 4-bit kernels at 4.31 bits per \
-             weight instead of 4.50; use k4",
+            "method \"q4\" was removed: k4 runs on the same 4-bit kernels at 4.31 bits per \
+             weight instead of 4.50; use k4 or nq4-32",
         ));
     }
     if trimmed == "k3" {
@@ -3068,16 +3067,9 @@ mod tests {
         assert_eq!(method.name, "k4");
         assert_eq!(method.family, 'k');
 
-        let q4_err = parse_quant_method("q4")
-            .expect_err("q4 must be retired")
-            .to_string();
-        assert!(
-            q4_err.contains("retired"),
-            "q4 error should say retired: {q4_err}"
-        );
         for removed in [
-            "k2", "k3", "int4", "int8", "uq2", "uq3", "uq4", "uq5", "uq6", "uq7", "uq8", "gq4",
-            "gq2-32", "gq4-128",
+            "q4", "k2", "k3", "int4", "int8", "uq2", "uq3", "uq4", "uq5", "uq6", "uq7", "uq8",
+            "gq4", "gq2-32", "gq4-128",
         ] {
             let err = parse_quant_method(removed)
                 .expect_err("method must be removed")
@@ -3261,8 +3253,9 @@ mod tests {
 
     #[test]
     fn q4_is_not_produced() {
-        let err = parse_quant_method("q4").expect_err("q4 is retired");
-        assert!(err.to_string().contains("use k4"), "{err}");
+        let err = parse_quant_method("q4").expect_err("q4 was removed");
+        assert!(err.to_string().contains("was removed"), "{err}");
+        assert!(err.to_string().contains("use k4 or nq4-32"), "{err}");
         assert!(parse_quant_method("k4").is_ok());
     }
 

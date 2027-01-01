@@ -17,11 +17,11 @@ fn sample_records() -> Vec<TensorIndexRecord> {
         },
         TensorIndexRecord {
             name: "a.weight".to_string(),
-            dtype: DType::Q4,
+            dtype: DType::K4,
             shape: vec![8, 64],
             shard_index: 0,
             data_off: 128,
-            data_size: 320,
+            data_size: 384,
         },
         TensorIndexRecord {
             name: "scalar".to_string(),
@@ -57,9 +57,9 @@ fn tensor_index_round_trip() {
     assert_eq!(index.shape(0).expect("shape"), vec![8, 64]);
     assert_eq!(index.shape(1).expect("shape"), Vec::<u64>::new());
     let entry = index.entry(0).expect("entry");
-    assert_eq!(entry.dtype, DType::Q4);
+    assert_eq!(entry.dtype, DType::K4);
     assert_eq!(entry.data_off, 128);
-    assert_eq!(entry.data_size, 320);
+    assert_eq!(entry.data_size, 384);
     assert_eq!(index.find("scalar"), Some(1));
     assert_eq!(index.find("a.weight"), Some(0));
     assert_eq!(index.find("z.weight"), Some(2));

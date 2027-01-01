@@ -207,7 +207,7 @@ impl WeightMeta {
     /// Affine and ternary projections read spatial f32 activations. Trellis
     /// projections transform the full f32 blocks before the dot product.
     pub(crate) fn needs_q8(&self) -> bool {
-        matches!(self.dtype, DType::Q8 | DType::K4 | DType::Q4 | DType::K6) || self.dtype.is_nq()
+        matches!(self.dtype, DType::Q8 | DType::K4 | DType::K6) || self.dtype.is_nq()
     }
 
     pub(super) fn tc_params(&self, batch: u32, accumulate: bool, scale: f32) -> TcParams {
@@ -263,7 +263,6 @@ impl WeightMeta {
             DType::F16 => Ok(2),
             DType::Q8 => Ok(3),
             DType::K4 => Ok(4),
-            DType::Q4 => Ok(5),
             DType::K6 => Ok(6),
             d if d.is_nq() => Ok(7),
             d if d.is_aq() => match mcf::aq_params(d).expect("affine dtype").0 {
@@ -423,23 +422,6 @@ pub fn dispatch_gemv(
                 accumulate: acc,
             };
             let (pipe, dispatch_groups) = select_quant("q8_matvec", "q8_matvec_wide")?;
-            cmd.dispatch(
-                dev,
-                pipe,
-                &[w, act_q, act_s, dst],
-                push_bytes(&p),
-                dispatch_groups,
-                label,
-            )
-        }
-        DType::Q4 => {
-            let p = Q8Q4GemvParams {
-                rows: meta.rows,
-                blocks_per_row: meta.blocks_per_row,
-                data_off_u32: meta.data_off_u8 / 4,
-                accumulate: acc,
-            };
-            let (pipe, dispatch_groups) = select_quant("q4_matvec", "q4_matvec_wide")?;
             cmd.dispatch(
                 dev,
                 pipe,
@@ -671,24 +653,6 @@ pub fn dispatch_gemm(
             cmd.dispatch(
                 dev,
                 select_gemm("q8_gemm", "q8_gemm_coop")?,
-                &[w, a, c],
-                push_bytes(&p),
-                groups,
-                label,
-            )
-        }
-        DType::Q4 => {
-            let p = Q8Q4GemmParams {
-                m,
-                n: meta.rows,
-                k: meta.cols,
-                blocks_per_row: meta.blocks_per_row,
-                data_off: meta.data_off_u8,
-                accumulate: acc,
-            };
-            cmd.dispatch(
-                dev,
-                select_gemm("q4_gemm", "q4_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,

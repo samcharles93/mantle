@@ -72,6 +72,7 @@ fn bf16_helpers() {
 const REMOVED_DTYPES: &[(u16, &str)] = &[
     (0x0010, "int8"),
     (0x0011, "int4"),
+    (0x0021, "q4"),
     (0x0032, "k3"),
     (0x0033, "k2"),
     (0x0040, "uq2"),
@@ -207,6 +208,8 @@ fn removed_dtypes_are_reserved_and_rejected_cleanly() {
         }
     }
 
+    assert!(mcf::q_dtype_for_bits(4).is_err());
+    assert!(encode_q_tensor(&[0f32; 64], 2, 32, 4).is_err());
     assert!(mcf::k_dtype_for_bits(2).is_err());
     assert!(mcf::k_dtype_for_bits(3).is_err());
     assert!(encode_k_tensor(&[0f32; 64], 2, 32, 2).is_err());
@@ -225,13 +228,6 @@ fn active_quant_formats_round_trip_and_validate_unchanged() {
             32,
             0,
             encode_q_tensor(&src, ROWS, COLS, 8).expect("q8"),
-        ),
-        (
-            "b_q4.weight",
-            DType::Q4,
-            32,
-            0,
-            encode_q_tensor(&src, ROWS, COLS, 4).expect("q4"),
         ),
         (
             "c_k6.weight",
@@ -358,30 +354,29 @@ fn encode_q_tensor_layout_and_range() {
     const ROWS: usize = 16;
     const COLS: usize = 200;
     let src = synthetic_weights(ROWS, COLS, 2);
-    for bits in [4u32, 8] {
-        let payload = encode_q_tensor(&src, ROWS, COLS, bits).expect("encode");
-        let dtype = mcf::q_dtype_for_bits(bits).expect("dtype");
-        let want = quant_payload_size(&[ROWS as u64, COLS as u64], dtype).expect("size");
-        assert_eq!(payload.len() as u64, want);
+    let bits = 8u32;
+    let payload = encode_q_tensor(&src, ROWS, COLS, bits).expect("encode");
+    let dtype = mcf::q_dtype_for_bits(bits).expect("dtype");
+    let want = quant_payload_size(&[ROWS as u64, COLS as u64], dtype).expect("size");
+    assert_eq!(payload.len() as u64, want);
 
-        let blocks_per_row = COLS.div_ceil(32);
-        let data_off = align64((ROWS * blocks_per_row * 2) as u64) as usize;
-        let (lo, hi) = mcf::quant_code_range(bits);
-        let block_bytes = (32 * bits / 8) as usize;
-        let mut saw_lo = false;
-        for block in 0..ROWS * blocks_per_row {
-            let codes = unpack_codes(&payload[data_off + block * block_bytes..], bits);
-            let valid = 32.min(COLS - (block % blocks_per_row) * 32);
-            for (i, code) in codes.iter().enumerate() {
-                assert!(i32::from(*code) >= lo && i32::from(*code) <= hi);
-                if i >= valid {
-                    assert_eq!(*code, 0, "padding code must be zero");
-                }
-                saw_lo |= i32::from(*code) == lo;
+    let blocks_per_row = COLS.div_ceil(32);
+    let data_off = align64((ROWS * blocks_per_row * 2) as u64) as usize;
+    let (lo, hi) = mcf::quant_code_range(bits);
+    let block_bytes = (32 * bits / 8) as usize;
+    let mut saw_lo = false;
+    for block in 0..ROWS * blocks_per_row {
+        let codes = unpack_codes(&payload[data_off + block * block_bytes..], bits);
+        let valid = 32.min(COLS - (block % blocks_per_row) * 32);
+        for (i, code) in codes.iter().enumerate() {
+            assert!(i32::from(*code) >= lo && i32::from(*code) <= hi);
+            if i >= valid {
+                assert_eq!(*code, 0, "padding code must be zero");
             }
+            saw_lo |= i32::from(*code) == lo;
         }
-        assert!(saw_lo, "bits={bits}: most negative code never used");
     }
+    assert!(saw_lo, "bits={bits}: most negative code never used");
 }
 
 #[test]
@@ -414,15 +409,15 @@ fn encode_is_deterministic_and_handles_zero_tensor() {
     const ROWS: usize = 33;
     const COLS: usize = 96;
     let src = synthetic_weights(ROWS, COLS, 4);
-    let q1 = encode_q_tensor(&src, ROWS, COLS, 4).expect("q");
-    let q2 = encode_q_tensor(&src, ROWS, COLS, 4).expect("q");
+    let q1 = encode_q_tensor(&src, ROWS, COLS, 8).expect("q");
+    let q2 = encode_q_tensor(&src, ROWS, COLS, 8).expect("q");
     let k1 = encode_k_tensor(&src, ROWS, COLS, 6).expect("k");
     let k2 = encode_k_tensor(&src, ROWS, COLS, 6).expect("k");
     assert_eq!(q1, q2);
     assert_eq!(k1, k2);
 
     let zeros = vec![0f32; 4 * 64];
-    let q = encode_q_tensor(&zeros, 4, 64, 4).expect("q");
+    let q = encode_q_tensor(&zeros, 4, 64, 8).expect("q");
     let k = encode_k_tensor(&zeros, 4, 64, 4).expect("k");
     assert!(q.iter().all(|byte| *byte == 0));
     assert!(k.iter().all(|byte| *byte == 0));
@@ -432,18 +427,18 @@ fn encode_is_deterministic_and_handles_zero_tensor() {
 fn encode_rejects_bad_input() {
     let mut src = vec![0f32; 64];
     src[5] = f32::NAN;
-    assert!(encode_q_tensor(&src, 2, 32, 4).is_err());
+    assert!(encode_q_tensor(&src, 2, 32, 8).is_err());
     assert!(encode_k_tensor(&[0f32; 10], 2, 32, 4).is_err());
     assert!(encode_k_tensor(&[0f32; 64], 2, 32, 5).is_err());
     assert!(encode_q_tensor(&[0f32; 64], 2, 32, 6).is_err());
-    assert!(encode_q_tensor(&[0f32; 64], 0, 32, 4).is_err());
-    assert!(encode_q_tensor(&[0f32; 64], 2, 32, 4).is_ok());
+    assert!(encode_q_tensor(&[0f32; 64], 2, 32, 4).is_err());
+    assert!(encode_q_tensor(&[0f32; 64], 0, 32, 8).is_err());
+    assert!(encode_q_tensor(&[0f32; 64], 2, 32, 8).is_ok());
 }
 
 #[test]
 fn quant_payload_sizes() {
     assert_eq!(quant_payload_size(&[2, 64], DType::Q8).expect("q8"), 192);
-    assert_eq!(quant_payload_size(&[2, 64], DType::Q4).expect("q4"), 128);
     assert_eq!(quant_payload_size(&[2, 64], DType::K4).expect("k4"), 192);
     assert_eq!(
         quant_payload_size(&[1, 64], nq_dtype(32).expect("nq4")).expect("nq4"),
@@ -451,19 +446,19 @@ fn quant_payload_sizes() {
     );
     assert!(quant_payload_size(&[1, 64], DType::F32).is_err());
     assert_eq!(
-        quant_payload_size(&[2, 1, 64], DType::Q4).expect("rank3 q4"),
-        128
+        quant_payload_size(&[2, 1, 64], DType::Q8).expect("rank3 q8"),
+        192
     );
-    assert!(quant_payload_size(&[1, 1, 64, 4], DType::Q4).is_err());
-    assert!(quant_payload_size(&[0, 64], DType::Q4).is_err());
+    assert!(quant_payload_size(&[1, 1, 64, 4], DType::Q8).is_err());
+    assert!(quant_payload_size(&[0, 64], DType::Q8).is_err());
 }
 
 // ---------------------------------------------------------------- QuantInfo
 
-fn q4_record() -> QuantRecord {
+fn q8_record() -> QuantRecord {
     QuantRecord {
         tensor_index: 0,
-        method: DType::Q4.0 as u8,
+        method: DType::Q8.0 as u8,
         domain: QuantDomain::Weights as u8,
         block_size: QUANT_BLOCK_SIZE as u16,
         super_size: 0,
@@ -474,7 +469,7 @@ fn q4_record() -> QuantRecord {
 
 #[test]
 fn quant_info_round_trip_and_validation() {
-    let record = q4_record();
+    let record = q8_record();
     let bytes = mcf::encode_quant_info_section(&[record]).expect("encode");
     let info = mcf::QuantInfo::parse(&bytes).expect("parse");
     assert_eq!(info.count(), 1);
@@ -502,7 +497,7 @@ fn quant_info_round_trip_and_validation() {
 
 #[test]
 fn quant_info_rejects_corrupt_input() {
-    let good = mcf::encode_quant_info_section(&[q4_record()]).expect("encode");
+    let good = mcf::encode_quant_info_section(&[q8_record()]).expect("encode");
 
     let mut reserved = good.clone();
     reserved[18] = 1;

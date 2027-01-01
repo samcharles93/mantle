@@ -4,8 +4,8 @@
 //! real guard is the element plane: `rows * cols` is computed in `size_t` and
 //! the block count is refused before it narrows into `dim3`. Ten to the twelfth
 //! elements is 3,906,250,000 blocks of 256, past `INT_MAX`, and every argument
-//! is individually under `INT_MAX`, so `dim()` passes it. The two dequantize
-//! launchers are the only `softmax.cu` entry points reached that way without
+//! is individually under `INT_MAX`, so `dim()` passes it. The K4 dequantise
+//! launcher is the only `softmax.cu` entry point reached that way without
 //! allocating anything: the refusal happens before the launch reads a pointer,
 //! so the buffers below are dangling on purpose and a launcher that narrows the
 //! block count instead of refusing it launches 3.9 billion blocks over them,
@@ -34,15 +34,6 @@ const BLOCKS_PER_ROW: c_int = COLS / 32;
 // `matvec.rs` refuse a plane this size on buffer length before they reach them,
 // so the bound is only observable from the exported symbol.
 unsafe extern "C" {
-    fn mantleCudaDequantizeQ4ToF16(
-        q_data: *const u8,
-        scales_f16: *const u16,
-        out_f16: *mut u16,
-        rows: c_int,
-        blocks_per_row: c_int,
-        cols: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
     fn mantleCudaDequantizeK4ToF16(
         q_data: *const u8,
         super_scales_f16: *const u16,
@@ -71,7 +62,7 @@ fn plane_past_int_max_blocks_is_refused() {
     let Some(cuda) = device_or_skip() else {
         return;
     };
-    // Never dereferenced: both launchers return before the launch when the
+    // Never dereferenced: the launcher returns before launching when the
     // plane does not fit the grid.
     let q: *const u8 = NonNull::dangling().as_ptr();
     let scales: *const u16 = NonNull::dangling().as_ptr();
@@ -80,13 +71,6 @@ fn plane_past_int_max_blocks_is_refused() {
     let stream: *mut c_void = null_mut();
 
     let blocks = (ROWS as i64 * COLS as i64 + 255) / 256;
-    let q4 =
-        unsafe { mantleCudaDequantizeQ4ToF16(q, scales, out, ROWS, BLOCKS_PER_ROW, COLS, stream) };
-    assert_eq!(
-        q4, INVALID_VALUE,
-        "q4 dequantize of {ROWS}x{COLS} launched instead of refusing the {blocks} blocks it needs"
-    );
-
     let k4 = unsafe {
         mantleCudaDequantizeK4ToF16(q, scales, q, out, ROWS, BLOCKS_PER_ROW, COLS, stream)
     };

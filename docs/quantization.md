@@ -34,8 +34,6 @@ Active quantised dtypes follow the two-tier contract in [DECISIONS.md](../DECISI
 | Tier 2 | `mxfp8` | Yes | Yes | No | Yes / Yes / No | No Vulkan native kernel (re-quantise to Tier 1 for Vulkan) |
 | Tier 2 | `mxfp4` | Yes | Partial | No | Yes / Partial / No | CUDA supports Mistral 5 latent MoE and single-expert matvec, but generic routed/grouped MoE kernels (`cuda/src/moe/native.rs`) reject `MXFP4`; no Vulkan native kernel |
 
-Legacy `q4` (block-32 4-bit) is scheduled for removal next.
-
 ## Standalone calibration capture
 
 Use `--capture-only` to capture activation statistics once without scoring candidate methods:

@@ -2,7 +2,7 @@
 
 // Non-template activation quantizers, shared thread-local profiler/reuse state,
 // MMA capability check, and host-side table format dispatchers. Per-format
-// template instantiations live in quant_batch_{aq4,k4,q4,cached_k6,nq4,tq,tc2,tc3,q8table}.cu
+// template instantiations live in quant_batch_{aq4,k4,cached_k6,nq4,tq,tc2,tc3,q8table}.cu
 // so each model only lazy-loads the quant formats it uses.
 
 // Quantizes x [n, cols] to int8 per 32-element block with an f32 scale per

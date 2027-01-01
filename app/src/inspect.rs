@@ -1193,6 +1193,7 @@ mod tests {
         for (dt, want) in [
             (DType(0x0010), "int8 (removed)"),
             (DType(0x0011), "int4 (removed)"),
+            (DType(0x0021), "q4 (removed)"),
             (DType(0x0032), "k3 (removed)"),
             (DType(0x0033), "k2 (removed)"),
             (DType(0x0040), "uq2 (removed)"),

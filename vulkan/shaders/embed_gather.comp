@@ -8,7 +8,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Params {
     uint batch;
     uint hidden;
-    uint dtype;               // 0=F32, 1=BF16, 2=F16, 3=Q8, 4=K4, 5=Q4, 6=K6, 7=NQ4,
+    uint dtype;               // 0=F32, 1=BF16, 2=F16, 3=Q8, 4=K4, 5=(removed Q4), 6=K6, 7=NQ4,
                               // 8=AQ4-256, 9=AQ4M-32, 10=TQ
     uint stride_or_bpr;       // dense stride (elements) or quant blocks_per_row
     uint sbpr_or_gpr;         // super_blocks_per_row or groups_per_row
@@ -90,14 +90,6 @@ void main() {
             int q = (int(nib) << 28) >> 28;
             val = float(q) * sup * (float(u6) / 32.0);
         }
-    } else if (params.dtype == 5u) {
-        uint bpr = params.stride_or_bpr;
-        uint blk = col >> 5u;
-        float ws = read_f16(row * bpr + blk);
-        uint bv = read_u8(params.data_off_u8 + row * bpr * 16u + (col >> 1u));
-        uint nib = ((col & 1u) != 0u) ? (bv >> 4u) : (bv & 0xFu);
-        int q = (int(nib) << 28) >> 28;
-        val = float(q) * ws;
     } else if (params.dtype == 6u) {
         uint bpr = params.stride_or_bpr;
         uint blk = col >> 5u;

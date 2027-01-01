@@ -257,7 +257,6 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
 
     let (bits, family) = match dtype {
         DType::Q8 => (8u64, 'q'),
-        DType::Q4 => (4, 'q'),
         DType::K6 => (6, 'k'),
         DType::K4 => (4, 'k'),
         _ => return Err(McfError::InvalidInput("mcf: unsupported quant dtype")),

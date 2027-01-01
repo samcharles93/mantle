@@ -333,7 +333,6 @@ fn golden_payload_encoders_match_fixture() {
         let generated = match tensor.name.as_str() {
             "a_f32.weight" => src.iter().flat_map(|value| value.to_le_bytes()).collect(),
             "c_k4.weight" => encode_k_tensor(&src, rows, cols, 4).expect("k4"),
-            "d_q4.weight" => encode_q_tensor(&src, rows, cols, 4).expect("q4"),
             "h_q8.weight" => encode_q_tensor(&src, rows, cols, 8).expect("q8"),
             other => panic!("unexpected tensor {other}"),
         };

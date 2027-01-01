@@ -3,7 +3,7 @@
 //! Weight rows that are not a multiple of the 64-row tile, activation counts
 //! that leave a short last tile of every width the launcher picks, and a block
 //! count that is odd (so the last k-tile holds one block) each exercise a clamped
-//! or zero-filled copy. The Q4 weights go through the decode-in-registers path
+//! or zero-filled copy. The K4 weights go through the decode-in-registers path
 //! and the cached int8 weights through the cp.async path; each runs with one
 //! activation term and with two.
 //!
@@ -14,11 +14,11 @@
 //! lands far outside it; the control run compares against the product with the
 //! activation rows rotated by one and must exceed the same bound.
 //!
-//! Batches of up to 32 activation rows take the few-row kernel for q4 and nq4,
+//! Batches of up to 32 activation rows take the few-row kernel for k4 and nq4,
 //! which splits K across warps and reads the weights through per-warp rings.
 //! Its shapes cover every column-group count, row counts off the 32-row tile,
 //! block counts that leave a short last ring stage, and nq4 scale groups whose
-//! per-row scale runs start at odd elements. Wider q4 and nq4 batches go to
+//! per-row scale runs start at odd elements. Wider k4 and nq4 batches go to
 //! whichever of the 64-row tile kernel, the 128-row wide kernel (32, 64, 96 or
 //! 128 columns) or the few-row kernel the launcher's wave estimate favours;
 //! the wide shapes are picked so that a 16-SM part runs each of them, and
@@ -28,7 +28,7 @@
 
 use mantle_cuda::{
     Cuda, DeviceBuffer, TableFormat, quant_batch_mma_supported, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch_mma_hilo,
+    quant_matvec_k4_batch_mma_hilo, quant_matvec_table_batch_mma_hilo,
 };
 
 /// (weight rows, activation rows, columns). Columns of 1056 are 33 blocks.
@@ -119,25 +119,40 @@ fn worst_ratio(got: &[f32], want: &[f64], bound: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn make_case(
-    rng: &mut Lcg,
-    rows: usize,
-    n: usize,
-    cols: usize,
-) -> (Case, Vec<i8>, Vec<f32>, Vec<u8>, Vec<u16>) {
+struct CaseData {
+    k4_case: Case,
+    int8: Vec<i8>,
+    scales: Vec<f32>,
+    packed: Vec<u8>,
+    super_bits: Vec<u16>,
+    sub_scales: Vec<u8>,
+}
+
+fn make_case(rng: &mut Lcg, rows: usize, n: usize, cols: usize) -> CaseData {
     let blocks = cols / 32;
+    let super_blocks = blocks.div_ceil(8);
     // Cached int8 weights and their f32 block scales.
     let mut int8 = vec![0i8; rows * cols];
     let mut scales = vec![0f32; rows * blocks];
-    // Q4 weights: two's complement nibbles, low nibble first, f16 block scales.
+    // K4 weights: two's complement nibbles, low nibble first, f16 super-scales
+    // (1 per 8 blocks) and 6-bit sub-scales (`u6 / 32.0`).
     let mut packed = vec![0u8; rows * cols / 2];
-    let mut scale_bits = vec![0u16; rows * blocks];
-    let mut q4_weights = vec![0f32; rows * cols];
+    let mut super_bits = vec![0u16; rows * super_blocks];
+    let mut sub_scales = vec![0u8; rows * blocks];
+    let mut k4_weights = vec![0f32; rows * cols];
     for r in 0..rows {
+        let mut super_vals = vec![0f32; super_blocks];
+        for sb in 0..super_blocks {
+            let (bits, super_scale) = f16_pow2(4 + rng.next() % 4);
+            super_bits[r * super_blocks + sb] = bits;
+            super_vals[sb] = super_scale;
+        }
         for b in 0..blocks {
-            let (bits, scale) = f16_pow2(4 + rng.next() % 4);
-            scale_bits[r * blocks + b] = bits;
-            scales[r * blocks + b] = scale;
+            let (_, int8_scale) = f16_pow2(4 + rng.next() % 4);
+            scales[r * blocks + b] = int8_scale;
+            let u6 = (1 + rng.next() % 63) as u8;
+            sub_scales[r * blocks + b] = u6;
+            let k4_scale = super_vals[b / 8] * (u6 as f32 / 32.0);
             for k in 0..32 {
                 let index = r * cols + b * 32 + k;
                 let nibble = (rng.next() % 16) as u8;
@@ -147,7 +162,7 @@ fn make_case(
                     nibble as i32
                 };
                 packed[index / 2] |= nibble << ((index & 1) * 4);
-                q4_weights[index] = signed as f32 * scale;
+                k4_weights[index] = signed as f32 * k4_scale;
                 let value = (rng.next() % 255) as i32 - 127;
                 int8[index] = value as i8;
             }
@@ -156,20 +171,35 @@ fn make_case(
     let x: Vec<f32> = (0..n * cols)
         .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 250.0)
         .collect();
-    let case = Case {
+    let k4_case = Case {
         rows,
         n,
         cols,
-        weights: q4_weights,
+        weights: k4_weights,
         x,
     };
-    (case, int8, scales, packed, scale_bits)
+    CaseData {
+        k4_case,
+        int8,
+        scales,
+        packed,
+        super_bits,
+        sub_scales,
+    }
 }
 
 fn run_case(cuda: &Cuda, rows: usize, n: usize, cols: usize, seed: u64) {
     let mut rng = Lcg(seed);
     let blocks = cols / 32;
-    let (q4_case, int8, scales, packed, scale_bits) = make_case(&mut rng, rows, n, cols);
+    let super_blocks = blocks.div_ceil(8);
+    let CaseData {
+        k4_case,
+        int8,
+        scales,
+        packed,
+        super_bits,
+        sub_scales,
+    } = make_case(&mut rng, rows, n, cols);
     let q8_case = Case {
         rows,
         n,
@@ -179,21 +209,23 @@ fn run_case(cuda: &Cuda, rows: usize, n: usize, cols: usize, seed: u64) {
             .enumerate()
             .map(|(i, v)| *v as f32 * scales[i / 32])
             .collect(),
-        x: q4_case.x.clone(),
+        x: k4_case.x.clone(),
     };
 
-    let x = cuda.alloc_from(&q4_case.x).unwrap();
-    let q4 = cuda.alloc_u8(packed.len()).unwrap();
-    q4.upload_u8(cuda, &packed).unwrap();
-    let q4_scales = cuda.alloc_f16(rows * blocks).unwrap();
-    q4_scales.upload_u16(cuda, &scale_bits).unwrap();
+    let x = cuda.alloc_from(&k4_case.x).unwrap();
+    let k4 = cuda.alloc_u8(packed.len()).unwrap();
+    k4.upload_u8(cuda, &packed).unwrap();
+    let k4_supers = cuda.alloc_f16(rows * super_blocks).unwrap();
+    k4_supers.upload_u16(cuda, &super_bits).unwrap();
+    let k4_subs = cuda.alloc_u8(rows * blocks).unwrap();
+    k4_subs.upload_u8(cuda, &sub_scales).unwrap();
     let q8 = cuda.alloc_i8(int8.len()).unwrap();
     q8.upload_i8(cuda, &int8).unwrap();
     let q8_scales = cuda.alloc_from(&scales).unwrap();
 
     for (name, case, two_term) in [
-        ("q4", &q4_case, false),
-        ("q4", &q4_case, true),
+        ("k4", &k4_case, false),
+        ("k4", &k4_case, true),
         ("cached", &q8_case, false),
         ("cached", &q8_case, true),
     ] {
@@ -207,9 +239,10 @@ fn run_case(cuda: &Cuda, rows: usize, n: usize, cols: usize, seed: u64) {
         } else {
             (None, None)
         };
-        if name == "q4" {
-            quant_matvec_q4_batch_mma_hilo(
-                cuda, &q4, &q4_scales, &x, &mut xq, &mut xsc, r2, s2, &mut y, rows, n, cols, blocks,
+        if name == "k4" {
+            quant_matvec_k4_batch_mma_hilo(
+                cuda, &k4, &k4_supers, &k4_subs, &x, &mut xq, &mut xsc, r2, s2, &mut y, rows, n,
+                cols, blocks,
             )
             .unwrap();
         } else {

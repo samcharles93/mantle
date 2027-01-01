@@ -23,7 +23,7 @@
 //!
 //! # Weight variants
 //!
-//! Dense weights, cached int8 weights and packed Q4/K4/GQ4 weights are supported.
+//! Dense weights, cached int8 weights and packed K4 weights are supported.
 //! Other uncached quantized projections return [\`ForwardError::Unsupported\`].
 //! Embedding lookup reads the original payload, not a matvec cache.
 //!

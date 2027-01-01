@@ -2352,10 +2352,8 @@ pub(super) fn copy_dense_row(mat: &Mat, row: usize, out: &mut [f32]) -> Result<(
 /// A raw-view `QuantMat` for `dequantize_row` (no cache, no repack).
 pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
     let mat = weight.mat();
-    if !matches!(
-        mat.dtype,
-        ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
-    ) && !mat.dtype.is_nq()
+    if !matches!(mat.dtype, ModelDType::K4 | ModelDType::K6 | ModelDType::Q8)
+        && !mat.dtype.is_nq()
         && !mat.dtype.is_tq()
         && !mat.dtype.is_tc()
         && !mat.dtype.is_aq()

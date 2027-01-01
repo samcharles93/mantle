@@ -1030,6 +1030,29 @@ Known backend gaps are tracked explicitly in `docs/quantization.md`.
 Consequences: Users and agents can rely on every `mantle quantize` output
 running natively on CPU, CUDA, and Vulkan without silent fallbacks.
 
+## ADR-037: Remove legacy `q4` (`0x0021`) quantisation format
+
+Status: accepted (2027-01-01), owner-approved.
+
+Context: `q4` (plain block-32 4-bit, 4.50 bpw) had already been retired from
+`mantle quantize`, produced worse quality at a higher bitrate than `k4`
+(4.31 bpw) and calibrated `nq4-*`, and carried duplicate CPU, CUDA
+(`quant_batch_q4.cu`, `softmax.cu`, `RawQ4`), and Vulkan (`q4_matvec*`,
+`q4_gemm*`) kernels.
+
+Decision:
+
+1. Remove `DType::Q4`, along with all CPU, CUDA, and Vulkan `q4` kernels and
+   shaders.
+2. Permanently reserve dtype code `0x0021` under `McfError::RemovedDType`. It
+   MUST never be reassigned.
+3. Keep shared low-level helpers used by `k4` and `nq4` (`decode_q4_nibble` in
+   CUDA and `q4_nq4_gemm_coop.glsl` in Vulkan).
+
+Consequences: Every active quantised dtype in Mantle now belongs strictly to
+Tier 1 or Tier 2 under ADR-036. Any legacy `q4` container fails fast with an
+explicit removed-dtype error.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

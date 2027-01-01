@@ -580,130 +580,6 @@ extern "C"
     MANTLE_PDL_TRIGGER();
   }
 
-  __global__ void
-  quant_matvec_q4_f32_kernel(const uint8_t *__restrict__ q_data,
-                             const uint16_t *__restrict__ scales_f16,
-                             const float *__restrict__ x, float *__restrict__ y,
-                             int rows, int blocks_per_row, int cols)
-  {
-    const int tid = threadIdx.x;
-    const int lane = tid & (WARP_SIZE - 1);
-    const int warp = tid / WARP_SIZE;
-    const int warps_per_block = blockDim.x / WARP_SIZE;
-    const int row = blockIdx.x * warps_per_block + warp;
-    if (row >= rows)
-      return;
-
-    float sum = 0.0f;
-    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
-    const int full_blocks = min(blocks_per_row, cols >> 5);
-
-    MANTLE_PDL_WAIT();
-    for (int b = 0; b < full_blocks; b++)
-    {
-      const float s = f16_to_f32(__ldg(scales_f16 + row_block_base + b));
-      if (s == 0.0f)
-      {
-        continue;
-      }
-      const uint8_t *qb = q_data + (row_block_base + b) * 16;
-      const uint8_t packed = __ldg(qb + (lane >> 1));
-      const int8_t qv = decode_q4_nibble(packed, lane);
-      const float xv = __ldg(x + b * 32 + lane);
-      sum = fmaf(s * static_cast<float>(qv), xv, sum);
-    }
-
-    if (full_blocks < blocks_per_row)
-    {
-      const int rem = cols - (full_blocks << 5);
-      if (rem > 0 && lane < rem)
-      {
-        const float s =
-            f16_to_f32(__ldg(scales_f16 + row_block_base + full_blocks));
-        if (s != 0.0f)
-        {
-          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
-          const uint8_t packed = __ldg(qb + (lane >> 1));
-          const int8_t qv = decode_q4_nibble(packed, lane);
-          const float xv = __ldg(x + full_blocks * 32 + lane);
-          sum = fmaf(s * static_cast<float>(qv), xv, sum);
-        }
-      }
-    }
-
-    const float warp_sum = warp_reduce_sum(sum);
-    if (lane == 0)
-    {
-      y[row] = warp_sum;
-    }
-    MANTLE_PDL_TRIGGER();
-  }
-
-  __global__ void quant_matvec_q4_f32_xshared_kernel(
-      const uint8_t *__restrict__ q_data, const uint16_t *__restrict__ scales_f16,
-      const float *__restrict__ x, float *__restrict__ y, int rows,
-      int blocks_per_row, int cols)
-  {
-    extern __shared__ float shared_x[];
-
-    const int tid = threadIdx.x;
-    MANTLE_PDL_WAIT();
-    for (int i = tid; i < cols; i += blockDim.x)
-    {
-      shared_x[i] = __ldg(x + i);
-    }
-    __syncthreads();
-
-    const int lane = tid & (WARP_SIZE - 1);
-    const int warp = tid / WARP_SIZE;
-    const int warps_per_block = blockDim.x / WARP_SIZE;
-    const int row = blockIdx.x * warps_per_block + warp;
-    if (row >= rows)
-      return;
-
-    float sum = 0.0f;
-    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
-    const int full_blocks = min(blocks_per_row, cols >> 5);
-
-    for (int b = 0; b < full_blocks; b++)
-    {
-      const float s = f16_to_f32(__ldg(scales_f16 + row_block_base + b));
-      if (s == 0.0f)
-      {
-        continue;
-      }
-      const uint8_t *qb = q_data + (row_block_base + b) * 16;
-      const uint8_t packed = __ldg(qb + (lane >> 1));
-      const int8_t qv = decode_q4_nibble(packed, lane);
-      sum = fmaf(s * static_cast<float>(qv), shared_x[b * 32 + lane], sum);
-    }
-
-    if (full_blocks < blocks_per_row)
-    {
-      const int rem = cols - (full_blocks << 5);
-      if (rem > 0 && lane < rem)
-      {
-        const float s =
-            f16_to_f32(__ldg(scales_f16 + row_block_base + full_blocks));
-        if (s != 0.0f)
-        {
-          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
-          const uint8_t packed = __ldg(qb + (lane >> 1));
-          const int8_t qv = decode_q4_nibble(packed, lane);
-          sum = fmaf(s * static_cast<float>(qv),
-                     shared_x[(full_blocks * 32) + lane], sum);
-        }
-      }
-    }
-
-    const float warp_sum = warp_reduce_sum(sum);
-    if (lane == 0)
-    {
-      y[row] = warp_sum;
-    }
-    MANTLE_PDL_TRIGGER();
-  }
-
   __device__ __forceinline__ int decode_k6_code(const uint8_t *__restrict__ qb,
                                                 int lane)
   {
@@ -916,35 +792,6 @@ extern "C"
       y[row] = warp_sum;
     }
     MANTLE_PDL_TRIGGER();
-  }
-
-  __global__ void dequantize_q4_to_f16_kernel(
-      const uint8_t *__restrict__ q_data, const uint16_t *__restrict__ scales_f16,
-      uint16_t *__restrict__ out_f16, int rows, int blocks_per_row, int cols)
-  {
-    const size_t idx =
-        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = static_cast<size_t>(rows) * cols;
-    if (idx >= total)
-      return;
-
-    const size_t row = idx / cols;
-    const int col = static_cast<int>(idx - row * cols);
-    const int block = col >> 5; // /32
-    const int in_block = col & 31;
-
-    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
-    const float s = f16_to_f32(scales_f16[row_block_base + block]);
-    if (s == 0.0f)
-    {
-      out_f16[idx] = __half_as_ushort(__float2half(0.0f));
-      return;
-    }
-
-    const uint8_t packed =
-        q_data[(row_block_base + block) * 16 + (in_block >> 1)];
-    const int8_t qv = decode_q4_nibble(packed, in_block);
-    out_f16[idx] = __half_as_ushort(__float2half(s * static_cast<float>(qv)));
   }
 
   __global__ void
@@ -2222,17 +2069,6 @@ extern "C"
     return (int)qmv_launch_multi(sa, xUp, xGate, act, cols, blocksPerRow, stream);
   }
 
-  int mantleCudaQuantMatVecQ4F32(const uint8_t *qData, const uint16_t *scalesF16,
-                                 const float *x, float *y, int rows,
-                                 int blocksPerRow, int cols,
-                                 cudaStream_t stream)
-  {
-    return qmv_launch_xshared(
-        quant_matvec_q4_f32_xshared_kernel,
-        quant_matvec_q4_f32_kernel,
-        qData, scalesF16, x, y, rows, blocksPerRow, cols, stream);
-  }
-
   int mantleCudaQuantMatVecK4F32(const uint8_t *qData,
                                   const uint16_t *superScalesF16,
                                   const uint8_t *subScales, const float *x,
@@ -2304,26 +2140,6 @@ extern "C"
     return (int)mantle_launch_pdl(
         stream, grid, block, 0, quant_matvec_k6_f32_kernel,
         qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
-  }
-
-  int mantleCudaDequantizeQ4ToF16(const uint8_t *qData, const uint16_t *scalesF16,
-                                  uint16_t *outF16, int rows, int blocksPerRow,
-                                  int cols, cudaStream_t stream)
-  {
-    if (!qData || !scalesF16 || !outF16 || rows <= 0 || blocksPerRow <= 0 ||
-        cols <= 0)
-      return cudaErrorInvalidValue;
-    const size_t total = static_cast<size_t>(rows) * cols;
-    const int threads = 256;
-    // One element per thread over the whole plane, so the block count stays a
-    // size_t until it is known to fit the grid.
-    const size_t blocks = (total + threads - 1) / threads;
-    if (blocks > static_cast<size_t>(INT_MAX))
-      return cudaErrorInvalidValue;
-    dequantize_q4_to_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
-                                 stream>>>(
-        qData, scalesF16, outF16, rows, blocksPerRow, cols);
-    return (int)cudaGetLastError();
   }
 
   int mantleCudaDequantizeK4ToF16(const uint8_t *qData,

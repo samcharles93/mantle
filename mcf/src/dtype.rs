@@ -26,13 +26,13 @@ impl DType {
     pub const U64: Self = Self(0x000C);
 
     pub const Q8: Self = Self(0x0020);
-    pub const Q4: Self = Self(0x0021);
 
     pub const K6: Self = Self(0x0030);
     pub const K4: Self = Self(0x0031);
 
-    // Reserved/removed dtype codes (never reassigned; see ADR-034, ADR-035):
+    // Reserved/removed dtype codes (never reassigned; see ADR-034, ADR-035, ADR-037):
     //   0x0010 int8, 0x0011 int4
+    //   0x0021 q4
     //   0x0032 k3,   0x0033 k2
     //   0x0040..=0x0046 uq2..=uq8
     //   0x0050..=0x0056 gq2-32..=gq8-32
@@ -47,11 +47,12 @@ impl DType {
     pub const MXFP4: Self = Self(0x0082);
 
     /// Returns the legacy format name if `self` is a removed, permanently
-    /// reserved dtype code (`int8`, `int4`, `k2`, `k3`, `uq2`..`uq8`, `gq*`).
+    /// reserved dtype code (`int8`, `int4`, `q4`, `k2`, `k3`, `uq2`..`uq8`, `gq*`).
     pub fn removed_name(self) -> Option<&'static str> {
         match self.0 {
             0x0010 => Some("int8"),
             0x0011 => Some("int4"),
+            0x0021 => Some("q4"),
             0x0032 => Some("k3"),
             0x0033 => Some("k2"),
             0x0040 => Some("uq2"),
@@ -144,7 +145,7 @@ impl DType {
     pub fn requires_aligned64(self) -> bool {
         matches!(
             self,
-            Self::Q8 | Self::Q4 | Self::K6 | Self::K4 | Self::NVFP4 | Self::MXFP8 | Self::MXFP4
+            Self::Q8 | Self::K6 | Self::K4 | Self::NVFP4 | Self::MXFP8 | Self::MXFP4
         ) || self.is_nq()
             || self.is_tq()
             || self.is_tc()
@@ -184,7 +185,6 @@ impl fmt::Display for DType {
             Self::I64 => f.write_str("i64"),
             Self::U64 => f.write_str("u64"),
             Self::Q8 => f.write_str("q8"),
-            Self::Q4 => f.write_str("q4"),
             Self::K6 => f.write_str("k6"),
             Self::K4 => f.write_str("k4"),
             Self::NVFP4 => f.write_str("nvfp4"),

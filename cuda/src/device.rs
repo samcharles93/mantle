@@ -7,8 +7,8 @@
 //! - dense BF16/F32 projections use `cublasGemmEx`;
 //! - cached int8 weights use `mantleCudaQuantMatVecInt8BlocksF32`, with the
 //!   fused multi-segment launch for attention Q|gate|K|V and FFN up|gate;
-//! - raw `q4` / `k4` weights use `mantleCudaQuantMatVecQ4F32` /
-//!   `mantleCudaQuantMatVecK4F32` on the on-disk payload, no int8 expansion;
+//! - raw `k4` / `k6` weights use `mantleCudaQuantMatVecK4F32` /
+//!   `mantleCudaQuantMatVecK6F32` on the on-disk payload, no int8 expansion;
 //! - raw `nq4` and `tq` weights stay packed too: decode uses
 //!   `mantleCudaQuantDecodeTableDp4a` and prefill the
 //!   `mantleCudaQuantMatVecTableBatch*` kernels;
@@ -198,13 +198,12 @@ use crate::{
     quant_decode_k4_dp4a_multi_split, quant_decode_k6_dp4a, quant_decode_k6_dp4a_multi_split,
     quant_decode_quantize_x, quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi,
     quant_decode_table_dp4a_multi_split, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_k6, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    shortconv_depthwise_quant, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
-    small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
-    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
-    supports_fused_out_gate_quant,
+    quant_matvec_k4, quant_matvec_k6, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant_opt,
+    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise, shortconv_depthwise_exact, shortconv_depthwise_quant, silu_mul_n,
+    small_bf16_matvec_f32_slice, small_bf16_matvec2_f32, small_f32_matvec2_f32, split_fused_q_gate,
+    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
+    store_kv_pairs_q8_row_broadcast_dev, supports_fused_out_gate_quant,
 };
 
 fn drop_pending_h2d(event: Option<&StreamEvent>, pending: &mut bool) {

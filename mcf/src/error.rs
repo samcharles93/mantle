@@ -14,8 +14,9 @@ pub enum McfError {
     /// A file header or section payload minor version this reader does not
     /// implement.
     UnsupportedMinor(u32),
-    /// A retired, permanently reserved dtype code (`int8`, `int4`, `k2`, `k3`,
-    /// `uq2`..`uq8`, `gq*`) was encountered in a container or quantisation record.
+    /// A retired, permanently reserved dtype code (`int8`, `int4`, `q4`, `k2`,
+    /// `k3`, `uq2`..`uq8`, `gq*`) was encountered in a container or
+    /// quantisation record.
     RemovedDType(DType),
     /// Structurally invalid container or section payload.
     Corrupt(&'static str),

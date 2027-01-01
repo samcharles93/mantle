@@ -14,7 +14,7 @@ pub fn validate_weight_dtype(w: &Weight) -> Result<(), VulkanError> {
     let dtype = w.mat().dtype;
     if matches!(
         dtype,
-        DType::F32 | DType::BF16 | DType::F16 | DType::Q8 | DType::K4 | DType::Q4 | DType::K6
+        DType::F32 | DType::BF16 | DType::F16 | DType::Q8 | DType::K4 | DType::K6
     ) || dtype.is_nq()
         || dtype.is_aq()
         || dtype.is_tc()

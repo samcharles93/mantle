@@ -20,15 +20,6 @@ int mantleCudaQuantMatVecInt8BlocksF32(
     int blocksPerRow,
     int cols,
     cudaStream_t stream);
-int mantleCudaQuantMatVecQ4F32(
-    const uint8_t* qData,
-    const uint16_t* scalesF16,
-    const float* x,
-    float* y,
-    int rows,
-    int blocksPerRow,
-    int cols,
-    cudaStream_t stream);
 int mantleCudaQuantMatVecK4F32(
     const uint8_t* qData,
     const uint16_t* superScalesF16,
@@ -45,14 +36,6 @@ int mantleCudaQuantMatVecK6F32(
     const uint8_t* subScales,
     const float* x,
     float* y,
-    int rows,
-    int blocksPerRow,
-    int cols,
-    cudaStream_t stream);
-int mantleCudaDequantizeQ4ToF16(
-    const uint8_t* qData,
-    const uint16_t* scalesF16,
-    uint16_t* outF16,
     int rows,
     int blocksPerRow,
     int cols,

@@ -201,7 +201,7 @@ fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
         return Err(McfError::Corrupt("non-quantized dtype in quant record"));
     }
     match method {
-        DType::Q8 | DType::Q4 => {
+        DType::Q8 => {
             if record.domain != weights
                 || record.block_size != QUANT_BLOCK_SIZE as u16
                 || record.super_size != 0
@@ -353,7 +353,8 @@ mod tests {
         assert!(check_quant_record(&rec).is_err());
 
         for removed in [
-            0x10u8, 0x11, 0x32, 0x33, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
+            0x10u8, 0x11, 0x21, 0x32, 0x33, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x52, 0x62,
+            0x72,
         ] {
             rec.method = removed;
             assert!(matches!(

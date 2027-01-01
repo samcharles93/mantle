@@ -15,7 +15,7 @@ pub const BLOCK: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
-    /// Per-block f16 scale (`q8`, `q4`).
+    /// Per-block f16 scale (`q8`).
     Q,
     /// Per-super-block f16 scale and per-block 6-bit sub-scale (`k*`).
     K,
@@ -164,7 +164,6 @@ pub fn quant_layout(
 
     let (bits, family) = match dtype {
         DType::Q8 => (8usize, Family::Q),
-        DType::Q4 => (4, Family::Q),
         DType::K6 => (6, Family::K),
         DType::K4 => (4, Family::K),
         _ => return Err("unsupported quant dtype".into()),
@@ -232,9 +231,9 @@ fn align64(value: usize) -> Result<usize, String> {
         .ok_or_else(|| "quant payload too large".to_string())
 }
 
-/// Whether `dtype` uses the packed 4-bit block layout (`q4`, `k4`).
+/// Whether `dtype` uses the packed 4-bit block layout (`k4`).
 pub fn is_packed4_dtype(dtype: DType) -> bool {
-    dtype == DType::Q4 || dtype == DType::K4
+    dtype == DType::K4
 }
 
 fn raw_u16(raw: &[u8], off: usize) -> u16 {
@@ -464,7 +463,7 @@ mod tests {
     #[test]
     fn sign_extends_nibbles() {
         let mut layout = QuantLayout {
-            family: Family::Q,
+            family: Family::K,
             bits: 4,
             blocks_per_row: 1,
             block_data_bytes: 16,
@@ -491,8 +490,8 @@ mod tests {
     #[test]
     fn removed_dtypes_rejected_by_quant_layout() {
         for code in [
-            0x0010u16, 0x0011, 0x0032, 0x0033, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045,
-            0x0046, 0x0050, 0x0052, 0x0062, 0x0072, 0x0076,
+            0x0010u16, 0x0011, 0x0021, 0x0032, 0x0033, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044,
+            0x0045, 0x0046, 0x0050, 0x0052, 0x0062, 0x0072, 0x0076,
         ] {
             let err = quant_layout(4, 64, DType(code), 256).expect_err("removed dtype rejected");
             assert!(err.contains("removed"), "0x{code:04X}: {err}");

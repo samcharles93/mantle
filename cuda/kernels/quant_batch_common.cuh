@@ -8,24 +8,21 @@
 #include "k6_dot.h"
 #include "table_format.h"
 
-// Batched quantized matvec (GEMM) kernels supporting three on-device weight
-// layouts:
+// Batched quantised matvec (GEMM) kernels supporting on-device weight layouts:
 //   - CachedInt8Weights (quantMatFormatCachedInt8): q holds totalBlocks*32
 //     int8 values, scales one f32 per 32-element block.
 //   - K4RawWeights (quantMatFormatK4Raw): packed 4-bit two's-complement nibbles
 //     (16 bytes per 32-element block) + f16 super-scales (1 per 8 blocks) +
 //     6-bit sub-scales (u6 / 32.0f).
-//   - Q4RawWeights (quantMatFormatQ4Raw): packed 4-bit two's-complement nibbles
-//     (16 bytes per 32-element block) + f16 block scales.
 //   - Nq4RawWeights (nq4): 16-byte blocks of 4-bit indices into the nq4 level
 //     table + one bf16 scale per group of 32, 64 or 128 columns.
 //   - TqRawWeights (tq): 52-byte super-blocks of 256 base-3 digits + one bf16
 //     scale per group of 64, 128 or 256 columns.
 //
-// All five layouts unpack into identical int8 weight tiles and f32 per-block
+// All layouts unpack into identical int8 weight tiles and f32 per-block
 // scales in shared memory, so every kernel (f32 activations, single-term dp4a,
 // single-term sm_80+ MMA, and two-term 14-bit hi/lo sm_80+ MMA) produces
-// bit-identical results across raw K4/Q4 and cached-int8 without allocating a
+// bit-identical results across raw K4 and cached-int8 without allocating a
 // second cached-int8 weight copy in VRAM.
 
 #define TILE_R 32
@@ -66,11 +63,6 @@ struct K6RawWeights {
     const uint16_t* superScales;
     const uint8_t* subScales;
     int superBlocksPerRow;
-};
-
-struct Q4RawWeights {
-    const uint8_t* q;
-    const uint16_t* scalesF16;
 };
 
 struct Q8TableRawWeights {
@@ -221,8 +213,6 @@ inline constexpr bool kRawPacked<K4RawWeights> = true;
 template <>
 inline constexpr bool kRawPacked<K6RawWeights> = true;
 template <>
-inline constexpr bool kRawPacked<Q4RawWeights> = true;
-template <>
 inline constexpr bool kRawPacked<Q8TableRawWeights> = true;
 template <>
 inline constexpr bool kRawPacked<Nq4RawWeights> = true;
@@ -283,15 +273,6 @@ __device__ __forceinline__ bool qb_fetch_block(const K6RawWeights& W, int row, i
     const uint2 v2 = __ldg(p + 2);
     lo = qd_k6_unpack16(v0.x, v0.y, v1.x);
     hi = qd_k6_unpack16(v1.y, v2.x, v2.y);
-    return true;
-}
-
-__device__ __forceinline__ bool qb_fetch_block(const Q4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
-    const size_t blk = (size_t)row * blocksPerRow + gb;
-    const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
-    if (sc == 0.0f) return false;
-    scale = sc;
-    qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
     return true;
 }
 
@@ -370,23 +351,6 @@ __device__ __forceinline__ bool qb_raw_finish(const K6RawWeights&, const QbRawBl
     scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
     lo = qd_k6_unpack16(r.a.x, r.a.y, r.a.z);
     hi = qd_k6_unpack16(r.a.w, r.b.x, r.b.y);
-    return true;
-}
-
-__device__ __forceinline__ QbRawBlock qb_raw_load(const Q4RawWeights& W, int row, int gb, int blocksPerRow) {
-    const size_t blk = (size_t)row * blocksPerRow + gb;
-    QbRawBlock r;
-    r.a = __ldg(reinterpret_cast<const uint4*>(W.q + blk * 16));
-    r.b = make_uint4(0, 0, 0, 0);
-    r.meta = __ldg(W.scalesF16 + blk);
-    return r;
-}
-
-__device__ __forceinline__ bool qb_raw_finish(const Q4RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
-    const float sc = qb_f16_to_f32((uint16_t)r.meta);
-    if (sc == 0.0f) return false;
-    scale = sc;
-    qb_unpack_block4_levels(r.a, lo, hi);
     return true;
 }
 
@@ -1594,7 +1558,7 @@ static inline int launchBatchDp4a(WType W, const float* x, int8_t* xq, float* xs
 }
 
 // Few-row tensor-core GEMM for single-term batches of up to 32 activation
-// rows, over packed 4-bit weights with 16-byte blocks (nq4, q4, k4, and aq4).
+// rows, over packed 4-bit weights with 16-byte blocks (nq4, k4, and aq4).
 //
 // The 64-row tile kernel above stages decoded weights in shared memory behind
 // two block barriers per 64 columns. With 32 or fewer activation rows its
@@ -1645,24 +1609,7 @@ struct FewFormat<Nq4RawWeights> {
     __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { nq4_levels8(word, first4, last4); }
 };
 
-template <>
-struct FewFormat<Q4RawWeights> {
-    static constexpr bool kOk = true;
-    static constexpr bool kIsK4 = false;
-    static constexpr bool kHasBias = false;
-    static constexpr bool kIsInt8 = false;
-    static constexpr bool kIsF32Scale = false;
-    static constexpr int kUnit = FEW_UNIT;
-    static constexpr int kSWords = FEW_SWORDS;
-    __host__ __device__ static const uint8_t* q(const Q4RawWeights& w) { return w.q; }
-    __host__ __device__ static const uint16_t* scales(const Q4RawWeights& w) { return w.scalesF16; }
-    __host__ __device__ static int scalesPerRow(const Q4RawWeights&, int blocksPerRow) { return blocksPerRow; }
-    __host__ __device__ static int groupShift(const Q4RawWeights&) { return 0; }
-    __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
-    __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
-};
-
-// K4 shares the 16-byte 4-bit block layout with Q4 and packs one 4-byte
+// K4 uses the 16-byte 4-bit block layout and packs one 4-byte
 // super-scale word + two 4-byte sub-scale words into the same FEW_SWORDS (12B)
 // per-row stage slot, since all four blocks of a stage lie inside one 8-block
 // super-block (`gb0 >> 3` is constant across j = 0..3).
@@ -2301,7 +2248,7 @@ static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xs
 }
 
 // Wide-batch tensor-core GEMM for single-term activations over packed 4-bit
-// weights with 16-byte blocks (nq4, q4, k4, and aq4): 128 weight rows by 64 or
+// weights with 16-byte blocks (nq4, k4, and aq4): 128 weight rows by 64 or
 // 128 activation rows per CTA, eight warps, and a three-stage cp.async ring of
 // raw packed weights, activation codes and both sets of scales.
 //
@@ -3119,7 +3066,7 @@ static inline int launchBatchGateUpActMMAHilo(
 }
 
 // Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` over packed 4-bit
-// weights (K4, Q4, Nq4, Aq4). act: 1 = SiLU, 2 = GELU. When `outXq` is
+// weights (K4, Nq4, Aq4). act: 1 = SiLU, 2 = GELU. When `outXq` is
 // non-null (and `rows` is a multiple of 32), the tile path quantizes the
 // activated epilogue straight into `(outXq, outXsc)` without writing `y`; the
 // small-batch and few-row paths write `y` and quantize it into `(outXq, outXsc)`.

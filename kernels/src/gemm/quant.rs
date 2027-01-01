@@ -493,7 +493,7 @@ pub struct BuiltPacked4x8 {
     pub blocks_per_row: usize,
 }
 
-/// Repacks a packed 4-bit payload (`q4`, `k4`, `gq*4`) into 8-row interleaved
+/// Repacks a packed 4-bit payload (`k4`) into 8-row interleaved
 /// groups of unsigned `[0, 15]` nibbles (`w + 8`), exactly as
 /// `BuildPacked4x8` does.
 ///
@@ -1684,7 +1684,7 @@ pub fn matmat_quant_rows_serial(
     }
 }
 
-/// Computes a packed Q4, K4 or GQ4 decode matvec. The optional 8-row repack
+/// Computes a packed K4 decode matvec. The optional 8-row repack
 /// changes only the integer dot products, not the order of the float fold.
 pub fn matvec_packed4(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32]) -> Result<(), String> {
     matvec_packed4_impl(dst, w, x, false)
@@ -1721,7 +1721,7 @@ pub fn matvec_packed4_group<const N: usize>(
         }
     }
     // One activation table only serves matrices of one shape and codec; a mixed
-    // group (k4 beside gq4, say) is valid and runs one matrix at a time.
+    // group is valid and runs one matrix at a time.
     let _uniform = w.iter().all(|m| m.cols == cols && m.dtype == w[0].dtype);
     #[cfg(target_arch = "x86_64")]
     if _uniform && cpu::features().avx2 && cols.is_multiple_of(BLOCK) {
@@ -2727,7 +2727,7 @@ fn matvec_packed4_scalar(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], layout: &
     }
 }
 
-/// Dequantizes one embedding row from its Q, K or GQ payload.
+/// Dequantises one embedding row from its quantised payload.
 pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(), String> {
     if row >= w.rows || dst.len() < w.cols {
         return Err("quantized row out of range or destination too short".into());
@@ -7037,16 +7037,16 @@ mod tests {
     #[test]
     fn packed4_partial_block_and_embedding_lookup() {
         let (rows, cols) = (2, 33);
-        let layout = quant_layout(rows, cols, DType::Q4, 128).unwrap();
-        let mut raw = [0x87; 128];
-        for scale in raw[..8].as_chunks_mut::<2>().0 {
+        let layout = quant_layout(rows, cols, DType::K4, 192).unwrap();
+        let mut raw = [0x87; 192];
+        for scale in raw[..4].as_chunks_mut::<2>().0 {
             *scale = 0x3c00_u16.to_le_bytes();
         }
-        raw[6..8].fill(0);
+        raw[64..68].copy_from_slice(&[32, 32, 32, 0]);
         let w = QuantMat {
             rows,
             cols,
-            dtype: DType::Q4,
+            dtype: DType::K4,
             raw: &raw,
             cache: None,
             packed4x8: None,
@@ -7068,13 +7068,19 @@ mod tests {
             matvec_packed4(
                 &mut got,
                 &QuantMat {
-                    raw: &raw[..127],
+                    raw: &raw[..191],
                     ..w
                 },
                 &[1.0; 33]
             )
             .is_err()
         );
+        let removed_q4 = QuantMat {
+            dtype: DType(0x0021),
+            ..w
+        };
+        assert!(matvec_packed4(&mut got, &removed_q4, &[1.0; 33]).is_err());
+        assert!(dequantize_row(&mut out, &removed_q4, 0).is_err());
         // The scalar path pads each row separately, not the matrix as one stream.
         assert_eq!(layout.blocks_per_row, 2);
     }
@@ -7126,16 +7132,20 @@ mod tests {
             return;
         }
         let (rows, cols, n) = (17, 1024, 8);
-        let blocks = rows * cols / BLOCK;
-        let data_off = (blocks * 2).next_multiple_of(64);
+        let bpr = cols / BLOCK;
+        let blocks = rows * bpr;
+        let supers = rows * bpr.div_ceil(8);
+        let sub_scale_off = (supers * 2).next_multiple_of(64);
+        let data_off = (sub_scale_off + blocks).next_multiple_of(64);
         let mut raw = vec![0x11; data_off + blocks * 16];
-        for scale in raw[..blocks * 2].as_chunks_mut::<2>().0 {
+        for scale in raw[..supers * 2].as_chunks_mut::<2>().0 {
             *scale = 0x3c00_u16.to_le_bytes();
         }
+        raw[sub_scale_off..sub_scale_off + blocks].fill(32);
         let mut w = QuantMat {
             rows,
             cols,
-            dtype: DType::Q4,
+            dtype: DType::K4,
             raw: &raw,
             cache: None,
             packed4x8: None,
@@ -7593,30 +7603,42 @@ mod tests {
             );
         }
 
-        // Discrimination: the nq4 payload read as uniform q4 codes, the
-        // mistake a family mix-up would make, is far from the true decode.
-        let (_, raw, want) = &cases[0];
-        let mut misread = vec![0f32; cols];
-        dequantize_row(
-            &mut misread,
-            &QuantMat {
-                rows,
-                cols,
-                dtype: DType::Q4,
-                raw,
-                cache: None,
-                packed4x8: None,
-            },
-            0,
-        )
-        .expect("misread");
+        // Discrimination: the nq4 payload read as uniform signed 4-bit codes,
+        // the mistake a family mix-up would make, is far from the true decode.
+        let (nq_dtype, raw, want) = &cases[0];
+        let nq_layout = quant_layout(rows, cols, *nq_dtype, raw.len()).expect("nq4 layout");
+        let mut scales = vec![0.0f32; nq_layout.blocks_per_row];
+        packed4_row_scales(&nq_layout, raw, 0, &mut scales);
+        let mut signed = vec![0i8; nq_layout.blocks_per_row * BLOCK];
+        decode_packed4_row(&nq_layout, raw, 0, &mut signed);
+        let misread: Vec<f32> = (0..cols)
+            .map(|c| f32::from(signed[c]) * scales[c / BLOCK])
+            .collect();
         let off: f32 = misread
             .iter()
             .zip(want)
             .map(|(a, b)| (a - b).abs())
             .sum::<f32>()
             / want[..cols].iter().map(|v| v.abs()).sum::<f32>();
-        assert!(off > 0.5, "misreading nq4 as q4 only moves the row {off}");
+        assert!(
+            off > 0.5,
+            "misreading nq4 as signed 4-bit codes only moves the row {off}"
+        );
+        assert!(
+            dequantize_row(
+                &mut vec![0f32; cols],
+                &QuantMat {
+                    rows,
+                    cols,
+                    dtype: DType(0x0021),
+                    raw,
+                    cache: None,
+                    packed4x8: None,
+                },
+                0,
+            )
+            .is_err()
+        );
     }
 
     #[test]

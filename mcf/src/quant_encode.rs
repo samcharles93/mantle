@@ -245,7 +245,6 @@ pub(crate) fn check_encode_shape(src: &[f32], rows: usize, cols: usize) -> Resul
 pub fn q_dtype_for_bits(bits: u32) -> Result<DType> {
     match bits {
         8 => Ok(DType::Q8),
-        4 => Ok(DType::Q4),
         _ => Err(McfError::InvalidInput("mcf: unsupported q* bit width")),
     }
 }
@@ -259,7 +258,7 @@ pub fn k_dtype_for_bits(bits: u32) -> Result<DType> {
     }
 }
 
-/// Encodes a row-major rank-2 tensor as a q4 or q8 payload.
+/// Encodes a row-major rank-2 tensor as a q8 payload.
 pub fn encode_q_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
     let dtype = q_dtype_for_bits(bits)?;
     check_encode_shape(src, rows, cols)?;

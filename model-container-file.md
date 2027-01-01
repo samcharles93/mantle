@@ -213,7 +213,7 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | --- | --- | --- | --- | --- |
 | 0x10-0x11 | Reserved (removed `DTypeInt8`, `DTypeInt4`) | Removed | Permanently reserved; never reassigned | Removed; readers reject with a removed-dtype error. |
 | 0x20 | DTypeQ8 | Block | 8-bit, block 32 | High precision weights. |
-| 0x21 | DTypeQ4 | Block | 4-bit, block 32 | Legacy weights (retired for writers). |
+| 0x21 | Reserved (removed `DTypeQ4`) | Removed | Permanently reserved; never reassigned | Removed in favour of `k4` and `nq4-*`; readers reject with a removed-dtype error. |
 | 0x30 | DTypeK6 | Super | 6-bit, block 32, super 256 | Efficient high-precision weights. |
 | 0x31 | DTypeK4 | Super | 4-bit, block 32, super 256 | Workhorse weights. |
 | 0x32-0x33 | Reserved (removed `DTypeK3`, `DTypeK2`) | Removed | Permanently reserved; never reassigned | Removed in favour of `tc3-*`, `tc2-*` and `tq-*`; readers reject with a removed-dtype error. |
@@ -232,11 +232,11 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 
 Excluded methods: q2, q3, q6, k8.
 
-Removed methods (permanently reserved codes, see ADR-034 and ADR-035): `int8` (`0x10`), `int4` (`0x11`), `k3` (`0x32`),
-`k2` (`0x33`), `uq2`..`uq8` (`0x40`–`0x46`, originally v1.1), and `gq2`..`gq8` across groups 32/64/128
-(`0x50`–`0x56`, `0x60`–`0x66`, `0x70`–`0x76`, originally v1.2). These codes are never reassigned. Readers reject any
-container or `QuantInfo` record carrying a removed dtype with a removed-dtype error rather than treating it as an
-unknown future method or misparsing its payload. Containers using only active dtypes are unaffected.
+Removed methods (permanently reserved codes, see ADR-034, ADR-035, and ADR-037): `int8` (`0x10`), `int4` (`0x11`),
+`q4` (`0x21`), `k3` (`0x32`), `k2` (`0x33`), `uq2`..`uq8` (`0x40`-`0x46`, originally v1.1), and `gq2`..`gq8` across
+groups 32/64/128 (`0x50`-`0x56`, `0x60`-`0x66`, `0x70`-`0x76`, originally v1.2). These codes are never reassigned.
+Readers reject any container or `QuantInfo` record carrying a removed dtype with a removed-dtype error rather than
+treating it as an unknown future method or misparsing its payload. Containers using only active dtypes are unaffected.
 
 The `nvfp4` and `mxfp8` dtypes (0x80, 0x81) are introduced in **v1.3** (header minor version 3). Both are rank-3
 `[experts, rows, cols]` compound payloads carrying a checkpoint's published expert bytes unchanged; each region is
@@ -347,8 +347,8 @@ QuantRecord layout (byte offsets):
 Forward compatibility: readers MUST validate the header (`Version == 1`, no trailing bytes), all structural record fields
 (reserved bytes `10..16` zero, unique `TensorIndex`, `Domain` in `{0, 1}`, finite `MinClip`/`MaxClip`, `TensorIndex` in
 range, and `TensorIndexEntry.DType == QuantRecord.Method`), and full method geometry (`Domain`, `BlockSize`, `SuperSize`)
-for every known quantisation method. Readers MUST reject known non-quantised dtypes (`0x00`–`0x0C`) and removed dtype
-codes (`0x10`–`0x11`, `0x32`–`0x33`, `0x40`–`0x46`, `0x50`–`0x56`, `0x60`–`0x66`, `0x70`–`0x76`) in `Method`. Within a supported header minor, readers MUST NOT reject
+for every known quantisation method. Readers MUST reject known non-quantised dtypes (`0x00`-`0x0C`) and removed dtype
+codes (`0x10`-`0x11`, `0x21`, `0x32`-`0x33`, `0x40`-`0x46`, `0x50`-`0x56`, `0x60`-`0x66`, `0x70`-`0x76`) in `Method`. Within a supported header minor, readers MUST NOT reject
 `QuantInfo` for an unrecognised future `Method` ID; they validate all structural fields and defer rejection until a
 tensor with that unknown `TensorDType` must be materialised. Writers MUST bump the header minor for a new method and
 only emit known quantisation methods with valid geometry.
@@ -373,7 +373,7 @@ Padding applies per row: values beyond cols in the final block of each row are t
 
 #### Family q* (Block)
 
-Standard block-wise quantisation.
+Standard block-wise quantisation (`q8`, 8-bit block 32).
 
 ```
 [ Region 1: BlockScales ] (float16 array, Count = totalBlocks)
@@ -452,7 +452,7 @@ General rules:
 
 Packing by bit width:
 
-- 4-bit (`k4`, `q4`): 2 items per byte.
+- 4-bit (`k4`): 2 items per byte.
   - item0 = low nibble (bits 0-3), item1 = high nibble (bits 4-7)
 - 6-bit (`k6`): tight stream, 4 items in 3 bytes (24 bits total).
 - nq4 (4-bit): 2 unsigned indices per byte, item0 = low nibble.

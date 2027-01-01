@@ -27,7 +27,6 @@ const KERNELS: &[&str] = &[
     "quant_batch_aq4",
     "quant_batch_k4",
     "quant_batch_nq4",
-    "quant_batch_q4",
     "attn_prefill_f16_scalar",
     "quant_batch_tq",
     "quant_batch_tc3",

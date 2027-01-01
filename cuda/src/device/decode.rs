@@ -1314,7 +1314,7 @@ pub(super) fn convert_activation(
 ///
 /// [`Int8Decode::Fast`] quantizes `x` into the scratch block buffers first; a
 /// matrix that is not a cached-int8 resident takes its usual path regardless,
-/// so a k4/q4/bf16 model is unaffected by the option.
+/// so a k4/bf16 model is unaffected by the option.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn matvec_selected(
     cuda: &Cuda,
