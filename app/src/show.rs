@@ -63,6 +63,7 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(crate::fit::MIN_FITTED_CONTEXT);
     let available = catalog::available_memory();
+    let quality = mcf::read_quality_receipt(&file).ok().flatten();
     print!(
         "{}",
         render_show(
@@ -71,6 +72,7 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
             &cfg,
             !cfg_bytes.is_empty(),
             quant.as_deref(),
+            quality.as_ref(),
             context,
             available,
             crate::style::stdout_styled(),
@@ -110,6 +112,7 @@ pub(crate) fn render_show(
     cfg: &HfConfigSummary,
     has_cfg: bool,
     quant: Option<&str>,
+    quality: Option<&mcf::QualityReceipt>,
     context: usize,
     available: Option<u64>,
     colour: bool,
@@ -199,6 +202,85 @@ pub(crate) fn render_show(
         }
     }
 
+    if let Some(q) = quality {
+        section(&mut out, "Quality");
+        let _ = writeln!(
+            out,
+            "  {}  {:.4} mean · {:.4} median · {:.4} p99 (max {:.4})",
+            label("KL Div:     "),
+            q.mean_kl,
+            q.median_kl,
+            q.p99_kl,
+            q.max_kl
+        );
+        let _ = writeln!(
+            out,
+            "  {}  {:.2}% top-1 · PPL {:.3} vs {:.3} ref",
+            label("Agreement:  "),
+            q.top1_agree * 100.0,
+            q.model_ppl,
+            q.ref_ppl
+        );
+        let mut eval = vec![format!("{} positions", q.positions)];
+        if let Some(corpus) = q.corpus.as_deref() {
+            let clean = crate::text::sanitize_terminal(corpus, false);
+            if !clean.is_empty() {
+                eval.push(clean.into_owned());
+            }
+        }
+        if let Some(backend) = q.backend.as_deref() {
+            let clean = crate::text::sanitize_terminal(backend, false);
+            if !clean.is_empty() {
+                eval.push(clean.into_owned());
+            }
+        }
+        if let Some(cache_type) = q.cache_type.as_deref() {
+            let clean = crate::text::sanitize_terminal(cache_type, false);
+            if !clean.is_empty() {
+                eval.push(clean.into_owned());
+            }
+        }
+        if q.specache {
+            eval.push("specache".to_string());
+        }
+        let _ = writeln!(out, "  {}  {}", label("Evaluated:  "), eval.join(", "));
+        if !q.role_dtypes.is_empty() {
+            let roles: Vec<String> = q
+                .role_dtypes
+                .iter()
+                .map(|(role, dtype)| {
+                    format!(
+                        "{}={}",
+                        crate::text::sanitize_terminal(role, false),
+                        crate::text::sanitize_terminal(dtype, false)
+                    )
+                })
+                .collect();
+            let _ = writeln!(out, "  {}  {}", label("Roles:      "), roles.join(", "));
+        }
+        let mut references: Vec<String> = Vec::new();
+        if let Some(digest) = q.reference_root_digest.as_deref() {
+            let short = short_digest_prefix(digest, 12);
+            if !short.is_empty() {
+                references.push(crate::text::sanitize_terminal(&short, false).into_owned());
+            }
+        }
+        if let Some(revision) = q.reference_source_revision.as_deref() {
+            let clean = crate::text::sanitize_terminal(revision, false);
+            if !clean.is_empty() {
+                references.push(clean.chars().take(12).collect());
+            }
+        }
+        if !references.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}  {}",
+                label("Reference:  "),
+                references.join(" · ")
+            );
+        }
+    }
+
     if available.is_some() {
         let needed = info.memory_needed(context);
         let fit = catalog::fit_label(info, context, available);
@@ -219,6 +301,20 @@ pub(crate) fn render_show(
         );
     }
     out
+}
+
+/// Keep the algorithm prefix of a digest such as `blake3:abcd` and shorten
+/// the hex body to `keep` characters.
+fn short_digest_prefix(digest: &str, keep: usize) -> String {
+    match digest.split_once(':') {
+        Some((algorithm, body)) => {
+            format!(
+                "{algorithm}:{}",
+                body.chars().take(keep).collect::<String>()
+            )
+        }
+        None => digest.chars().take(keep).collect(),
+    }
 }
 
 /// `mantle list-models`: each family, then its variants with size,
@@ -614,6 +710,7 @@ mod tests {
             &cfg,
             true,
             Some("k4"),
+            None,
             4096,
             Some(2 << 30),
             false,
@@ -629,11 +726,91 @@ mod tests {
             &cfg,
             true,
             Some("k4"),
+            None,
             4096,
             Some(2 << 30),
             true,
         );
         assert!(styled.contains("\x1b[1mg.k4\x1b[0m"));
         assert!(styled.contains("\x1b[32m✓ fits\x1b[0m"));
+    }
+
+    #[test]
+    fn render_show_displays_embedded_quality_receipt() {
+        let info = variant("g.k4", "g", "k4", 1 << 30);
+        let cfg = HfConfigSummary {
+            model_type: "granite".into(),
+            ..HfConfigSummary::default()
+        };
+        let mut role_dtypes = std::collections::BTreeMap::new();
+        role_dtypes.insert("attention".to_string(), "q8".to_string());
+        role_dtypes.insert("ffn".to_string(), "k4".to_string());
+        let receipt = mcf::QualityReceipt {
+            version: 1,
+            reference_root_digest: Some("blake3:abcdef0123456789abcdef0123456789".into()),
+            reference_source_revision: Some("0123456789abcdeffedcba9876543210".into()),
+            corpus: Some("mixed".into()),
+            positions: 128,
+            backend: Some("cpu".into()),
+            cache_type: Some("q8".into()),
+            specache: true,
+            mean_kl: 0.0123,
+            median_kl: 0.0091,
+            p99_kl: 0.0456,
+            max_kl: 0.0789,
+            top1_agree: 0.9375,
+            ref_ppl: 7.123,
+            model_ppl: 7.456,
+            role_dtypes,
+        };
+        let plain = render_show(
+            Path::new("/m/g.k4.mcf"),
+            &info,
+            &cfg,
+            false,
+            Some("k4"),
+            Some(&receipt),
+            4096,
+            Some(2 << 30),
+            false,
+        );
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("Quality"), "{plain}");
+        assert!(
+            plain.contains("0.0123 mean · 0.0091 median · 0.0456 p99 (max 0.0789)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("93.75% top-1 · PPL 7.456 vs 7.123 ref"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("128 positions, mixed, cpu, q8, specache"),
+            "{plain}"
+        );
+        assert!(plain.contains("attention=q8, ffn=k4"), "{plain}");
+        assert!(
+            plain.contains("blake3:abcdef012345 · 0123456789ab"),
+            "{plain}"
+        );
+        assert!(
+            plain.find("Quantisation") < plain.find("Quality"),
+            "{plain}"
+        );
+        assert!(plain.find("Quality") < plain.find("Memory"), "{plain}");
+
+        let styled = render_show(
+            Path::new("/m/g.k4.mcf"),
+            &info,
+            &cfg,
+            false,
+            Some("k4"),
+            Some(&receipt),
+            4096,
+            Some(2 << 30),
+            true,
+        );
+        assert!(styled.contains("\x1b[1;36mQuality\x1b[0m"), "{styled}");
+        assert!(styled.contains("\x1b[2mKL Div:     \x1b[0m"), "{styled}");
     }
 }

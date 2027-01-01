@@ -224,6 +224,8 @@ def run_compare(
     corpus: str,
     max_tokens: int,
     backend: str,
+    *,
+    record: bool = True,
 ) -> dict[str, dict[str, object]]:
     if not method_paths:
         return {}
@@ -244,6 +246,8 @@ def run_compare(
         str(ref_cache),
         "--jsonl",
     ]
+    if record:
+        cmd.append("--record")
     for _, path in method_paths:
         cmd += ["-m", str(path)]
     print(f"+ {' '.join(cmd[:12])} ... ({len(method_paths)} models)", flush=True)
@@ -510,6 +514,7 @@ def main() -> int:
             args.compare_corpus,
             args.compare_tokens,
             args.compare_backend,
+            record=not args.delete_quants,
         )
 
     entries: dict[str, dict[str, object]] = {}

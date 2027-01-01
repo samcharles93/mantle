@@ -7,19 +7,21 @@
 //! hot path.
 
 use std::collections::BTreeMap;
-use std::fs::File as StdFile;
-use std::io::Read;
+use std::fs::{File as StdFile, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::aux_data::{AUX_DATA_VERSION, AuxData, AuxEntryRecord, AuxKind, encode_aux_data};
+use crate::aux_data::{
+    AUX_DATA_VERSION, AuxData, AuxEntryRecord, AuxKind, MAX_AUX_NAME_LEN, encode_aux_data,
+};
 use crate::error::{McfError, Result};
-use crate::header::{CURRENT_MAJOR, HEADER_SIZE};
+use crate::header::{CURRENT_MAJOR, HEADER_SIZE, Header};
 use crate::reader::{File, read_exact_at_file, section_size_limit};
-use crate::section::{Section, SectionType};
+use crate::section::{SECTION_SIZE, Section, SectionType};
 use crate::split::ContainerSet;
 use crate::tensor_index::TensorIndex;
 use crate::validate::{validate_split_tensor_store, validate_tensor_store};
@@ -30,9 +32,13 @@ pub const INTEGRITY_ENTRY_NAME: &str = "integrity.v1";
 pub const PROVENANCE_ENTRY_NAME: &str = "provenance.v1";
 /// `AuxData` entry name for an optional embedded Ed25519 signature bundle.
 pub const SIGNATURE_ENTRY_NAME: &str = "signature.v1";
+/// `AuxData` entry name for optional quantisation quality receipt metadata.
+pub const QUALITY_ENTRY_NAME: &str = "quality.v1";
 
 /// Integrity manifest schema version.
 pub const INTEGRITY_MANIFEST_VERSION: u32 = 1;
+/// Quality receipt schema version.
+pub const QUALITY_RECEIPT_VERSION: u32 = 1;
 /// Default chunk size (16 MiB) for parallel `TensorData` hashing.
 pub const TENSOR_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
 /// Maximum number of chunks accepted in an untrusted manifest (16 TiB at 16 MiB).
@@ -85,6 +91,34 @@ pub struct Provenance {
     pub quant_method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_sha256: Option<String>,
+}
+
+/// Optional quantisation quality receipt stored as `AuxData` entry `"quality.v1"`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualityReceipt {
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_root_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_source_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<String>,
+    pub positions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_type: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub specache: bool,
+    pub mean_kl: f64,
+    pub median_kl: f64,
+    pub p99_kl: f64,
+    pub max_kl: f64,
+    pub top1_agree: f64,
+    pub ref_ppl: f64,
+    pub model_ppl: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_dtypes: BTreeMap<String, String>,
 }
 
 /// How deeply [`verify_container`] hashes container payloads.
@@ -141,7 +175,10 @@ pub fn extract_preserved_aux_entries(file: &File) -> Result<Vec<AuxEntryRecord>>
     for entry in aux.entries() {
         if matches!(
             entry.name,
-            INTEGRITY_ENTRY_NAME | PROVENANCE_ENTRY_NAME | SIGNATURE_ENTRY_NAME
+            INTEGRITY_ENTRY_NAME
+                | PROVENANCE_ENTRY_NAME
+                | SIGNATURE_ENTRY_NAME
+                | QUALITY_ENTRY_NAME
         ) || matches!(entry.kind, AuxKind::Unknown(_))
         {
             continue;
@@ -335,6 +372,177 @@ pub fn read_integrity_metadata(
         None => None,
     };
     Ok((manifest, provenance))
+}
+
+/// Parses the optional `quality.v1` entry from a container's `0x0108 AuxData`
+/// section.
+pub fn read_quality_receipt(file: &File) -> Result<Option<QualityReceipt>> {
+    let Some(raw) = file.read_metadata_section(SectionType::AUX_DATA)? else {
+        return Ok(None);
+    };
+    let aux = AuxData::parse(&raw)?;
+    let Some(entry) = aux.get(QUALITY_ENTRY_NAME) else {
+        return Ok(None);
+    };
+    if entry.kind != AuxKind::Json {
+        return Err(McfError::Integrity(
+            "quality.v1 entry must have JSON kind".to_string(),
+        ));
+    }
+    let parsed: QualityReceipt = serde_json::from_slice(entry.payload)
+        .map_err(|err| McfError::Integrity(format!("parse quality.v1: {err}")))?;
+    if parsed.version != QUALITY_RECEIPT_VERSION {
+        return Err(McfError::Integrity(format!(
+            "unsupported quality.v1 schema version {}",
+            parsed.version
+        )));
+    }
+    Ok(Some(parsed))
+}
+
+/// Inserts or replaces a single named entry in section `0x0108 AuxData` without
+/// altering any non-`AuxData` section offset, size, or `root_digest`.
+pub fn upsert_aux_entry_file(path: impl AsRef<Path>, entry: AuxEntryRecord) -> Result<()> {
+    if entry.name.is_empty() || entry.name.len() > MAX_AUX_NAME_LEN {
+        return Err(McfError::InvalidInput(
+            "mcf: auxdata entry name length invalid",
+        ));
+    }
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    if let Some(split) = crate::split::read_split_manifest(&file)?
+        && split.flags & crate::split::SPLIT_MANIFEST_FLAG_PRIMARY == 0
+    {
+        return Err(McfError::InvalidInput(
+            "mcf: cannot update AuxData on a secondary split shard; pass shard 1",
+        ));
+    }
+    let header = *file.header();
+    let non_aux: Vec<Section> = file
+        .sections()
+        .iter()
+        .copied()
+        .filter(|s| s.ty != SectionType::AUX_DATA)
+        .collect();
+    let old_aux_offset = file.section(SectionType::AUX_DATA).map(|s| s.offset);
+
+    let mut records = Vec::new();
+    if let Some(raw) = file.read_metadata_section(SectionType::AUX_DATA)? {
+        let aux = AuxData::parse(&raw)?;
+        for existing in aux.entries() {
+            if existing.name == entry.name {
+                continue;
+            }
+            records.push(AuxEntryRecord {
+                name: existing.name.to_string(),
+                kind: existing.kind,
+                payload: existing.payload.to_vec(),
+            });
+        }
+    }
+    drop(file);
+
+    records.push(entry);
+    let new_aux = encode_aux_data(&records)?;
+
+    let mut start = HEADER_SIZE as u64;
+    for section in &non_aux {
+        let end = section
+            .offset
+            .checked_add(section.size)
+            .ok_or(McfError::Corrupt("section range overflow"))?;
+        if end > start {
+            start = end;
+        }
+    }
+    if let Some(prev_off) = old_aux_offset
+        && prev_off < start
+    {
+        return Err(McfError::InvalidInput(
+            "mcf: cannot update non-trailing AuxData section in place",
+        ));
+    }
+    let aux_offset = start
+        .checked_add(7)
+        .ok_or(McfError::Corrupt("auxdata offset overflow"))?
+        & !7;
+    let aux_size = new_aux.len() as u64;
+    let aux_end = aux_offset
+        .checked_add(aux_size)
+        .ok_or(McfError::Corrupt("auxdata end overflow"))?;
+    let dir_offset = aux_end
+        .checked_add(7)
+        .ok_or(McfError::Corrupt("section directory offset overflow"))?
+        & !7;
+
+    let mut updated_sections = non_aux;
+    updated_sections.push(Section {
+        ty: SectionType::AUX_DATA,
+        version: AUX_DATA_VERSION,
+        offset: aux_offset,
+        size: aux_size,
+    });
+    updated_sections.sort_by_key(|s| s.ty.0);
+
+    let section_count = u32::try_from(updated_sections.len())
+        .map_err(|_| McfError::InvalidInput("mcf: too many sections"))?;
+    let mut dir_bytes = Vec::with_capacity(updated_sections.len() * SECTION_SIZE);
+    for section in &updated_sections {
+        dir_bytes.extend_from_slice(&section.encode());
+    }
+    let new_file_size = dir_offset
+        .checked_add(dir_bytes.len() as u64)
+        .ok_or(McfError::Corrupt("file size overflow"))?;
+
+    let mut out = OpenOptions::new().read(true).write(true).open(path)?;
+    let pre_pad = (aux_offset - start) as usize;
+    out.seek(SeekFrom::Start(start))?;
+    if pre_pad > 0 {
+        out.write_all(&[0u8; 8][..pre_pad])?;
+    }
+    out.write_all(&new_aux)?;
+    let post_pad = (dir_offset - aux_end) as usize;
+    if post_pad > 0 {
+        out.write_all(&[0u8; 8][..post_pad])?;
+    }
+    out.write_all(&dir_bytes)?;
+    out.set_len(new_file_size)?;
+
+    let new_header = Header {
+        magic: header.magic,
+        major: header.major,
+        minor: header.minor,
+        header_size: header.header_size,
+        section_count,
+        section_dir_offset: dir_offset,
+        file_size: new_file_size,
+        flags: header.flags,
+    };
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&new_header.encode())?;
+    out.sync_all()?;
+    Ok(())
+}
+
+/// Validates and writes a `quality.v1` JSON receipt into a container's
+/// `0x0108 AuxData` section in place.
+pub fn write_quality_receipt_file(path: impl AsRef<Path>, receipt: &QualityReceipt) -> Result<()> {
+    if receipt.version != QUALITY_RECEIPT_VERSION {
+        return Err(McfError::Integrity(format!(
+            "unsupported quality.v1 schema version {}",
+            receipt.version
+        )));
+    }
+    let payload = serde_json::to_vec(receipt)
+        .map_err(|err| McfError::Integrity(format!("encode quality.v1: {err}")))?;
+    upsert_aux_entry_file(
+        path,
+        AuxEntryRecord {
+            name: QUALITY_ENTRY_NAME.to_string(),
+            kind: AuxKind::Json,
+            payload,
+        },
+    )
 }
 
 /// Validates container structure, tensor store invariants, and (when present)
@@ -867,5 +1075,149 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writer::Writer;
+
+    fn temp_mcf_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "mantle_mcf_quality_{label}_{}_{nanos}.mcf",
+            std::process::id()
+        ))
+    }
+
+    fn sample_receipt(mean_kl: f64) -> QualityReceipt {
+        let mut role_dtypes = BTreeMap::new();
+        role_dtypes.insert("attention".to_string(), "q8".to_string());
+        QualityReceipt {
+            version: QUALITY_RECEIPT_VERSION,
+            reference_root_digest: Some("abc123".to_string()),
+            reference_source_revision: Some("rev1".to_string()),
+            corpus: Some("wikitext-2".to_string()),
+            positions: 512,
+            backend: Some("cuda".to_string()),
+            cache_type: Some("f16".to_string()),
+            specache: true,
+            mean_kl,
+            median_kl: mean_kl * 0.5,
+            p99_kl: mean_kl * 3.0,
+            max_kl: mean_kl * 5.0,
+            top1_agree: 0.99,
+            ref_ppl: 6.1,
+            model_ppl: 6.2,
+            role_dtypes,
+        }
+    }
+
+    #[test]
+    fn quality_receipt_add_without_existing_aux() {
+        let path = temp_mcf_path("no_aux");
+        let file = StdFile::create(&path).expect("create");
+        let mut writer = Writer::new(file).expect("writer");
+        writer
+            .write_section(SectionType::HF_CONFIG_JSON, 1, br#"{"ok":true}"#)
+            .expect("write section");
+        writer.finalise().expect("finalise");
+
+        let receipt = sample_receipt(0.012);
+        write_quality_receipt_file(&path, &receipt).expect("write receipt");
+
+        let reopened = File::open(&path).expect("reopen");
+        assert_eq!(
+            read_quality_receipt(&reopened).expect("read"),
+            Some(receipt)
+        );
+        let preserved = extract_preserved_aux_entries(&reopened).expect("preserved");
+        assert!(preserved.is_empty());
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn quality_receipt_replace_preserves_root_digest() {
+        let path = temp_mcf_path("replace");
+        let file = StdFile::create(&path).expect("create");
+        let mut writer = Writer::new(file).expect("writer");
+        writer
+            .write_section(SectionType::HF_CONFIG_JSON, 1, br#"{"ok":true}"#)
+            .expect("write config");
+        let sections = writer.sections().to_vec();
+        let minor = writer.minor();
+        let flags = writer.flags();
+        let raw_file = StdFile::open(&path).expect("open raw");
+        let real_manifest =
+            build_integrity_from_file(&raw_file, minor, flags, &sections).expect("manifest");
+        drop(raw_file);
+        let aux = encode_integrity_aux_section(&real_manifest, None, &[]).expect("aux");
+        writer
+            .write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)
+            .expect("write aux");
+        writer.finalise().expect("finalise");
+
+        let before = verify_container(&File::open(&path).expect("open"), VerifyMode::Full)
+            .expect("verify before");
+        assert_eq!(before.status, IntegrityStatus::VerifiedFull);
+
+        let first = sample_receipt(0.02);
+        write_quality_receipt_file(&path, &first).expect("write first");
+        let after_first = verify_container(&File::open(&path).expect("open"), VerifyMode::Full)
+            .expect("verify after first");
+        assert_eq!(after_first.status, IntegrityStatus::VerifiedFull);
+        assert_eq!(after_first.root_digest, before.root_digest);
+        assert_eq!(
+            read_quality_receipt(&File::open(&path).expect("open")).expect("read first"),
+            Some(first)
+        );
+
+        let second = sample_receipt(0.01);
+        write_quality_receipt_file(&path, &second).expect("write second");
+        let after_second = verify_container(&File::open(&path).expect("open"), VerifyMode::Full)
+            .expect("verify after second");
+        assert_eq!(after_second.status, IntegrityStatus::VerifiedFull);
+        assert_eq!(after_second.root_digest, before.root_digest);
+        assert_eq!(
+            read_quality_receipt(&File::open(&path).expect("open")).expect("read second"),
+            Some(second)
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn upsert_aux_entry_rejects_secondary_split_shard() {
+        use crate::split::{
+            SPLIT_MANIFEST_VERSION, SPLIT_MIN_MINOR, SplitManifest, encode_split_manifest,
+        };
+
+        let path = temp_mcf_path("secondary-shard");
+        let file = StdFile::create(&path).expect("create");
+        let mut writer = Writer::new(file).expect("writer");
+        writer.require_minor(SPLIT_MIN_MINOR).expect("minor");
+        let secondary = SplitManifest {
+            version: SPLIT_MANIFEST_VERSION,
+            flags: 0,
+            set_id: [0x11; 32],
+            shard_index: 1,
+            shard_count: 2,
+            shards: Vec::new(),
+        };
+        let payload = encode_split_manifest(&secondary).expect("encode split");
+        writer
+            .write_section(SectionType::SPLIT_MANIFEST, 1, &payload)
+            .expect("write split");
+        writer.finalise().expect("finalise");
+
+        let err = write_quality_receipt_file(&path, &sample_receipt(0.05))
+            .expect_err("secondary shard must be rejected");
+        assert!(err.to_string().contains("secondary split shard"), "{err}");
+        let _ = std::fs::remove_file(path);
     }
 }

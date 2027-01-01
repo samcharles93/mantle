@@ -1173,6 +1173,23 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             "compare mean_kl {:.6} top1_agree {:.4} ppl {:.4}",
             stats.mean_kl, stats.top1_agree, stats.model_ppl
         );
+        let corpus_label = Some(if compare_text_path.is_some() {
+            "custom"
+        } else {
+            compare_corpus.as_deref().unwrap_or("mixed")
+        });
+        crate::compare::record_quality_receipt(
+            &opts.input,
+            &primary,
+            corpus_label,
+            &compare_backend,
+            None,
+            false,
+            &stats,
+        )
+        .map_err(|err| {
+            QuantizeError::invalid(format!("quantize: record quality receipt failed: {err}"))
+        })?;
     }
     drop(scratch_dir);
     Ok(())

@@ -66,6 +66,17 @@ pub struct CompareArgs {
     #[arg(long = "backend", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"])]
     pub backend: String,
 
+    /// Candidate KV cache dtype (reference always uses default exact KV)
+    #[arg(long = "cache-type", visible_alias = "ct", value_name = "TYPE", value_parser = ["f32", "f16", "q8", "fp4"])]
+    pub cache_type: Option<String>,
+
+    #[command(flatten)]
+    pub specache: crate::SpecacheArgs,
+
+    /// Embed a quality.v1 receipt into each candidate .mcf container's AuxData section
+    #[arg(long = "record")]
+    pub record: bool,
+
     /// Adaptive per-token loop early-exit rule applied to candidate model(s), e.g. `msg-gate:0.15,0.15`
     #[arg(long = "loop-exit", value_name = "RULE")]
     pub loop_exit: Option<String>,
@@ -322,7 +333,12 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let reference_path = reference.clone();
     let loop_exit = crate::parse_loop_exit_args(args.loop_exit.as_deref(), &args.loop_kv_policy)?;
+    let candidate_opts = CandidateLoadOpts {
+        cache_type: args.cache_type.as_deref(),
+        specache: args.specache.options(),
+    };
     let (tokens, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
         eprintln!("compare: loading cached reference {}", path.display());
         read_ref_cache(path, max_tokens)?
@@ -374,12 +390,13 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         let load_started = Instant::now();
         let (mut model, tokenizer) = {
             let _ticker = LoadTicker::start(format!("loading model {}", model_path.display()));
-            load(
+            load_with_opts(
                 model_path,
                 &args.backend,
                 tokens.len() + 1,
                 &tokenizer_paths,
                 loop_exit,
+                candidate_opts,
             )?
         };
         eprintln!(
@@ -414,9 +431,51 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("compare: adaptive loop {summary}");
         }
 
+        if args.record {
+            let same_as_ref = match (
+                std::fs::canonicalize(&reference_path),
+                std::fs::canonicalize(model_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => reference_path == *model_path,
+            };
+            if same_as_ref {
+                eprintln!(
+                    "compare: skipping --record on reference container {}",
+                    model_path.display()
+                );
+            } else {
+                let corpus_label = if text_file.is_some() {
+                    Some("custom")
+                } else {
+                    Some(args.corpus.as_deref().unwrap_or("mixed"))
+                };
+                record_quality_receipt(
+                    &reference_path,
+                    model_path,
+                    corpus_label,
+                    &args.backend,
+                    args.cache_type.as_deref(),
+                    args.specache.specache,
+                    &stats,
+                )?;
+                eprintln!(
+                    "compare: recorded quality.v1 receipt in {}",
+                    model_path.display()
+                );
+            }
+        }
+
         if batch_mode {
             let (bytes, bpw) = container_size_and_bpw(model_path)?;
-            let row = batch_row_json(model_path, bytes, bpw, &stats);
+            let row = batch_row_json_with_opts(
+                model_path,
+                bytes,
+                bpw,
+                &stats,
+                args.cache_type.as_deref(),
+                args.specache.specache,
+            );
             println!("{row}");
             batch_rows.push(row);
         } else {
@@ -564,6 +623,14 @@ pub(crate) fn evaluate_text_with_paths(
     Ok(stats)
 }
 
+/// Candidate-only KV and SpeCache overrides. Reference loads always keep
+/// exact baseline KV without SpeCache.
+#[derive(Clone, Copy, Debug, Default)]
+struct CandidateLoadOpts<'a> {
+    cache_type: Option<&'a str>,
+    specache: Option<crate::SpecacheCliOpts>,
+}
+
 /// Loads a model and its tokenizer, with the KV cache sized for the text.
 fn load(
     path: &Path,
@@ -575,7 +642,33 @@ fn load(
         mantle_engine::inkling::KvSkipPolicy,
     )>,
 ) -> Result<(Box<dyn GenModel>, Tokenizer), Box<dyn std::error::Error>> {
-    let load_opts = load_options();
+    load_with_opts(
+        path,
+        backend,
+        max_context,
+        paths,
+        loop_exit,
+        CandidateLoadOpts::default(),
+    )
+}
+
+fn load_with_opts(
+    path: &Path,
+    backend: &str,
+    max_context: usize,
+    paths: &TokenizerPaths,
+    loop_exit: Option<(
+        mantle_engine::inkling::AdaptiveExitRule,
+        mantle_engine::inkling::KvSkipPolicy,
+    )>,
+    candidate_opts: CandidateLoadOpts<'_>,
+) -> Result<(Box<dyn GenModel>, Tokenizer), Box<dyn std::error::Error>> {
+    let mut load_opts = load_options();
+    let mut fp4_kv = false;
+    if let Some(ct) = candidate_opts.cache_type {
+        load_opts.cache_type = crate::kv_dtype(ct);
+        fp4_kv = ct == "fp4";
+    }
     let prepared = prepare_model(
         BackendRequest {
             model: path,
@@ -594,8 +687,8 @@ fn load(
             draft_tokens: 0,
             draft_confidence: 0.0,
             draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
-            specache: None,
-            fp4_kv: false,
+            specache: candidate_opts.specache,
+            fp4_kv,
         },
         &load_opts,
     )?;
@@ -891,12 +984,28 @@ fn stats_json(stats: &CompareStats) -> String {
 }
 
 /// One line of `--jsonl` output.
+#[cfg(test)]
 fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> String {
+    batch_row_json_with_opts(model, bytes, bpw, stats, None, false)
+}
+
+fn batch_row_json_with_opts(
+    model: &Path,
+    bytes: u64,
+    bpw: f64,
+    stats: &CompareStats,
+    cache_type: Option<&str>,
+    specache: bool,
+) -> String {
     #[derive(serde::Serialize)]
     struct Row<'a> {
         model: String,
         bytes: u64,
         bpw: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_type: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        specache: bool,
         #[serde(flatten)]
         stats: &'a CompareStats,
     }
@@ -904,9 +1013,114 @@ fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> S
         model: model.display().to_string(),
         bytes,
         bpw,
+        cache_type,
+        specache,
         stats,
     };
     serde_json::to_string(&row).expect("row serialises")
+}
+
+fn role_key(role: mantle_engine::TensorRole) -> &'static str {
+    use mantle_engine::TensorRole;
+    match role {
+        TensorRole::DiffusionControl => "diffusion-control",
+        TensorRole::Router => "router",
+        TensorRole::ControlGate => "control-gate",
+        TensorRole::VisionTower => "vision-tower",
+        TensorRole::AudioTower => "audio-tower",
+        TensorRole::PredictionHead => "prediction-head",
+        TensorRole::Embedding => "embedding",
+        TensorRole::PerLayerInput => "per-layer-input",
+        TensorRole::CoreMatrix => "core-matrix",
+        TensorRole::RoutedExpert => "routed-expert",
+        TensorRole::NonMatrix => "non-matrix",
+    }
+}
+
+fn collect_role_dtypes(
+    file: &mcf::File,
+) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut cfg = match file.read_metadata_section(SectionType::HF_CONFIG_JSON)? {
+        Some(raw) => mantle_engine::load_hf_config_bytes(&raw).ok(),
+        None => None,
+    };
+    let spec = cfg
+        .as_mut()
+        .and_then(|c| mantle_engine::detect_arch(c).ok());
+
+    let Some(index_bytes) = file.read_metadata_section(SectionType::TENSOR_INDEX)? else {
+        return Ok(BTreeMap::new());
+    };
+    let index = TensorIndex::parse(&index_bytes)?;
+    let mut by_role: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for i in 0..index.count() {
+        let name = index.name(i)?;
+        let entry = index.entry(i)?;
+        let shape = index.shape(i)?;
+        let usize_shape: Vec<usize> = shape
+            .into_iter()
+            .map(|d| usize::try_from(d).unwrap_or(usize::MAX))
+            .collect();
+        let cls = mantle_engine::classify_tensor_role_shape(
+            cfg.as_ref(),
+            spec.as_ref(),
+            name,
+            &usize_shape,
+        );
+        by_role
+            .entry(role_key(cls.role))
+            .or_default()
+            .insert(entry.dtype.to_string());
+    }
+    Ok(by_role
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().collect::<Vec<_>>().join("/")))
+        .collect())
+}
+
+/// Embeds a `quality.v1` receipt into the candidate container's `AuxData`
+/// section, referencing the integrity digest and provenance of `reference_path`.
+pub(crate) fn record_quality_receipt(
+    reference_path: &Path,
+    candidate_path: &Path,
+    corpus_label: Option<&str>,
+    backend: &str,
+    cache_type: Option<&str>,
+    specache: bool,
+    stats: &CompareStats,
+) -> Result<mcf::QualityReceipt, Box<dyn std::error::Error>> {
+    let reference_set = ContainerSet::open(reference_path)?;
+    let (manifest, prov) = mcf::read_integrity_metadata(reference_set.primary())?;
+    let reference_root_digest = manifest.map(|m| m.root_digest);
+    let reference_source_revision = prov.and_then(|p| p.source_revision);
+    drop(reference_set);
+
+    let candidate_set = ContainerSet::open(candidate_path)?;
+    let role_dtypes = collect_role_dtypes(candidate_set.primary())?;
+    drop(candidate_set);
+
+    let receipt = mcf::QualityReceipt {
+        version: mcf::QUALITY_RECEIPT_VERSION,
+        reference_root_digest,
+        reference_source_revision,
+        corpus: corpus_label.map(str::to_string),
+        positions: stats.positions,
+        backend: Some(backend.to_string()),
+        cache_type: cache_type.map(str::to_string),
+        specache,
+        mean_kl: stats.mean_kl,
+        median_kl: stats.median_kl,
+        p99_kl: stats.p99_kl,
+        max_kl: stats.max_kl,
+        top1_agree: stats.top1_agree,
+        ref_ppl: stats.ref_ppl,
+        model_ppl: stats.model_ppl,
+        role_dtypes,
+    };
+    mcf::write_quality_receipt_file(candidate_path, &receipt)?;
+    Ok(receipt)
 }
 
 fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error::Error>> {
@@ -1896,6 +2110,73 @@ mod tests {
             cli.compare.tokenizer_config.as_deref(),
             Some(Path::new("tok/tokenizer_config.json"))
         );
+    }
+
+    #[test]
+    fn compare_args_accept_kv_specache_and_record_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            compare: CompareArgs,
+        }
+
+        let q8 = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--cache-type",
+            "q8",
+            "--record",
+        ])
+        .expect("parse --cache-type q8 --record");
+        assert_eq!(q8.compare.cache_type.as_deref(), Some("q8"));
+        assert!(q8.compare.record);
+        assert!(!q8.compare.specache.specache);
+
+        let fp4 = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--ct",
+            "fp4",
+            "--specache",
+        ])
+        .expect("parse --ct fp4 --specache");
+        assert_eq!(fp4.compare.cache_type.as_deref(), Some("fp4"));
+        assert!(fp4.compare.specache.specache);
+        assert!(fp4.compare.specache.options().is_some());
+        assert!(!fp4.compare.record);
+
+        assert!(
+            Cli::try_parse_from([
+                "mantle",
+                "ref.mcf",
+                "text.txt",
+                "cand.mcf",
+                "--cache-type",
+                "bogus",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_row_json_with_opts_includes_non_default_kv_flags() {
+        let stats = CompareStats::default();
+        let plain = batch_row_json_with_opts(Path::new("cand.mcf"), 128, 2.0, &stats, None, false);
+        let parsed_plain: serde_json::Value = serde_json::from_str(&plain).expect("valid json");
+        assert!(parsed_plain.get("cache_type").is_none());
+        assert!(parsed_plain.get("specache").is_none());
+
+        let with_opts =
+            batch_row_json_with_opts(Path::new("cand.mcf"), 128, 2.0, &stats, Some("fp4"), true);
+        let parsed_opts: serde_json::Value = serde_json::from_str(&with_opts).expect("valid json");
+        assert_eq!(parsed_opts["cache_type"], "fp4");
+        assert_eq!(parsed_opts["specache"], true);
     }
 
     // -- Sigma diffusion comparison tests --

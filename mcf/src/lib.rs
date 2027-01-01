@@ -102,11 +102,13 @@ pub use header::{
 };
 pub use integrity::{
     ChunkedDigest, INTEGRITY_ENTRY_NAME, INTEGRITY_MANIFEST_VERSION, IntegrityManifest,
-    IntegrityStatus, PROVENANCE_ENTRY_NAME, Provenance, SIGNATURE_ENTRY_NAME, SectionDigest,
+    IntegrityStatus, PROVENANCE_ENTRY_NAME, Provenance, QUALITY_ENTRY_NAME,
+    QUALITY_RECEIPT_VERSION, QualityReceipt, SIGNATURE_ENTRY_NAME, SectionDigest,
     TENSOR_CHUNK_SIZE, VerifyMode, VerifyReport, build_integrity_from_file,
     build_integrity_from_slice, encode_integrity_aux_section, extract_chat_template_sha256,
     extract_preserved_aux_entries, file_sha256, read_aux_entry_bytes, read_integrity_metadata,
-    sha256_hex, verify_container, verify_container_set,
+    read_quality_receipt, sha256_hex, upsert_aux_entry_file, verify_container,
+    verify_container_set, write_quality_receipt_file,
 };
 pub use modelinfo::{
     Arch, DRAFTER_ARCH_EXTRA, DrafterArch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32,

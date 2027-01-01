@@ -119,6 +119,7 @@ Standard entry names:
 - `integrity.v1` (Kind = JSON): BLAKE3 integrity manifest containing `header_binding` (binding major, minor, header size, flags, and sorted non-AuxData section directory), per-section digests for all non-`TensorData` sections, a 16 MiB chunked BLAKE3 digest list + root for `TensorData`, and a canonical `root_digest`.
 - `provenance.v1` (Kind = JSON): optional build/upstream provenance (`source_repo`, pinned `source_revision`, `tool`, `operation`, `quant_method`, `chat_template_sha256`).
 - `signature.v1` (Kind = JSON): optional embedded Ed25519 signature bundle over `root_digest` (detached `.mcf.sig.json` bundles are preferred on registries so signing does not alter the file's LFS/Xet SHA-256).
+- `quality.v1` (Kind = JSON): optional quantisation quality receipt (`version`, `reference_root_digest`, `reference_source_revision`, `corpus`, `positions`, `backend`, `cache_type`, `specache`, `mean_kl`, `median_kl`, `p99_kl`, `max_kl`, `top1_agree`, `ref_ppl`, `model_ppl`, `role_dtypes`). Written outside `root_digest` so recording or refreshing measurements does not invalidate integrity verification or alter non-`AuxData` section offsets. Not carried over when repacking or re-quantising a container.
 
 Verification policy (fast metadata check, full weight check, or required signature) is ALWAYS chosen by the runtime/caller and never inferred from the presence or absence of `0x0108`.
 
