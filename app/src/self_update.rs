@@ -74,7 +74,7 @@ pub struct SelfUpdateArgs {
     )]
     pub min_age: Option<String>,
 
-    /// Release variant to install (`cpu` or `cuda`). Defaults to the running binary's variant.
+    /// Release variant to install (`cpu`, `cuda`, or `vulkan`). Defaults to the running binary's variant.
     #[arg(long = "variant", value_name = "VARIANT")]
     pub variant: Option<String>,
 }
@@ -351,7 +351,11 @@ pub(crate) struct ReleaseAsset {
 
 /// Expected archive stem and filename matching `scripts/package_release.py`.
 pub(crate) fn expected_asset_name(tag: &str, target: &str, variant: &str) -> (String, String) {
-    let suffix = if variant == "cuda" { "-cuda" } else { "" };
+    let suffix = match variant {
+        "cuda" => "-cuda",
+        "vulkan" => "-vulkan",
+        _ => "",
+    };
     let stem = format!("mantle-{tag}-{target}{suffix}");
     let ext = if target.contains("windows") {
         "zip"
@@ -1169,12 +1173,19 @@ fn resolve_variant(flag: Option<&str>, target: &str) -> Result<String, String> {
         Some(raw) => raw.trim().to_ascii_lowercase(),
         None => mantle_app::VARIANT.to_string(),
     };
-    if !matches!(variant.as_str(), "cpu" | "cuda") {
-        return Err(format!("unknown variant {variant:?}; expected cpu or cuda"));
+    if !matches!(variant.as_str(), "cpu" | "cuda" | "vulkan") {
+        return Err(format!(
+            "unknown variant {variant:?}; expected cpu, cuda, or vulkan"
+        ));
     }
     if variant == "cuda" && !target.contains("linux") {
         return Err(format!(
             "CUDA release archives are only published for Linux targets (current target: {target})"
+        ));
+    }
+    if variant == "vulkan" && !target.contains("linux") && !target.contains("windows") {
+        return Err(format!(
+            "Vulkan release archives are only published for Linux and Windows targets (current target: {target})"
         ));
     }
     Ok(variant)
@@ -1636,6 +1647,59 @@ mod tests {
             size,
             digest: digest.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn expected_asset_name_appends_variant_suffix() {
+        let (stem, asset) = expected_asset_name("v1270", "x86_64-unknown-linux-gnu", "cpu");
+        assert_eq!(stem, "mantle-v1270-x86_64-unknown-linux-gnu");
+        assert_eq!(asset, "mantle-v1270-x86_64-unknown-linux-gnu.tar.gz");
+
+        let (stem, asset) = expected_asset_name("v1270", "x86_64-unknown-linux-gnu", "cuda");
+        assert_eq!(stem, "mantle-v1270-x86_64-unknown-linux-gnu-cuda");
+        assert_eq!(asset, "mantle-v1270-x86_64-unknown-linux-gnu-cuda.tar.gz");
+
+        let (stem, asset) = expected_asset_name("v1270", "x86_64-unknown-linux-gnu", "vulkan");
+        assert_eq!(stem, "mantle-v1270-x86_64-unknown-linux-gnu-vulkan");
+        assert_eq!(asset, "mantle-v1270-x86_64-unknown-linux-gnu-vulkan.tar.gz");
+
+        let (stem, asset) = expected_asset_name("v1270", "x86_64-pc-windows-msvc", "vulkan");
+        assert_eq!(stem, "mantle-v1270-x86_64-pc-windows-msvc-vulkan");
+        assert_eq!(asset, "mantle-v1270-x86_64-pc-windows-msvc-vulkan.zip");
+
+        let (stem, asset) = expected_asset_name("v1270", "aarch64-apple-darwin", "cpu");
+        assert_eq!(stem, "mantle-v1270-aarch64-apple-darwin");
+        assert_eq!(asset, "mantle-v1270-aarch64-apple-darwin.tar.gz");
+
+        let (stem, asset) = expected_asset_name("v1270", "aarch64-unknown-linux-gnu", "cpu");
+        assert_eq!(stem, "mantle-v1270-aarch64-unknown-linux-gnu");
+        assert_eq!(asset, "mantle-v1270-aarch64-unknown-linux-gnu.tar.gz");
+    }
+
+    #[test]
+    fn resolve_variant_accepts_vulkan_on_linux_and_windows() {
+        assert_eq!(
+            resolve_variant(Some("vulkan"), "x86_64-unknown-linux-gnu").unwrap(),
+            "vulkan"
+        );
+        assert_eq!(
+            resolve_variant(Some("vulkan"), "x86_64-pc-windows-msvc").unwrap(),
+            "vulkan"
+        );
+        assert_eq!(
+            resolve_variant(Some("CPU"), "aarch64-unknown-linux-gnu").unwrap(),
+            "cpu"
+        );
+        assert_eq!(
+            resolve_variant(Some("cpu"), "aarch64-apple-darwin").unwrap(),
+            "cpu"
+        );
+        let err = resolve_variant(Some("vulkan"), "aarch64-apple-darwin").unwrap_err();
+        assert!(err.contains("Linux and Windows"), "{err}");
+        let err = resolve_variant(Some("cuda"), "aarch64-apple-darwin").unwrap_err();
+        assert!(err.contains("Linux"), "{err}");
+        let err = resolve_variant(Some("metal"), "aarch64-apple-darwin").unwrap_err();
+        assert!(err.contains("unknown variant"), "{err}");
     }
 
     #[test]

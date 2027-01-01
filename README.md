@@ -8,7 +8,15 @@ There are two halves to this repository:
 
 ## Setup
 
-Prebuilt binaries for Linux x86_64 (CPU and CUDA, with bundled CUDA runtime libraries) and Windows x86_64 (CPU) are attached to [GitHub Releases](https://github.com/samcharles93/mantle/releases). Extract the archive and run `mantle` directly (for the CUDA archive, keep the `lib/` directory alongside the `mantle` binary).
+Prebuilt binaries for Linux x86_64 (CPU, CUDA with bundled CUDA runtime libraries, and Vulkan), Linux ARM64 (CPU), macOS Apple Silicon (CPU), and Windows x86_64 (CPU and Vulkan) are attached to [GitHub Releases](https://github.com/samcharles93/mantle/releases). Extract the archive and run `mantle` directly (for the CUDA archive, keep the `lib/` directory alongside the `mantle` binary), or upgrade an existing install in place with `mantle self-update` (`--variant cpu|cuda|vulkan`).
+
+Quickstart from a fresh binary:
+
+```sh
+mantle pull samcharles93/LFM3-1.7B-MCF --file k4 -y
+mantle show LFM3-1.7B
+mantle run LFM3-1.7B "Explain KV caches in three sentences."
+```
 
 To build from source:
 
@@ -35,6 +43,16 @@ On Windows you can use an unpacked Vulkan SDK without installing it. Set `$env:V
 Vulkan runs supported dense, hybrid recurrent and routed MoE text decoders. TC2, TC3, TQ, AQ4 and AQ4M weights stay packed on device, including embedding tables and output heads. These paths use f32 activations, so logits can differ from CPU kernels that quantise activations. Router projections and expert matrices run on device. Host top-k selection requires a synchronization per routed layer. Native NVFP4/MXFP8 expert blocks, parallel MoE, ZAYA EDA routing and continuous batching are not supported.
 
 On supported decoders, Vulkan runs the LFM3-VL and Qwen3.5 image/video towers and the LFM3-Omni audio tower. Preprocessing and prompt expansion run on the host; the learned encoders, projectors and decoder run on device. Video frames are encoded independently and audio clips start with fresh state. Qwen3.5 uses three-axis positions during prefill and the resulting RoPE offset during decode. Media requiring other towers (including Muse-Glimmer and Gemma3 vision) or bidirectional decoder image attention is rejected rather than silently answered as text.
+
+## Container layout compared with GGUF
+
+| Dimension | MCF (`.mcf`) | GGUF (`ggml`) |
+| :--- | :--- | :--- |
+| **On-disk quantised layout** | 64-byte-aligned Structure of Arrays (SoA) separating scales, biases, and packed codes | Interleaved Array of Structures (AoS) blocks such as 18-byte `block_q4_0` and 144-byte `block_q4_K` |
+| **CPU and GPU load path** | Zero-copy `mmap` on `q8`, nibble-only CPU 8-row repack, and direct 16-byte GPU `cp.async` without persistent layout lock-in | Load-time AoS-to-AoSoA RAM copy on CPU or per-tile register-staged de-interleaving in CUDA shared memory |
+| **Sub-4-bit and native formats** | `nq4` lookup tables, 2-bit and 3-bit Fast Walsh-Hadamard Transform Viterbi trellis (`tc2`, `tc3`), ternary (`tq`), and native `NVFP4`/`MXFP8`/`MXFP4` | Legacy, K-quant, and I-quant block matrix |
+| **Integrity and provenance** | 16 MiB chunked BLAKE3 manifest (`integrity.v1`), pinned upstream commit (`provenance.v1`), and Ed25519 signatures | External file checksums |
+| **Embedded quality receipts** | `quality.v1` in `0x0108 AuxData` recording measured KL divergence, top-1 agreement, perplexity, and per-role dtype summary (`mantle show`) | External benchmark notes |
 
 ## Run a model
 
@@ -248,13 +266,19 @@ See [docs/security-hosting.md](docs/security-hosting.md) for Hugging Face and ex
 
 ## Eval, trace, benchmark, inspect
 
+`mantle quantize --compare` automatically embeds a `quality.v1` receipt into section `0x0108 AuxData`. Existing containers can be scored and stamped in place with `mantle compare --record` (without rehashing `TensorData`), including candidate KV-cache and tiering modes via `--cache-type q8|fp4` and `--specache`, and inspected with `mantle show`.
+
 ```sh
-# Compare next-token distributions against a reference container (KL, top-1, PPL)
+# Compare next-token distributions against a reference container and stamp quality.v1
 mantle compare --ref "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
-    -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" \
-    --text-file prose.txt \
-    --max-tokens 256 \
-    --json /tmp/lfm3-k4.json
+    -m "$MANTLE_MODELS_DIR/LFM3-1.7B.nq4-64.mcf" \
+    --corpus mixed --max-tokens 512 --record
+
+# Measure long-context candidate KV quantisation or SpeCache divergence against F16 KV
+mantle compare --ref "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    -m "$MANTLE_MODELS_DIR/LFM3-1.7B.nq4-64.mcf" \
+    --backend cuda --cache-type q8 --max-tokens 8192 \
+    --json /tmp/lfm3-nq4-q8kv.json
 
 # Per-layer activation trace
 mantle trace -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" \
@@ -268,10 +292,22 @@ mantle benchmark -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" --backend cuda --prese
 mantle benchmark -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" --backend cuda -b 16 -n 128
 mantle benchmark -m "$MANTLE_MODELS_DIR/granite-4.2-3b.k4.mcf" --backend cuda --cache-type q8 --profile
 
-# Container inspection
+# Container inspection and embedded quality.v1 receipt display
 mantle inspect -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf" | head -20
 mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 ```
+
+Representative `Qwen3.5-0.8B` speed and quality figures across formats (`--corpus mixed`, 512 tokens):
+
+| Format | Size (MiB) | BPW | Mean KL | Top-1 | PPL | CUDA Gen (tok/s) | CUDA PP (tok/s) | CPU Gen (tok/s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | 1,687.85 | 16.00 | 0.000 | 100.0% | 8.47 | 143.2 | 1,623 | 19.9 |
+| `q8` | 910.14 | 8.74 | 0.061 | 92.6% | 8.21 | 238.6 | 2,477 | 36.5 |
+| `k6` | 683.31 | 6.56 | 0.331 | 84.0% | 8.29 | 292.8 | 2,311 | 29.5 |
+| `nq4-64` | 469.43 | 4.51 | 1.072 | 75.5% | 8.35 | 368.5 | 3,557 | 57.5 |
+| `k4` | 475.92 | 4.57 | 2.178 | 63.6% | 16.36 | 364.2 | 3,541 | 52.5 |
+| `tc3-128` | 352.78 | 3.39 | 1.965 | 65.2% | 8.27 | 277.4 | 2,488 | 29.3 |
+| `tc2-128` | 249.08 | 2.39 | 2.424 | 56.4% | 22.38 | 306.6 | 2,692 | 30.2 |
 
 ## Documentation & models
 

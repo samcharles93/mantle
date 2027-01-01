@@ -30,6 +30,26 @@ CUDA_LINK_FLAGS = "-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$O
 TAG_RE = re.compile(r"^v([1-9][0-9]*)(-[0-9A-Za-z.-]+)?$")
 
 
+def validate_variant_target(variant: str, target: str) -> None:
+    if variant == "cuda" and "linux" not in target:
+        raise SystemExit(
+            f"CUDA release packaging is only supported for Linux targets (got {target})"
+        )
+    if variant == "vulkan" and "linux" not in target and "windows" not in target:
+        raise SystemExit(
+            "Vulkan release packaging is only supported for Linux and Windows targets "
+            f"(got {target})"
+        )
+
+
+def variant_suffix(variant: str) -> str:
+    if variant == "cuda":
+        return "-cuda"
+    if variant == "vulkan":
+        return "-vulkan"
+    return ""
+
+
 def parse_release_tag(tag: str) -> tuple[int, str | None]:
     match = TAG_RE.fullmatch(tag)
     if not match:
@@ -270,8 +290,7 @@ def cmd_package(args: argparse.Namespace) -> int:
     variant = args.variant
     is_windows = "windows" in target
 
-    if variant == "cuda" and "linux" not in target:
-        raise SystemExit(f"CUDA release packaging is only supported for Linux targets (got {target})")
+    validate_variant_target(variant, target)
 
     try:
         parse_release_tag(tag)
@@ -307,6 +326,8 @@ def cmd_package(args: argparse.Namespace) -> int:
                 if existing_flags
                 else CUDA_LINK_FLAGS
             )
+        elif variant == "vulkan":
+            cmd.extend(["--features", "vulkan"])
         print(f"running: {' '.join(cmd)}")
         run_checked(cmd, env=env)
 
@@ -315,7 +336,7 @@ def cmd_package(args: argparse.Namespace) -> int:
     if not bin_path.is_file():
         raise SystemExit(f"expected built binary at {bin_path}")
 
-    stem = f"mantle-{tag}-{target}" + ("-cuda" if variant == "cuda" else "")
+    stem = f"mantle-{tag}-{target}{variant_suffix(variant)}"
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_path = out_dir / (f"{stem}.zip" if is_windows else f"{stem}.tar.gz")
@@ -385,7 +406,7 @@ def main() -> int:
     p_pkg = sub.add_parser("package", help="build, verify, and archive a release binary")
     p_pkg.add_argument("--tag", required=True, help="release tag (e.g. v1232)")
     p_pkg.add_argument("--target", required=True, help="Rust target triple")
-    p_pkg.add_argument("--variant", choices=("cpu", "cuda"), default="cpu")
+    p_pkg.add_argument("--variant", choices=("cpu", "cuda", "vulkan"), default="cpu")
     p_pkg.add_argument("--out-dir", default="dist", help="output directory for the archive")
     p_pkg.add_argument(
         "--cuda-arch",
