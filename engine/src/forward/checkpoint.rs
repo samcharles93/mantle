@@ -9,6 +9,7 @@ pub(super) const MAX_CPU_CHECKPOINTS: usize = 2;
 pub(crate) struct CpuCheckpoint {
     pub(crate) pos: usize,
     pub(crate) rope_delta: isize,
+    pub(crate) decode_axis_delta: Option<[isize; 3]>,
     pub(crate) multimodal_prefill_end: usize,
     pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     pub(crate) delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
@@ -84,6 +85,7 @@ impl CpuCheckpoint {
         Self {
             pos: 0,
             rope_delta: 0,
+            decode_axis_delta: None,
             multimodal_prefill_end: 0,
             short_conv,
             delta_net,

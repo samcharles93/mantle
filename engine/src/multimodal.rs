@@ -9,11 +9,18 @@
 
 use std::fmt;
 
-use mantle_audio::{FeatureExtractor, decode_wav};
+use mantle_audio::{
+    FeatureExtractor, WhisperFeatureExtractor, decode_wav, whisper_feature_frames,
+    whisper_pooled_tokens,
+};
+use mantle_model::modelspec::minicpmo_token_names;
 use mantle_ops::activations::{exact_silu, gelu_exact};
 use mantle_ops::norm::rms_norm;
-use mantle_ops::vision::{process_images, process_video_frames};
+use mantle_ops::vision::{
+    ImageTokenCounts, process_images, process_minicpm_image, process_video_frames,
+};
 
+use crate::canvas::{CanvasImage, assign_canvas_positions};
 use crate::forward::{ForwardError, MatvecScratch, linear};
 use crate::loader::LoadError;
 use crate::runtime::{Instance, Tower, Weight};
@@ -79,10 +86,33 @@ pub struct ExpandedPrompt {
     /// Signed offset `next_rope_pos - tokens.len()` applied to subsequent 1D
     /// decode positions after a 3D MRoPE prefill.
     pub rope_delta: isize,
+    /// Per-axis decode offset `last_axis + 1 - tokens.len()` when the prompt
+    /// ends on a canvas tile. `None` applies `rope_delta` to every axis.
+    pub decode_axis_delta: Option<[isize; 3]>,
     /// Expanded token index spans belonging to each image block.
     pub image_spans: Vec<std::ops::Range<usize>>,
+    /// Expanded token index spans belonging to each audio clip's `<unk>` run.
+    pub audio_spans: Vec<std::ops::Range<usize>>,
     /// Whether image spans require bidirectional intra-span attention.
     pub bidirectional_image_attn: bool,
+}
+
+/// Token ids of the MiniCPM-o multimodal prompt syntax.
+#[derive(Clone, Debug)]
+pub struct MiniCpmoSyntax {
+    pub image: i32,
+    pub image_end: i32,
+    pub slice: i32,
+    pub slice_end: i32,
+    pub image_id_start: i32,
+    pub image_id_end: i32,
+    pub audio_start: i32,
+    pub audio_end: i32,
+    pub unk: i32,
+    pub listen: Option<i32>,
+    pub newline: Option<i32>,
+    pub use_image_id: bool,
+    pub slice_mode: bool,
 }
 
 fn push(
@@ -294,7 +324,9 @@ pub fn expand_with_towers(
         embeds: Vec::with_capacity(tokens.len()),
         positions_3d: None,
         rope_delta: 0,
+        decode_axis_delta: None,
         image_spans: Vec::new(),
+        audio_spans: Vec::new(),
         bidirectional_image_attn: false,
     };
     let use_mrope = vision_config.is_some_and(|c| c.uses_mrope)
@@ -409,6 +441,511 @@ pub fn expand_with_towers(
         expanded.positions_3d = Some(pos);
     }
     Ok(expanded)
+}
+
+const MINICPMO_IMAGE_SENTINEL: &str = "<image>./</image>";
+const MINICPMO_AUDIO_SENTINEL: &str = "<audio>./</audio>";
+
+fn normalize_minicpmo_sentinels(prompt: &str) -> String {
+    prompt
+        .replace("(<image>./</image>)", MINICPMO_IMAGE_SENTINEL)
+        .replace("(<audio>./</audio>)", MINICPMO_AUDIO_SENTINEL)
+}
+
+fn minicpmo_image_placeholder(
+    index: usize,
+    counts: &ImageTokenCounts,
+    syntax: &MiniCpmoSyntax,
+) -> String {
+    let names = minicpmo_token_names();
+    let mut placeholder = String::new();
+    if syntax.use_image_id {
+        placeholder.push_str(names.image_id_start);
+        placeholder.push_str(&index.to_string());
+        placeholder.push_str(names.image_id_end);
+    }
+    placeholder.push_str(names.image);
+    placeholder.push_str(&names.unk.repeat(counts.source));
+    placeholder.push_str(names.image_end);
+    if syntax.slice_mode
+        && let Some([cols, rows]) = counts.grid
+    {
+        let slice = format!(
+            "{}{}{}",
+            names.slice,
+            names.unk.repeat(counts.patch),
+            names.slice_end
+        );
+        for row in 0..rows {
+            if row > 0 {
+                placeholder.push('\n');
+            }
+            for _ in 0..cols {
+                placeholder.push_str(&slice);
+            }
+        }
+    }
+    placeholder
+}
+
+fn minicpmo_audio_placeholder(tokens: usize) -> String {
+    let names = minicpmo_token_names();
+    let mut placeholder = String::new();
+    placeholder.push_str(names.audio_start);
+    placeholder.push_str(&names.unk.repeat(tokens));
+    placeholder.push_str(names.audio_end);
+    placeholder
+}
+
+fn expand_minicpmo_sentinels(
+    prompt: &str,
+    image_placeholders: &[String],
+    audio_placeholders: &[String],
+) -> Result<String, MultimodalError> {
+    let mut expanded = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    let (mut image_index, mut audio_index) = (0usize, 0usize);
+    loop {
+        let next_image = rest.find(MINICPMO_IMAGE_SENTINEL);
+        let next_audio = rest.find(MINICPMO_AUDIO_SENTINEL);
+        let (position, is_image) = match (next_image, next_audio) {
+            (None, None) => break,
+            (Some(image), None) => (image, true),
+            (None, Some(audio)) => (audio, false),
+            (Some(image), Some(audio)) => {
+                if image <= audio {
+                    (image, true)
+                } else {
+                    (audio, false)
+                }
+            }
+        };
+        expanded.push_str(&rest[..position]);
+        if is_image {
+            let placeholder = image_placeholders.get(image_index).ok_or_else(|| {
+                media_error(
+                    "prompt",
+                    format!("image sentinel {} has no media item", image_index + 1),
+                )
+            })?;
+            expanded.push_str(placeholder);
+            image_index += 1;
+            rest = &rest[position + MINICPMO_IMAGE_SENTINEL.len()..];
+        } else {
+            let placeholder = audio_placeholders.get(audio_index).ok_or_else(|| {
+                media_error(
+                    "prompt",
+                    format!("audio sentinel {} has no media item", audio_index + 1),
+                )
+            })?;
+            expanded.push_str(placeholder);
+            audio_index += 1;
+            rest = &rest[position + MINICPMO_AUDIO_SENTINEL.len()..];
+        }
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
+}
+
+fn scan_minicpmo_image_spans(
+    tokens: &[i32],
+    syntax: &MiniCpmoSyntax,
+) -> Result<Vec<std::ops::Range<usize>>, MultimodalError> {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (index, &token) in tokens.iter().enumerate() {
+        if token == syntax.image || token == syntax.slice {
+            starts.push(index + 1);
+        }
+        if token == syntax.image_end || token == syntax.slice_end {
+            ends.push(index);
+        }
+    }
+    if starts.len() != ends.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{} image delimiter start(s) for {} end(s)",
+                starts.len(),
+                ends.len()
+            ),
+        ));
+    }
+    starts
+        .into_iter()
+        .zip(ends)
+        .map(|(start, end)| {
+            if start > end || end > tokens.len() {
+                return Err(media_error(
+                    "prompt",
+                    format!(
+                        "image span {start}..{end} is outside {} token(s)",
+                        tokens.len()
+                    ),
+                ));
+            }
+            Ok(start..end)
+        })
+        .collect()
+}
+
+fn scan_minicpmo_audio_spans(
+    tokens: &[i32],
+    syntax: &MiniCpmoSyntax,
+) -> Result<Vec<std::ops::Range<usize>>, MultimodalError> {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (index, &token) in tokens.iter().enumerate() {
+        if token == syntax.audio_start {
+            starts.push(index + 1);
+        }
+        if token == syntax.audio_end {
+            ends.push(index);
+        }
+    }
+    if starts.len() != ends.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{} audio start delimiter(s) for {} end delimiter(s)",
+                starts.len(),
+                ends.len()
+            ),
+        ));
+    }
+    starts
+        .into_iter()
+        .zip(ends)
+        .map(|(start, end)| {
+            if start > end || end > tokens.len() {
+                return Err(media_error(
+                    "prompt",
+                    format!(
+                        "audio span {start}..{end} is outside {} token(s)",
+                        tokens.len()
+                    ),
+                ));
+            }
+            Ok(start..end)
+        })
+        .collect()
+}
+
+/// Expands a MiniCPM-o prompt string whose image and audio sentinels were left
+/// as text by the chat template.
+///
+/// The sentinels are replaced with the structured `<image>`/`<slice>` and
+/// `<|audio_start|>`/`<|audio_end|>` placeholders, the expanded text is
+/// tokenized once, and the `<unk>` runs between those delimiters are filled
+/// with the image and audio tower rows in prompt order. Canvas MRoPE positions
+/// are computed from the image spans and their patch-grid target sizes.
+pub fn expand_minicpmo_prompt(
+    instance: &Instance,
+    media: &MediaInput,
+    prompt: &str,
+    syntax: &MiniCpmoSyntax,
+    encode_text: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+) -> Result<ExpandedPrompt, MultimodalError> {
+    if !media.videos.is_empty() {
+        return Err(media_error(
+            "media",
+            "MiniCPM-o prompt expansion does not accept video",
+        ));
+    }
+    if !media.images.is_empty() {
+        instance.require_tower(Tower::Vision)?;
+    }
+    if !media.audio.is_empty() {
+        instance.require_tower(Tower::Audio)?;
+    }
+
+    let normalized = normalize_minicpmo_sentinels(prompt);
+    let image_sentinels = normalized.matches(MINICPMO_IMAGE_SENTINEL).count();
+    let audio_sentinels = normalized.matches(MINICPMO_AUDIO_SENTINEL).count();
+    if image_sentinels != media.images.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{image_sentinels} image sentinel(s) for {} image item(s) provided",
+                media.images.len()
+            ),
+        ));
+    }
+    if audio_sentinels != media.audio.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{audio_sentinels} audio sentinel(s) for {} audio clip(s) provided",
+                media.audio.len()
+            ),
+        ));
+    }
+
+    let vision_config = instance.vision.as_ref().map(|tower| tower.config());
+    let audio_config = instance.audio.as_ref().map(|tower| tower.config());
+
+    struct ImageBlocks {
+        tgt_sizes: Vec<[usize; 2]>,
+        grid: Option<[usize; 2]>,
+    }
+
+    let mut image_placeholders = Vec::with_capacity(media.images.len());
+    let mut image_blocks: Vec<ImageBlocks> = Vec::with_capacity(media.images.len());
+    let mut pixels: Vec<f32> = Vec::new();
+    let mut grids: Vec<[usize; 3]> = Vec::new();
+    if !media.images.is_empty() {
+        let preprocess = vision_config
+            .and_then(|config| config.minicpm_preprocess.as_ref())
+            .ok_or_else(|| {
+                media_error(
+                    "vision tower",
+                    "the config carries no MiniCPM-o image preprocessor",
+                )
+            })?;
+        for (index, raw) in media.images.iter().enumerate() {
+            let processed = process_minicpm_image(raw, preprocess)
+                .map_err(|message| media_error(format!("image {}", index + 1), message))?;
+            let expected_blocks = 1 + if syntax.slice_mode {
+                processed.counts.grid.map_or(0, |[cols, rows]| cols * rows)
+            } else {
+                0
+            };
+            if processed.grids.len() != expected_blocks
+                || processed.tgt_sizes.len() != expected_blocks
+            {
+                return Err(media_error(
+                    format!("image {}", index + 1),
+                    format!(
+                        "preprocessed {} block(s) and {} target size(s) for {expected_blocks} placeholder block(s)",
+                        processed.grids.len(),
+                        processed.tgt_sizes.len()
+                    ),
+                ));
+            }
+            pixels.extend_from_slice(&processed.pixels);
+            grids.extend_from_slice(&processed.grids);
+            image_placeholders.push(minicpmo_image_placeholder(index, &processed.counts, syntax));
+            image_blocks.push(ImageBlocks {
+                tgt_sizes: processed.tgt_sizes,
+                grid: processed.counts.grid,
+            });
+        }
+    }
+    let vision_rows = if !grids.is_empty() {
+        let tower = instance
+            .vision
+            .as_ref()
+            .ok_or_else(|| media_error("vision tower", "the tower is not loaded"))?;
+        let rows = tower
+            .encode(&pixels, &grids)
+            .map_err(|error| media_error("vision tower", error.to_string()))?;
+        if rows.len() != grids.len() {
+            return Err(media_error(
+                "vision tower",
+                format!(
+                    "projected {} block(s) for {} block(s) requested",
+                    rows.len(),
+                    grids.len()
+                ),
+            ));
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+
+    let mut audio_placeholders = Vec::with_capacity(media.audio.len());
+    let mut audio_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(media.audio.len());
+    if !media.audio.is_empty() {
+        let config = audio_config
+            .ok_or_else(|| media_error("audio tower", "no audio tower configuration"))?;
+        let whisper = config.whisper.as_ref().ok_or_else(|| {
+            media_error(
+                "audio tower",
+                "the config carries no Whisper feature extractor",
+            )
+        })?;
+        let extractor = WhisperFeatureExtractor::new(whisper.clone())
+            .map_err(|message| media_error("audio front end", message))?;
+        let pool_step = config.audio_pool_step.max(1);
+        let mut mels: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut clip_chunks: Vec<std::ops::Range<usize>> = Vec::with_capacity(media.audio.len());
+        let mut clip_tokens: Vec<usize> = Vec::with_capacity(media.audio.len());
+        for (index, wav) in media.audio.iter().enumerate() {
+            let (samples, sample_rate) = decode_wav(wav).map_err(|error| {
+                media_error(format!("audio clip {}", index + 1), error.to_string())
+            })?;
+            if sample_rate != whisper.sampling_rate {
+                return Err(media_error(
+                    format!("audio clip {}", index + 1),
+                    format!(
+                        "sampled at {sample_rate} Hz, the front end expects {} Hz",
+                        whisper.sampling_rate
+                    ),
+                ));
+            }
+            let tokens = whisper_pooled_tokens(
+                whisper_feature_frames(samples.len(), whisper.hop_length),
+                pool_step,
+            );
+            let chunk_start = mels.len();
+            for chunk in samples.chunks(whisper.n_samples) {
+                let mel = extractor
+                    .log_mel(chunk)
+                    .map_err(|message| media_error(format!("audio clip {}", index + 1), message))?;
+                mels.push(mel);
+            }
+            let chunk_end = mels.len();
+            clip_chunks.push(chunk_start..chunk_end);
+            clip_tokens.push(tokens);
+            audio_placeholders.push(minicpmo_audio_placeholder(tokens));
+        }
+        let encoded = if mels.is_empty() {
+            Vec::new()
+        } else {
+            let tower = instance
+                .audio
+                .as_ref()
+                .ok_or_else(|| media_error("audio tower", "the tower is not loaded"))?;
+            let rows = tower
+                .encode(&mels)
+                .map_err(|error| media_error("audio tower", error.to_string()))?;
+            if rows.len() != mels.len() {
+                return Err(media_error(
+                    "audio tower",
+                    format!(
+                        "projected {} chunk(s) for {} chunk(s) requested",
+                        rows.len(),
+                        mels.len()
+                    ),
+                ));
+            }
+            rows
+        };
+        for (index, chunk_range) in clip_chunks.iter().enumerate() {
+            let mut rows: Vec<Vec<f32>> = Vec::new();
+            for chunk_index in chunk_range.clone() {
+                rows.extend(encoded[chunk_index].iter().cloned());
+            }
+            if rows.len() != clip_tokens[index] {
+                return Err(media_error(
+                    format!("audio clip {}", index + 1),
+                    format!(
+                        "projected {} row(s), the placeholder has {} token(s)",
+                        rows.len(),
+                        clip_tokens[index]
+                    ),
+                ));
+            }
+            audio_rows.push(rows);
+        }
+    }
+
+    let expanded_text =
+        expand_minicpmo_sentinels(&normalized, &image_placeholders, &audio_placeholders)?;
+    let raw_tokens =
+        encode_text(&expanded_text).map_err(|message| media_error("prompt", message))?;
+    let tokens: Vec<i32> = match syntax.listen {
+        Some(listen) => raw_tokens.into_iter().filter(|&id| id != listen).collect(),
+        None => raw_tokens,
+    };
+
+    let image_spans = scan_minicpmo_image_spans(&tokens, syntax)?;
+    if image_spans.len() != grids.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{} image token span(s) for {} preprocessed image block(s)",
+                image_spans.len(),
+                grids.len()
+            ),
+        ));
+    }
+    let audio_spans = scan_minicpmo_audio_spans(&tokens, syntax)?;
+    if audio_spans.len() != audio_rows.len() {
+        return Err(media_error(
+            "prompt",
+            format!(
+                "{} audio token span(s) for {} audio clip(s) provided",
+                audio_spans.len(),
+                audio_rows.len()
+            ),
+        ));
+    }
+
+    let mut embeds: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+    for (block_index, span) in image_spans.iter().enumerate() {
+        let rows = &vision_rows[block_index];
+        if rows.len() != span.len() {
+            return Err(media_error(
+                "image placeholder",
+                format!(
+                    "{} projected row(s) for {} image token(s)",
+                    rows.len(),
+                    span.len()
+                ),
+            ));
+        }
+        for (offset, row) in rows.iter().enumerate() {
+            embeds[span.start + offset] = Some(row.clone());
+        }
+    }
+    for (clip_index, span) in audio_spans.iter().enumerate() {
+        let rows = &audio_rows[clip_index];
+        if rows.len() != span.len() {
+            return Err(media_error(
+                "audio placeholder",
+                format!(
+                    "{} projected row(s) for {} audio token(s)",
+                    rows.len(),
+                    span.len()
+                ),
+            ));
+        }
+        for (offset, row) in rows.iter().enumerate() {
+            embeds[span.start + offset] = Some(row.clone());
+        }
+    }
+
+    let mut canvas_images = Vec::with_capacity(image_blocks.len());
+    let mut span_cursor = 0usize;
+    for blocks in &image_blocks {
+        let block_count = blocks.tgt_sizes.len();
+        if block_count == 0 {
+            return Err(media_error("image placeholder", "no image blocks"));
+        }
+        let block_spans = image_spans
+            .get(span_cursor..span_cursor + block_count)
+            .ok_or_else(|| media_error("image placeholder", "image spans ended early"))?;
+        let source_span = &block_spans[0];
+        let source_target = blocks.tgt_sizes[0];
+        let slices = block_spans[1..]
+            .iter()
+            .zip(&blocks.tgt_sizes[1..])
+            .map(|(span, target)| (span.start, span.end, (target[0], target[1])))
+            .collect();
+        canvas_images.push(CanvasImage {
+            source_start: source_span.start,
+            source_end: source_span.end,
+            target: (source_target[0], source_target[1]),
+            slices,
+            slice_grid: blocks.grid.map(|[cols, rows]| (cols, rows)),
+        });
+        span_cursor += block_count;
+    }
+
+    let (positions, rope_delta, decode_axis_delta) =
+        assign_canvas_positions(&tokens, &canvas_images, syntax, 0);
+    Ok(ExpandedPrompt {
+        tokens,
+        embeds,
+        positions_3d: Some(positions),
+        rope_delta,
+        decode_axis_delta,
+        image_spans,
+        audio_spans,
+        bidirectional_image_attn: false,
+    })
 }
 
 /// Expands one video placeholder into its per-segment blocks: a timestamp, then
@@ -680,6 +1217,14 @@ mod tests {
             video_fps: 2.0,
             uses_mrope: true,
             collapse_video_wrapper,
+            insert_layer_id: 0,
+            window_kernel_size: [1, 1],
+            merge_kernel_size: [1, 1],
+            merger_times: 1,
+            image_feature_size: 0,
+            slice_mode: false,
+            use_image_id: false,
+            minicpm_preprocess: None,
         }
     }
 
@@ -878,5 +1423,96 @@ mod tests {
         assert_eq!(pos[14], [8, 9, 9]);
         assert_eq!(pos[15], [10, 10, 10]);
         assert_eq!(pos[16], [11, 11, 11]);
+    }
+
+    fn minicpmo_syntax_for_tests(use_image_id: bool, slice_mode: bool) -> MiniCpmoSyntax {
+        MiniCpmoSyntax {
+            image: 248078,
+            image_end: 248079,
+            slice: 248088,
+            slice_end: 248089,
+            image_id_start: 248090,
+            image_id_end: 248091,
+            audio_start: 248070,
+            audio_end: 248071,
+            unk: 248077,
+            listen: Some(248102),
+            newline: Some(198),
+            use_image_id,
+            slice_mode,
+        }
+    }
+
+    #[test]
+    fn minicpmo_placeholders_match_reference_layout() {
+        let counts = ImageTokenCounts {
+            source: 2,
+            patch: 1,
+            grid: Some([2, 2]),
+        };
+        let rendered =
+            minicpmo_image_placeholder(3, &counts, &minicpmo_syntax_for_tests(true, true));
+        assert_eq!(
+            rendered,
+            "<image_id>3</image_id><image><unk><unk></image>\
+<slice><unk></slice><slice><unk></slice>\n\
+<slice><unk></slice><slice><unk></slice>"
+        );
+        assert_eq!(
+            minicpmo_image_placeholder(0, &counts, &minicpmo_syntax_for_tests(false, false)),
+            "<image><unk><unk></image>"
+        );
+        assert_eq!(
+            minicpmo_audio_placeholder(3),
+            "<|audio_start|><unk><unk><unk><|audio_end|>"
+        );
+    }
+
+    #[test]
+    fn minicpmo_sentinels_normalise_and_expand_in_prompt_order() {
+        let normalized = normalize_minicpmo_sentinels(
+            "a(<image>./</image>)b<audio>./</audio>c(<audio>./</audio>)",
+        );
+        assert_eq!(normalized.matches(MINICPMO_IMAGE_SENTINEL).count(), 1);
+        assert_eq!(normalized.matches(MINICPMO_AUDIO_SENTINEL).count(), 2);
+        let expanded = expand_minicpmo_sentinels(
+            &normalized,
+            &["IMG".to_string()],
+            &["AUD1".to_string(), "AUD2".to_string()],
+        )
+        .expect("expand sentinels");
+        assert_eq!(expanded, "aIMGbAUD1cAUD2");
+        assert!(expand_minicpmo_sentinels(&normalized, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn minicpmo_span_scans_pair_image_and_audio_delimiters() {
+        let syntax = minicpmo_syntax_for_tests(true, true);
+        let tokens = vec![
+            5,
+            syntax.image,
+            syntax.unk,
+            syntax.unk,
+            syntax.image_end,
+            syntax.slice,
+            syntax.unk,
+            syntax.slice_end,
+            syntax.audio_start,
+            syntax.unk,
+            syntax.audio_end,
+            6,
+        ];
+        assert_eq!(
+            scan_minicpmo_image_spans(&tokens, &syntax).expect("image spans"),
+            vec![2..4, 6..7]
+        );
+        assert_eq!(
+            scan_minicpmo_audio_spans(&tokens, &syntax).expect("audio spans"),
+            vec![9..10]
+        );
+        let unmatched = vec![syntax.image, syntax.unk];
+        assert!(scan_minicpmo_image_spans(&unmatched, &syntax).is_err());
+        let reversed = vec![syntax.image_end, syntax.unk, syntax.image];
+        assert!(scan_minicpmo_image_spans(&reversed, &syntax).is_err());
     }
 }

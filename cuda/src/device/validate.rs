@@ -641,6 +641,11 @@ pub(super) fn validate_vision(
             require_device_weight(&qwen.merger.linear1, "visual.merger.linear_fc1")?;
             require_device_weight(&qwen.merger.linear2, "visual.merger.linear_fc2")?;
         }
+        VisionTowerInner::MiniCpmo(_) => {
+            return Err(unsupported(
+                "MiniCPM-o vision tower is CPU-only in this build",
+            ));
+        }
     }
     Ok(())
 }

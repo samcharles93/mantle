@@ -1,4 +1,5 @@
-//! Vision towers and multimodal projectors (`lfm3_vl_vision` and `qwen3_5*`).
+//! Vision towers and multimodal projectors (`lfm3_vl_vision`, `qwen3_5*` and
+//! `minicpmv4_7_vision`).
 //!
 //! A patch payload becomes the text-embedding rows the decoder splices into the
 //! prompt. `mantle_ops::vision` decodes, resizes, normalises and patchifies an
@@ -14,13 +15,15 @@ use std::fmt;
 
 use mantle_model::arch::is_full_attention_layer_type;
 use mantle_model::{HFConfig, ProcessorConfig};
-use mantle_ops::activations::gelu_tanh_exact;
+use mantle_ops::activations::{gelu_exact, gelu_tanh_exact};
 use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, encoder_attention};
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::elementwise::add;
 use mantle_ops::norm::{layer_norm, rms_norm};
 pub use mantle_ops::vision::{BilinearPosTaps, bilinear_pos_embed_taps};
-use mantle_ops::vision::{PreprocessConfig, apply_bilinear_pos_embed_2d};
+use mantle_ops::vision::{
+    MiniCpmoPreprocessConfig, PreprocessConfig, apply_bilinear_pos_embed_2d, nearest_position_ids,
+};
 
 use crate::forward::{MatvecScratch, linear};
 use crate::loader::{
@@ -38,6 +41,7 @@ use crate::runtime::{ConvKernel, LoadedVec, Weight};
 pub enum VisionTowerKind {
     Lfm3Vl,
     Qwen35,
+    MiniCpmo,
 }
 
 impl VisionTowerKind {
@@ -48,6 +52,7 @@ impl VisionTowerKind {
             "qwen3_5" | "qwen3_5_moe" | "qwen3_5_vision" | "qwen3_5_moe_vision" => {
                 Some(Self::Qwen35)
             }
+            "minicpmv4_7_vision" => Some(Self::MiniCpmo),
             _ => None,
         }
     }
@@ -125,6 +130,24 @@ pub struct VisionConfig {
     /// Whether an outer `<vision_start><video><vision_end>` wrapper collapses
     /// into the per-segment delimiters emitted by video expansion.
     pub collapse_video_wrapper: bool,
+    /// Vision encoder layer index after which MiniCPM-o inserts its window
+    /// attention merger.
+    pub insert_layer_id: usize,
+    /// MiniCPM-o's per-window attention span, `[height, width]`.
+    pub window_kernel_size: [usize; 2],
+    /// MiniCPM-o resampler's merge span, `[height, width]`.
+    pub merge_kernel_size: [usize; 2],
+    /// Number of MiniCPM-o resampler rounds.
+    pub merger_times: usize,
+    /// Fallback visual token count per image span when slicing counts are
+    /// absent.
+    pub image_feature_size: usize,
+    /// MiniCPM-o image slicing switch.
+    pub slice_mode: bool,
+    /// MiniCPM-o local image id switch.
+    pub use_image_id: bool,
+    /// MiniCPM-o's own preprocessing geometry when the tower uses it.
+    pub minicpm_preprocess: Option<MiniCpmoPreprocessConfig>,
 }
 
 impl VisionConfig {
@@ -267,6 +290,7 @@ pub fn vision_config_from_hf_config(
     match kind {
         VisionTowerKind::Lfm3Vl => lfm3vl_vision_config(cfg, vision, processor),
         VisionTowerKind::Qwen35 => qwen35_vision_config(cfg, vision, processor),
+        VisionTowerKind::MiniCpmo => minicpmo_vision_config(cfg, vision, processor),
     }
 }
 
@@ -379,6 +403,14 @@ fn lfm3vl_vision_config(
         video_fps,
         uses_mrope: false,
         collapse_video_wrapper: false,
+        insert_layer_id: 0,
+        window_kernel_size: [1, 1],
+        merge_kernel_size: [1, 1],
+        merger_times: 1,
+        image_feature_size: 0,
+        slice_mode: false,
+        use_image_id: false,
+        minicpm_preprocess: None,
     }))
 }
 
@@ -543,6 +575,306 @@ fn qwen35_vision_config(
         video_fps,
         uses_mrope: true,
         collapse_video_wrapper: true,
+        insert_layer_id: 0,
+        window_kernel_size: [1, 1],
+        merge_kernel_size: [1, 1],
+        merger_times: 1,
+        image_feature_size: 0,
+        slice_mode: false,
+        use_image_id: false,
+        minicpm_preprocess: None,
+    }))
+}
+
+fn parse_kernel_pair(
+    values: &[i64],
+    default: [usize; 2],
+    name: &str,
+) -> Result<[usize; 2], LoadError> {
+    let pair = if values.is_empty() {
+        default
+    } else if values.len() == 2 {
+        [to_usize(values[0], name)?, to_usize(values[1], name)?]
+    } else {
+        return Err(invalid(
+            "vision_config",
+            &format!("{name} has {} entries, want 2", values.len()),
+        ));
+    };
+    if pair[0] == 0 || pair[1] == 0 {
+        return Err(invalid(
+            "vision_config",
+            &format!("{name} is {}x{}, want positive sides", pair[0], pair[1]),
+        ));
+    }
+    Ok(pair)
+}
+
+fn minicpmo_vision_config(
+    cfg: &HFConfig,
+    vision: &mantle_model::VisionHFConfig,
+    processor: Option<&ProcessorConfig>,
+) -> Result<Option<VisionConfig>, LoadError> {
+    let image = processor.and_then(|processor| processor.image_processor.as_ref());
+    if vision.hidden_size <= 0
+        || vision.intermediate_size <= 0
+        || vision.num_hidden_layers <= 0
+        || vision.num_attention_heads <= 0
+        || vision.image_size <= 0
+    {
+        return Err(invalid(
+            "vision_config",
+            "hidden_size, intermediate_size, num_hidden_layers, num_attention_heads and \
+             image_size must be positive",
+        ));
+    }
+    if cfg.hidden_size <= 0 {
+        return Err(invalid(
+            "config",
+            "text hidden_size must be positive for MiniCPM-o",
+        ));
+    }
+    let hidden_size = to_usize(vision.hidden_size, "vision hidden_size")?;
+    let intermediate_size = to_usize(vision.intermediate_size, "vision intermediate_size")?;
+    let num_heads = to_usize(vision.num_attention_heads, "vision num_attention_heads")?;
+    if !hidden_size.is_multiple_of(num_heads) {
+        return Err(invalid(
+            "vision_config",
+            &format!(
+                "hidden_size {hidden_size} is not divisible by num_attention_heads {num_heads}"
+            ),
+        ));
+    }
+    let head_dim = hidden_size / num_heads;
+    if head_dim == 0 {
+        return Err(invalid("vision_config", "head_dim must be positive"));
+    }
+
+    let mut patch_size = if vision.patch_size > 0 {
+        to_usize(vision.patch_size, "vision patch_size")?
+    } else if let Some(slice) = &cfg.slice_config
+        && slice.patch_size > 0
+    {
+        to_usize(slice.patch_size, "slice patch_size")?
+    } else {
+        14
+    };
+    if let Some(img) = image
+        && img.patch_size > 0
+    {
+        patch_size = to_usize(img.patch_size, "image patch_size")?;
+    }
+    let image_size = to_usize(vision.image_size, "vision image_size")?;
+    if !image_size.is_multiple_of(patch_size) {
+        return Err(invalid(
+            "vision_config",
+            &format!("image_size {image_size} is not divisible by patch_size {patch_size}"),
+        ));
+    }
+    let side = image_size / patch_size;
+    let num_position_embeddings = side
+        .checked_mul(side)
+        .filter(|&count| count > 0)
+        .ok_or_else(|| invalid("vision_config", "num_position_embeddings overflow"))?;
+
+    let raw_layers = if cfg.drop_vision_last_layer {
+        vision.num_hidden_layers - 1
+    } else {
+        vision.num_hidden_layers
+    };
+    if raw_layers <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "num_hidden_layers must leave at least one layer after drop_vision_last_layer",
+        ));
+    }
+    let num_layers = to_usize(raw_layers, "vision num_hidden_layers")?;
+    let norm_eps = if vision.layer_norm_eps > 0.0 {
+        vision.layer_norm_eps
+    } else if vision.norm_eps > 0.0 {
+        vision.norm_eps
+    } else {
+        1e-6
+    } as f32;
+
+    match cfg.downsample_mode.as_str() {
+        "" | "16x" => {}
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "minicpmo downsample_mode {other:?} is not supported; this build runs \"16x\" only"
+            )));
+        }
+    }
+
+    let window_kernel_size =
+        parse_kernel_pair(&vision.window_kernel_size, [2, 2], "window_kernel_size")?;
+    if window_kernel_size[0] != window_kernel_size[1] || window_kernel_size[0] != 2 {
+        return Err(invalid(
+            "vision_config",
+            &format!(
+                "window_kernel_size {}x{} is unsupported, want 2x2",
+                window_kernel_size[0], window_kernel_size[1]
+            ),
+        ));
+    }
+    let merge_kernel_size = parse_kernel_pair(&cfg.merge_kernel_size, [2, 2], "merge_kernel_size")?;
+    if merge_kernel_size[0] * merge_kernel_size[1] != 4 {
+        return Err(invalid(
+            "vision_config",
+            &format!(
+                "merge_kernel_size {}x{} must merge four tokens",
+                merge_kernel_size[0], merge_kernel_size[1]
+            ),
+        ));
+    }
+    let merger_times = to_usize(
+        if cfg.merger_times > 0 {
+            cfg.merger_times
+        } else {
+            1
+        },
+        "merger_times",
+    )?;
+    let raw_insert = if cfg.insert_layer_id > 0 {
+        cfg.insert_layer_id
+    } else if vision.insert_layer_id > 0 {
+        vision.insert_layer_id
+    } else {
+        6
+    };
+    let insert_layer_id = to_usize(raw_insert, "insert_layer_id")?;
+    if insert_layer_id >= num_layers {
+        return Err(invalid(
+            "vision_config",
+            &format!("insert_layer_id {insert_layer_id} must be below num_layers {num_layers}"),
+        ));
+    }
+
+    let slice_config = cfg.slice_config.as_ref();
+    let max_slice_nums = to_usize(
+        image
+            .map(|img| img.max_slice_nums)
+            .filter(|value| *value > 0)
+            .or_else(|| {
+                slice_config
+                    .map(|slice| slice.max_slice_nums)
+                    .filter(|value| *value > 0)
+            })
+            .unwrap_or(1),
+        "max_slice_nums",
+    )?;
+    let scale_resolution = to_usize(
+        image
+            .map(|img| img.scale_resolution)
+            .filter(|value| *value > 0)
+            .or_else(|| {
+                slice_config
+                    .map(|slice| slice.scale_resolution)
+                    .filter(|value| *value > 0)
+            })
+            .unwrap_or(448),
+        "scale_resolution",
+    )?;
+    let version = image.map(|img| img.version).unwrap_or(0.0);
+    let patch_divisor = patch_size
+        .checked_mul(4)
+        .ok_or_else(|| invalid("vision_config", "size_divisor overflow"))?;
+    let configured_divisor = match image.map(|img| img.size_divisor).filter(|value| *value > 0) {
+        Some(value) => to_usize(value, "size_divisor")?,
+        None => patch_size,
+    };
+    let size_divisor = if version >= 4.6 {
+        configured_divisor.max(patch_divisor)
+    } else {
+        configured_divisor
+    };
+    let image_feature_size = to_usize(
+        image
+            .map(|img| img.image_feature_size)
+            .filter(|value| *value > 0)
+            .or_else(|| (cfg.image_feature_size > 0).then_some(cfg.image_feature_size))
+            .unwrap_or(64),
+        "image_feature_size",
+    )?;
+    let slice_mode = image
+        .and_then(|img| img.slice_mode)
+        .unwrap_or(cfg.slice_mode);
+    let use_image_id = image
+        .and_then(|img| img.use_image_id)
+        .unwrap_or(cfg.use_image_id);
+    let image_mean = image
+        .filter(|img| img.norm_mean.len() == 3)
+        .map(|img| [img.norm_mean[0], img.norm_mean[1], img.norm_mean[2]])
+        .unwrap_or([0.5, 0.5, 0.5]);
+    let image_std = image
+        .filter(|img| img.norm_std.len() == 3)
+        .map(|img| [img.norm_std[0], img.norm_std[1], img.norm_std[2]])
+        .unwrap_or([0.5, 0.5, 0.5]);
+
+    let preprocess = PreprocessConfig {
+        in_channels: 3,
+        patch_size,
+        merge_size: 4,
+        temporal_patch: 1,
+        image_mean: image_mean.to_vec(),
+        image_std: image_std.to_vec(),
+        rescale_factor: 1.0 / 255.0,
+        min_pixels: 0,
+        max_pixels: 0,
+        video_min_pixels: 0,
+        video_max_pixels: 0,
+    };
+    let minicpm_preprocess = Some(MiniCpmoPreprocessConfig {
+        patch_size,
+        max_slice_nums,
+        scale_resolution,
+        size_divisor,
+        token_divisor: 16,
+        slice_mode,
+        image_mean,
+        image_std,
+        rescale_factor: 1.0 / 255.0,
+    });
+    let projector_hidden_size = hidden_size
+        .checked_mul(4)
+        .ok_or_else(|| invalid("vision_config", "projector_hidden_size overflow"))?;
+
+    Ok(Some(VisionConfig {
+        kind: VisionTowerKind::MiniCpmo,
+        preprocess,
+        hidden_size,
+        conv_kernel_size: 0,
+        intermediate_size,
+        num_layers,
+        num_heads,
+        num_kv_heads: num_heads,
+        head_dim,
+        num_position_embeddings,
+        layer_types: vec!["full_attention".to_string(); num_layers],
+        norm_eps,
+        rope_theta: 10_000.0,
+        downsample_factor: 4,
+        projector_hidden_size,
+        projector_layer_norm_eps: 1e-6,
+        projector_bias: true,
+        text_hidden_size: to_usize(cfg.hidden_size, "text hidden_size")?,
+        // MiniCPM-o expands images through its own structured placeholder
+        // scanner, so there is no single decoder token id to carry here.
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        vision_end_token_id: 0,
+        video_fps: 2.0,
+        uses_mrope: cfg.mrope_mode == "canvas",
+        collapse_video_wrapper: false,
+        insert_layer_id,
+        window_kernel_size,
+        merge_kernel_size,
+        merger_times,
+        image_feature_size,
+        slice_mode,
+        use_image_id,
+        minicpm_preprocess,
     }))
 }
 
@@ -633,10 +965,66 @@ pub struct Qwen35Tower {
     pub merger: Projector,
 }
 
+/// A LayerNorm with both affine parameters.
+pub struct VisionNorm {
+    pub weight: LoadedVec,
+    pub bias: LoadedVec,
+}
+
+/// A dense linear projection with a bias vector.
+pub struct VisionLinear {
+    pub weight: Weight,
+    pub bias: LoadedVec,
+}
+
+/// One MiniCPM-o SigLIP encoder block: pre-norm attention and a biased tanh-GELU
+/// MLP.
+pub struct MiniCpmoBlock {
+    pub norm1: VisionNorm,
+    pub q: VisionLinear,
+    pub k: VisionLinear,
+    pub v: VisionLinear,
+    pub o: VisionLinear,
+    pub norm2: VisionNorm,
+    pub fc1: VisionLinear,
+    pub fc2: VisionLinear,
+}
+
+/// MiniCPM-o's window-attention merger inserted partway through the encoder.
+pub struct MiniCpmoWindowMerger {
+    pub norm1: VisionNorm,
+    pub q: VisionLinear,
+    pub k: VisionLinear,
+    pub v: VisionLinear,
+    pub o: VisionLinear,
+    pub pre_norm: VisionNorm,
+    pub linear1: VisionLinear,
+    pub linear2: VisionLinear,
+}
+
+/// One MiniCPM-o resampler round: 2x2 gather, LayerNorm, MLP.
+pub struct MiniCpmoResamplerBlock {
+    pub pre_norm: VisionNorm,
+    pub linear1: VisionLinear,
+    pub linear2: VisionLinear,
+}
+
+/// Loaded MiniCPM-o vision tower, window merger and resampler weights.
+pub struct MiniCpmoTower {
+    pub patch_embed: Weight,
+    pub patch_embed_bias: LoadedVec,
+    pub pos_embed: LoadedVec,
+    pub blocks: Vec<MiniCpmoBlock>,
+    pub window_merger: MiniCpmoWindowMerger,
+    pub post_layernorm: VisionNorm,
+    pub resampler: Vec<MiniCpmoResamplerBlock>,
+}
+
 /// Architecture-specific tower weights inside [`VisionTower`].
 pub enum VisionTowerInner {
     Lfm3Vl(Lfm3VlTower),
     Qwen35(Qwen35Tower),
+    MiniCpmo(Box<MiniCpmoTower>),
 }
 
 /// The vision tower: patchifier, layer stack and projector.
@@ -684,6 +1072,7 @@ pub fn load_vision_tower(
     match cfg.kind {
         VisionTowerKind::Lfm3Vl => load_lfm3vl_tower(model, cfg, opts),
         VisionTowerKind::Qwen35 => load_qwen35_tower(model, cfg, opts),
+        VisionTowerKind::MiniCpmo => load_minicpmo_tower(model, cfg, opts),
     }
 }
 
@@ -1014,6 +1403,323 @@ fn load_qwen35_tower(
     })
 }
 
+fn load_vision_norm(model: &ModelFile, prefix: &str, dim: usize) -> Result<VisionNorm, LoadError> {
+    Ok(VisionNorm {
+        weight: load_required_vec(model, &format!("{prefix}.weight"), dim)?,
+        bias: load_required_vec(model, &format!("{prefix}.bias"), dim)?,
+    })
+}
+
+fn load_vision_linear(
+    model: &ModelFile,
+    prefix: &str,
+    rows: usize,
+    cols: usize,
+    opts: &LoadOptions,
+) -> Result<VisionLinear, LoadError> {
+    Ok(VisionLinear {
+        weight: load_required_mat(model, &format!("{prefix}.weight"), rows, cols, opts)?,
+        bias: load_required_vec(model, &format!("{prefix}.bias"), rows)?,
+    })
+}
+
+fn load_candidate_vec(
+    model: &ModelFile,
+    names: &[String],
+    want: usize,
+    what: &str,
+) -> Result<LoadedVec, LoadError> {
+    for name in names {
+        if model.tensor(name).is_some() {
+            return load_required_vec(model, name, want);
+        }
+    }
+    Err(LoadError::MissingCandidates {
+        what: what.to_string(),
+        candidates: names.to_vec(),
+    })
+}
+
+fn load_candidate_mat(
+    model: &ModelFile,
+    names: &[String],
+    rows: usize,
+    cols: usize,
+    opts: &LoadOptions,
+    what: &str,
+) -> Result<Weight, LoadError> {
+    for name in names {
+        if model.tensor(name).is_some() {
+            return load_required_mat(model, name, rows, cols, opts);
+        }
+    }
+    Err(LoadError::MissingCandidates {
+        what: what.to_string(),
+        candidates: names.to_vec(),
+    })
+}
+
+fn load_vision_norm_any(
+    model: &ModelFile,
+    prefixes: &[String],
+    dim: usize,
+    what: &str,
+) -> Result<VisionNorm, LoadError> {
+    let weight_names: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| format!("{prefix}.weight"))
+        .collect();
+    let bias_names: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| format!("{prefix}.bias"))
+        .collect();
+    Ok(VisionNorm {
+        weight: load_candidate_vec(model, &weight_names, dim, &format!("{what} weight"))?,
+        bias: load_candidate_vec(model, &bias_names, dim, &format!("{what} bias"))?,
+    })
+}
+
+fn load_vision_linear_any(
+    model: &ModelFile,
+    prefixes: &[String],
+    rows: usize,
+    cols: usize,
+    opts: &LoadOptions,
+    what: &str,
+) -> Result<VisionLinear, LoadError> {
+    let weight_names: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| format!("{prefix}.weight"))
+        .collect();
+    let bias_names: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| format!("{prefix}.bias"))
+        .collect();
+    Ok(VisionLinear {
+        weight: load_candidate_mat(
+            model,
+            &weight_names,
+            rows,
+            cols,
+            opts,
+            &format!("{what} weight"),
+        )?,
+        bias: load_candidate_vec(model, &bias_names, rows, &format!("{what} bias"))?,
+    })
+}
+
+fn vit_merger_candidates(suffix: &str) -> Vec<String> {
+    vec![
+        format!("vit_merger{suffix}"),
+        format!("vpm.vit_merger{suffix}"),
+    ]
+}
+
+fn resampler_linear_candidates(round: usize, raw: &str, canonical: &str) -> Vec<String> {
+    vec![
+        format!("resampler.mlp.{round}.{raw}"),
+        format!("resampler.mlp.{round}.{canonical}"),
+    ]
+}
+
+fn load_minicpmo_tower(
+    model: &ModelFile,
+    cfg: &VisionConfig,
+    opts: &LoadOptions,
+) -> Result<VisionTower, LoadError> {
+    let hidden = cfg.hidden_size;
+    let intermediate = cfg.intermediate_size;
+    let text_hidden = cfg.text_hidden_size;
+    let patch_dim = cfg.patch_dim();
+    let p = &cfg.preprocess;
+    let patch_shape = [hidden, p.in_channels, p.patch_size, p.patch_size];
+    let patch_embed = load_conv_as_mat(
+        model,
+        "vpm.embeddings.patch_embedding.weight",
+        &patch_shape,
+        opts,
+    )?;
+    let patch_embed_bias = load_required_vec(model, "vpm.embeddings.patch_embedding.bias", hidden)?;
+    let pos_embed = load_f32_table(
+        model,
+        "vpm.embeddings.position_embedding.weight",
+        &[cfg.num_position_embeddings, hidden],
+    )?;
+
+    let mut blocks = Vec::with_capacity(cfg.num_layers);
+    for index in 0..cfg.num_layers {
+        let prefix = format!("vpm.encoder.layers.{index}");
+        blocks.push(MiniCpmoBlock {
+            norm1: load_vision_norm(model, &format!("{prefix}.layer_norm1"), hidden)?,
+            q: load_vision_linear(
+                model,
+                &format!("{prefix}.self_attn.q_proj"),
+                hidden,
+                hidden,
+                opts,
+            )?,
+            k: load_vision_linear(
+                model,
+                &format!("{prefix}.self_attn.k_proj"),
+                hidden,
+                hidden,
+                opts,
+            )?,
+            v: load_vision_linear(
+                model,
+                &format!("{prefix}.self_attn.v_proj"),
+                hidden,
+                hidden,
+                opts,
+            )?,
+            o: load_vision_linear(
+                model,
+                &format!("{prefix}.self_attn.out_proj"),
+                hidden,
+                hidden,
+                opts,
+            )?,
+            norm2: load_vision_norm(model, &format!("{prefix}.layer_norm2"), hidden)?,
+            fc1: load_vision_linear(
+                model,
+                &format!("{prefix}.mlp.fc1"),
+                intermediate,
+                hidden,
+                opts,
+            )?,
+            fc2: load_vision_linear(
+                model,
+                &format!("{prefix}.mlp.fc2"),
+                hidden,
+                intermediate,
+                opts,
+            )?,
+        });
+    }
+
+    let window_product = cfg.window_kernel_size[0] * cfg.window_kernel_size[1];
+    let window_dim = hidden * window_product;
+    let window_intermediate = intermediate * window_product;
+    let window_merger = MiniCpmoWindowMerger {
+        norm1: load_vision_norm_any(
+            model,
+            &vit_merger_candidates(".layer_norm1"),
+            hidden,
+            "vit_merger.layer_norm1",
+        )?,
+        q: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".self_attn.q_proj"),
+            hidden,
+            hidden,
+            opts,
+            "vit_merger.self_attn.q_proj",
+        )?,
+        k: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".self_attn.k_proj"),
+            hidden,
+            hidden,
+            opts,
+            "vit_merger.self_attn.k_proj",
+        )?,
+        v: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".self_attn.v_proj"),
+            hidden,
+            hidden,
+            opts,
+            "vit_merger.self_attn.v_proj",
+        )?,
+        o: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".self_attn.out_proj"),
+            hidden,
+            hidden,
+            opts,
+            "vit_merger.self_attn.out_proj",
+        )?,
+        pre_norm: load_vision_norm_any(
+            model,
+            &vit_merger_candidates(".pre_norm"),
+            window_dim,
+            "vit_merger.pre_norm",
+        )?,
+        linear1: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".linear_1"),
+            window_intermediate,
+            window_dim,
+            opts,
+            "vit_merger.linear_1",
+        )?,
+        linear2: load_vision_linear_any(
+            model,
+            &vit_merger_candidates(".linear_2"),
+            hidden,
+            window_intermediate,
+            opts,
+            "vit_merger.linear_2",
+        )?,
+    };
+    let post_layernorm = load_vision_norm(model, "vpm.post_layernorm", hidden)?;
+
+    let merge_product = cfg.merge_kernel_size[0] * cfg.merge_kernel_size[1];
+    let merged_dim = hidden * merge_product;
+    let mut resampler = Vec::with_capacity(cfg.merger_times);
+    for round in 0..cfg.merger_times {
+        let out_dim = if round + 1 == cfg.merger_times {
+            text_hidden
+        } else {
+            hidden
+        };
+        resampler.push(MiniCpmoResamplerBlock {
+            pre_norm: load_vision_norm(
+                model,
+                &format!("resampler.mlp.{round}.pre_norm"),
+                merged_dim,
+            )?,
+            linear1: load_vision_linear_any(
+                model,
+                &resampler_linear_candidates(round, "mlp.0", "linear_1"),
+                merged_dim,
+                merged_dim,
+                opts,
+                &format!("resampler.mlp.{round}.linear_1"),
+            )?,
+            linear2: load_vision_linear_any(
+                model,
+                &resampler_linear_candidates(round, "mlp.2", "linear_2"),
+                out_dim,
+                merged_dim,
+                opts,
+                &format!("resampler.mlp.{round}.linear_2"),
+            )?,
+        });
+    }
+
+    let matvec_columns = patch_dim
+        .max(hidden)
+        .max(intermediate)
+        .max(window_dim)
+        .max(window_intermediate)
+        .max(merged_dim);
+    Ok(VisionTower {
+        cfg: cfg.clone(),
+        inner: VisionTowerInner::MiniCpmo(Box::new(MiniCpmoTower {
+            patch_embed,
+            patch_embed_bias,
+            pos_embed,
+            blocks,
+            window_merger,
+            post_layernorm,
+            resampler,
+        })),
+        inv_freq: Vec::new(),
+        matvec_columns,
+    })
+}
+
 /// The `[hidden][1][k][k]` spatial convolution taps, decoded to f32.
 ///
 /// `load_conv_kernel` reads the rank-3 short-conv layout; this one carries the
@@ -1068,14 +1774,21 @@ impl VisionTower {
     pub fn as_lfm3(&self) -> Option<&Lfm3VlTower> {
         match &self.inner {
             VisionTowerInner::Lfm3Vl(tower) => Some(tower),
-            VisionTowerInner::Qwen35(_) => None,
+            VisionTowerInner::Qwen35(_) | VisionTowerInner::MiniCpmo(_) => None,
         }
     }
 
     pub fn as_qwen35(&self) -> Option<&Qwen35Tower> {
         match &self.inner {
             VisionTowerInner::Qwen35(tower) => Some(tower),
-            VisionTowerInner::Lfm3Vl(_) => None,
+            VisionTowerInner::Lfm3Vl(_) | VisionTowerInner::MiniCpmo(_) => None,
+        }
+    }
+
+    pub fn as_minicpmo(&self) -> Option<&MiniCpmoTower> {
+        match &self.inner {
+            VisionTowerInner::MiniCpmo(tower) => Some(tower.as_ref()),
+            VisionTowerInner::Lfm3Vl(_) | VisionTowerInner::Qwen35(_) => None,
         }
     }
 
@@ -1098,6 +1811,9 @@ impl VisionTower {
             }
             VisionTowerInner::Qwen35(tower) => {
                 self.encode_qwen35(tower, pixel_values, grids, patches, group)
+            }
+            VisionTowerInner::MiniCpmo(tower) => {
+                self.encode_minicpmo(tower, pixel_values, grids, patches)
             }
         }
     }
@@ -1329,6 +2045,526 @@ impl VisionTower {
         }
 
         self.run_projector_and_split(&tower.merger, &h, patches, group, grids, &mut scratch)
+    }
+
+    fn encode_minicpmo(
+        &self,
+        tower: &MiniCpmoTower,
+        pixel_values: &[f32],
+        grids: &[[usize; 3]],
+        patches: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>, VisionError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let intermediate = cfg.intermediate_size;
+        let patch_dim = cfg.patch_dim();
+        let window_h = cfg.window_kernel_size[0];
+        let window_w = cfg.window_kernel_size[1];
+        let window_product = window_h * window_w;
+        let merge_h = cfg.merge_kernel_size[0];
+        let merge_w = cfg.merge_kernel_size[1];
+        let merge_product = merge_h * merge_w;
+        let window_dim = hidden * window_product;
+        let window_intermediate = intermediate * window_product;
+        let merged_dim = hidden * merge_product;
+        let side = perfect_square_side(cfg.num_position_embeddings).ok_or_else(|| {
+            VisionError::Shape(format!(
+                "vision: num_position_embeddings {} is not a perfect square",
+                cfg.num_position_embeddings
+            ))
+        })?;
+
+        let mut dims: Vec<[usize; 2]> = Vec::with_capacity(grids.len());
+        for grid in grids {
+            let [steps, height, width] = *grid;
+            if steps != 1 {
+                return Err(VisionError::Shape(format!(
+                    "vision: minicpmo patch grid {steps}x{height}x{width} must have one frame"
+                )));
+            }
+            if height == 0 || width == 0 || !height.is_multiple_of(4) || !width.is_multiple_of(4) {
+                return Err(VisionError::Shape(format!(
+                    "vision: minicpmo patch grid {height}x{width} needs positive sides divisible by 4"
+                )));
+            }
+            dims.push([height, width]);
+        }
+        let tgt_sizes: Vec<[usize; 2]> = dims.clone();
+        let pos_ids = nearest_position_ids(&tgt_sizes, side).map_err(VisionError::Shape)?;
+        if pos_ids.len() != patches {
+            return Err(VisionError::Shape(format!(
+                "vision: nearest_position_ids returned {} entries for {patches} patches",
+                pos_ids.len()
+            )));
+        }
+
+        let mut scratch = MatvecScratch::new(self.matvec_columns);
+        let mut h = vec![0.0f32; patches * hidden];
+        for patch in 0..patches {
+            let row = patch * hidden..(patch + 1) * hidden;
+            linear(
+                &mut h[row.clone()],
+                &tower.patch_embed,
+                &pixel_values[patch * patch_dim..(patch + 1) * patch_dim],
+                &mut scratch,
+            )?;
+            add(&mut h[row.clone()], &tower.patch_embed_bias.values);
+            let pos = pos_ids[patch];
+            if pos >= cfg.num_position_embeddings {
+                return Err(VisionError::Shape(format!(
+                    "vision: position id {pos} is outside the {}-entry table",
+                    cfg.num_position_embeddings
+                )));
+            }
+            add(
+                &mut h[row],
+                &tower.pos_embed.values[pos * hidden..(pos + 1) * hidden],
+            );
+        }
+
+        let token_capacity = patches * hidden;
+        let max_mlp = intermediate.max(window_intermediate).max(merged_dim);
+        let mut segments: Vec<usize> = dims.iter().map(|dim| dim[0] * dim[1]).collect();
+        let mut normed = vec![0.0f32; token_capacity];
+        let mut q_buf = vec![0.0f32; token_capacity];
+        let mut k_buf = vec![0.0f32; token_capacity];
+        let mut v_buf = vec![0.0f32; token_capacity];
+        let mut attended = vec![0.0f32; token_capacity];
+        let mut mlp_buf = vec![0.0f32; max_mlp];
+        let mut out_row = vec![0.0f32; hidden];
+        let mut scores: Vec<f32> = Vec::new();
+
+        for index in 0..cfg.num_layers {
+            let block = &tower.blocks[index];
+            let tokens = h.len() / hidden;
+            let token_len = tokens * hidden;
+            for token in 0..tokens {
+                let row = token * hidden..(token + 1) * hidden;
+                layer_norm(
+                    &h[row.clone()],
+                    &mut normed[row],
+                    &block.norm1.weight.values,
+                    &block.norm1.bias.values,
+                    cfg.norm_eps,
+                );
+            }
+            self.minicpmo_attention(
+                &block.q,
+                &block.k,
+                &block.v,
+                &block.o,
+                &normed[..token_len],
+                &segments,
+                &mut q_buf[..token_len],
+                &mut k_buf[..token_len],
+                &mut v_buf[..token_len],
+                &mut attended[..token_len],
+                &mut scores,
+                &mut scratch,
+            )?;
+            add(&mut h, &attended[..token_len]);
+
+            for token in 0..tokens {
+                let row = token * hidden..(token + 1) * hidden;
+                layer_norm(
+                    &h[row.clone()],
+                    &mut normed[row],
+                    &block.norm2.weight.values,
+                    &block.norm2.bias.values,
+                    cfg.norm_eps,
+                );
+            }
+            for token in 0..tokens {
+                let row = token * hidden..(token + 1) * hidden;
+                linear(
+                    &mut mlp_buf[..intermediate],
+                    &block.fc1.weight,
+                    &normed[row.clone()],
+                    &mut scratch,
+                )?;
+                add(&mut mlp_buf[..intermediate], &block.fc1.bias.values);
+                for value in &mut mlp_buf[..intermediate] {
+                    *value = gelu_tanh_exact(*value);
+                }
+                linear(
+                    &mut out_row,
+                    &block.fc2.weight,
+                    &mlp_buf[..intermediate],
+                    &mut scratch,
+                )?;
+                add(&mut out_row, &block.fc2.bias.values);
+                add(&mut h[row], &out_row);
+            }
+
+            if index == cfg.insert_layer_id {
+                let merger = &tower.window_merger;
+                let tokens = h.len() / hidden;
+                let token_len = tokens * hidden;
+                for token in 0..tokens {
+                    let row = token * hidden..(token + 1) * hidden;
+                    layer_norm(
+                        &h[row.clone()],
+                        &mut normed[row],
+                        &merger.norm1.weight.values,
+                        &merger.norm1.bias.values,
+                        cfg.norm_eps,
+                    );
+                }
+                let mut window_index = Vec::with_capacity(tokens);
+                let mut token_offset = 0usize;
+                for dim in &dims {
+                    let (height, width) = (dim[0], dim[1]);
+                    for window_y in 0..height / window_h {
+                        for window_x in 0..width / window_w {
+                            for dy in 0..window_h {
+                                for dx in 0..window_w {
+                                    window_index.push(
+                                        token_offset
+                                            + (window_y * window_h + dy) * width
+                                            + window_x * window_w
+                                            + dx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    token_offset += height * width;
+                }
+                if token_offset != tokens {
+                    return Err(VisionError::Shape(format!(
+                        "vision: minicpmo window index covers {token_offset} tokens, sequence has {tokens}"
+                    )));
+                }
+                if !tokens.is_multiple_of(window_product) {
+                    return Err(VisionError::Shape(format!(
+                        "vision: {tokens} tokens do not divide into {window_product}-token windows"
+                    )));
+                }
+                let windows = tokens / window_product;
+                let mut x_perm = vec![0.0f32; token_len];
+                let mut residual_perm = vec![0.0f32; token_len];
+                for (dst_token, &src_token) in window_index.iter().enumerate() {
+                    let dst = dst_token * hidden..(dst_token + 1) * hidden;
+                    let src = src_token * hidden..(src_token + 1) * hidden;
+                    x_perm[dst.clone()].copy_from_slice(&normed[src.clone()]);
+                    residual_perm[dst].copy_from_slice(&h[src]);
+                }
+                let window_segments = vec![window_product; windows];
+                self.minicpmo_attention(
+                    &merger.q,
+                    &merger.k,
+                    &merger.v,
+                    &merger.o,
+                    &x_perm,
+                    &window_segments,
+                    &mut q_buf[..token_len],
+                    &mut k_buf[..token_len],
+                    &mut v_buf[..token_len],
+                    &mut attended[..token_len],
+                    &mut scores,
+                    &mut scratch,
+                )?;
+
+                let mut flat = vec![0.0f32; windows * window_dim];
+                let mut residual_mean = vec![0.0f32; windows * hidden];
+                for window in 0..windows {
+                    for slot in 0..window_product {
+                        let token = window * window_product + slot;
+                        let dst = window * window_dim + slot * hidden;
+                        let src = token * hidden..(token + 1) * hidden;
+                        for d in 0..hidden {
+                            let value = residual_perm[src.start + d] + attended[src.start + d];
+                            flat[dst + d] = value;
+                            residual_mean[window * hidden + d] += value;
+                        }
+                    }
+                    let mean = 1.0 / window_product as f32;
+                    for d in 0..hidden {
+                        residual_mean[window * hidden + d] *= mean;
+                    }
+                }
+                let mut normed_flat = vec![0.0f32; windows * window_dim];
+                for window in 0..windows {
+                    let row = window * window_dim..(window + 1) * window_dim;
+                    layer_norm(
+                        &flat[row.clone()],
+                        &mut normed_flat[row],
+                        &merger.pre_norm.weight.values,
+                        &merger.pre_norm.bias.values,
+                        cfg.norm_eps,
+                    );
+                }
+                let mut merged = vec![0.0f32; windows * hidden];
+                for window in 0..windows {
+                    let row = window * window_dim..(window + 1) * window_dim;
+                    linear(
+                        &mut mlp_buf[..window_intermediate],
+                        &merger.linear1.weight,
+                        &normed_flat[row],
+                        &mut scratch,
+                    )?;
+                    add(
+                        &mut mlp_buf[..window_intermediate],
+                        &merger.linear1.bias.values,
+                    );
+                    for value in &mut mlp_buf[..window_intermediate] {
+                        *value = gelu_tanh_exact(*value);
+                    }
+                    linear(
+                        &mut out_row,
+                        &merger.linear2.weight,
+                        &mlp_buf[..window_intermediate],
+                        &mut scratch,
+                    )?;
+                    add(&mut out_row, &merger.linear2.bias.values);
+                    let residual = window * hidden..(window + 1) * hidden;
+                    add(&mut out_row, &residual_mean[residual.clone()]);
+                    merged[residual].copy_from_slice(&out_row);
+                }
+                h = merged;
+                for dim in &mut dims {
+                    dim[0] /= window_h;
+                    dim[1] /= window_w;
+                }
+                segments = dims.iter().map(|dim| dim[0] * dim[1]).collect();
+            }
+        }
+
+        let tokens = h.len() / hidden;
+        let token_len = tokens * hidden;
+        for token in 0..tokens {
+            let row = token * hidden..(token + 1) * hidden;
+            layer_norm(
+                &h[row.clone()],
+                &mut normed[row],
+                &tower.post_layernorm.weight.values,
+                &tower.post_layernorm.bias.values,
+                cfg.norm_eps,
+            );
+        }
+        let mut current = normed[..token_len].to_vec();
+        let mut cur_dims = dims;
+        let mut cur_dim = hidden;
+        for (round, block) in tower.resampler.iter().enumerate() {
+            if cur_dim != hidden {
+                return Err(VisionError::Shape(format!(
+                    "vision: minicpmo resampler round {round} expects {hidden} channels, sequence has {cur_dim}"
+                )));
+            }
+            let out_dim = if round + 1 == tower.resampler.len() {
+                cfg.text_hidden_size
+            } else {
+                hidden
+            };
+            let mut merged_rows = 0usize;
+            for dim in &cur_dims {
+                if !dim[0].is_multiple_of(merge_h) || !dim[1].is_multiple_of(merge_w) {
+                    return Err(VisionError::Shape(format!(
+                        "vision: patch grid {}x{} is not divisible by merge kernel {merge_h}x{merge_w}",
+                        dim[0], dim[1]
+                    )));
+                }
+                merged_rows += (dim[0] / merge_h) * (dim[1] / merge_w);
+            }
+            let mut gathered = vec![0.0f32; merged_rows * merged_dim];
+            let mut dst_row = 0usize;
+            let mut start_token = 0usize;
+            for dim in &cur_dims {
+                let (height, width) = (dim[0], dim[1]);
+                let merged_h = height / merge_h;
+                let merged_w = width / merge_w;
+                for block_y in 0..merged_h {
+                    for block_x in 0..merged_w {
+                        let dst = &mut gathered[dst_row * merged_dim..(dst_row + 1) * merged_dim];
+                        let mut slot = 0usize;
+                        for my in 0..merge_h {
+                            for mx in 0..merge_w {
+                                let y = block_y * merge_h + my;
+                                let x = block_x * merge_w + mx;
+                                let token = start_token + y * width + x;
+                                let src = &current[token * cur_dim..(token + 1) * cur_dim];
+                                dst[slot..slot + cur_dim].copy_from_slice(src);
+                                slot += cur_dim;
+                            }
+                        }
+                        dst_row += 1;
+                    }
+                }
+                start_token += height * width;
+            }
+            if start_token != current.len() / cur_dim {
+                return Err(VisionError::Shape(format!(
+                    "vision: resampler gathered {start_token} tokens, sequence has {}",
+                    current.len() / cur_dim
+                )));
+            }
+            let mut out = vec![0.0f32; merged_rows * out_dim];
+            let mut normed_row = vec![0.0f32; merged_dim];
+            for row in 0..merged_rows {
+                let src = &gathered[row * merged_dim..(row + 1) * merged_dim];
+                // The reference's resampler LayerNorm uses nn.LayerNorm's 1e-6
+                // default regardless of the vision encoder's eps.
+                layer_norm(
+                    src,
+                    &mut normed_row,
+                    &block.pre_norm.weight.values,
+                    &block.pre_norm.bias.values,
+                    1e-6,
+                );
+                linear(
+                    &mut mlp_buf[..merged_dim],
+                    &block.linear1.weight,
+                    &normed_row,
+                    &mut scratch,
+                )?;
+                add(&mut mlp_buf[..merged_dim], &block.linear1.bias.values);
+                for value in &mut mlp_buf[..merged_dim] {
+                    *value = gelu_exact(*value);
+                }
+                let dst = &mut out[row * out_dim..(row + 1) * out_dim];
+                linear(
+                    dst,
+                    &block.linear2.weight,
+                    &mlp_buf[..merged_dim],
+                    &mut scratch,
+                )?;
+                add(dst, &block.linear2.bias.values);
+            }
+            cur_dims = cur_dims
+                .iter()
+                .map(|dim| [dim[0] / merge_h, dim[1] / merge_w])
+                .collect();
+            cur_dim = out_dim;
+            current = out;
+        }
+
+        let out_dim = cur_dim;
+        let mut images = Vec::with_capacity(cur_dims.len());
+        let mut offset = 0usize;
+        for dim in &cur_dims {
+            let count = dim[0] * dim[1];
+            let mut rows = Vec::with_capacity(count);
+            for _ in 0..count {
+                let start = offset * out_dim;
+                rows.push(current[start..start + out_dim].to_vec());
+                offset += 1;
+            }
+            images.push(rows);
+        }
+        if offset * out_dim != current.len() {
+            return Err(VisionError::Shape(format!(
+                "vision: minicpmo produced {} rows for {} projected tokens",
+                offset,
+                current.len() / out_dim
+            )));
+        }
+        Ok(images)
+    }
+
+    /// MiniCPM-o's bidirectional attention over the given per-block or
+    /// per-window segments. Every projection is biased and there is no RoPE or
+    /// causal mask.
+    #[allow(clippy::too_many_arguments)]
+    fn minicpmo_attention(
+        &self,
+        q_proj: &VisionLinear,
+        k_proj: &VisionLinear,
+        v_proj: &VisionLinear,
+        out_proj: &VisionLinear,
+        x: &[f32],
+        segments: &[usize],
+        q_buf: &mut [f32],
+        k_buf: &mut [f32],
+        v_buf: &mut [f32],
+        attended: &mut [f32],
+        scores: &mut Vec<f32>,
+        scratch: &mut MatvecScratch,
+    ) -> Result<(), VisionError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let tokens = x.len() / hidden;
+        if tokens * hidden != x.len()
+            || q_buf.len() < x.len()
+            || k_buf.len() < x.len()
+            || v_buf.len() < x.len()
+            || attended.len() < x.len()
+        {
+            return Err(VisionError::Shape(
+                "vision: minicpmo attention buffers do not match the token count".to_string(),
+            ));
+        }
+        let covered: usize = segments.iter().sum();
+        if covered != tokens {
+            return Err(VisionError::Shape(format!(
+                "vision: minicpmo attention segments cover {covered} tokens, sequence has {tokens}"
+            )));
+        }
+        for token in 0..tokens {
+            let row = token * hidden..(token + 1) * hidden;
+            linear(
+                &mut q_buf[row.clone()],
+                &q_proj.weight,
+                &x[row.clone()],
+                scratch,
+            )?;
+            add(&mut q_buf[row.clone()], &q_proj.bias.values);
+            linear(
+                &mut k_buf[row.clone()],
+                &k_proj.weight,
+                &x[row.clone()],
+                scratch,
+            )?;
+            add(&mut k_buf[row.clone()], &k_proj.bias.values);
+            linear(
+                &mut v_buf[row.clone()],
+                &v_proj.weight,
+                &x[row.clone()],
+                scratch,
+            )?;
+            add(&mut v_buf[row.clone()], &v_proj.bias.values);
+        }
+        let max_segment = segments.iter().copied().max().unwrap_or(0);
+        if scores.len() < max_segment {
+            scores.resize(max_segment, 0.0);
+        }
+        let geometry = EncoderAttentionGeometry {
+            heads: cfg.num_heads,
+            kv_heads: cfg.num_heads,
+            head_dim: cfg.head_dim,
+            scaling: 1.0 / (cfg.head_dim as f32).sqrt(),
+        };
+        let mut start = 0usize;
+        for &segment in segments {
+            if segment == 0 {
+                continue;
+            }
+            let rows = start * hidden..(start + segment) * hidden;
+            encoder_attention(
+                &mut attended[rows.clone()],
+                EncoderAttentionInputs {
+                    query: &q_buf[rows.clone()],
+                    keys: &k_buf[rows.clone()],
+                    values: &v_buf[rows],
+                },
+                &mut scores[..segment],
+                geometry,
+            )
+            .map_err(VisionError::Shape)?;
+            start += segment;
+        }
+        let mut projected = vec![0.0f32; hidden];
+        for token in 0..tokens {
+            let row = token * hidden..(token + 1) * hidden;
+            linear(
+                &mut projected,
+                &out_proj.weight,
+                &attended[row.clone()],
+                scratch,
+            )?;
+            add(&mut projected, &out_proj.bias.values);
+            attended[row].copy_from_slice(&projected);
+        }
+        Ok(())
     }
 
     fn run_projector_and_split(
@@ -2039,5 +3275,78 @@ mod tests {
         assert_eq!(at(7), (1, 3));
         assert_eq!(at(8), (2, 0), "block row 1 starts the third patch row");
         assert_eq!(at(15), (3, 3));
+    }
+
+    #[test]
+    fn minicpmo_config_resolves_the_vision_geometry_and_refuses_4x_downsampling() {
+        let json = r#"{
+            "model_type": "minicpmo",
+            "text_model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "drop_vision_last_layer": false,
+            "slice_mode": true,
+            "use_image_id": true,
+            "insert_layer_id": 6,
+            "downsample_mode": "16x",
+            "mrope_mode": "canvas",
+            "slice_config": {
+                "patch_size": 14,
+                "max_slice_nums": 9,
+                "scale_resolution": 448
+            },
+            "vision_config": {
+                "model_type": "minicpmv4_7_vision",
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "num_channels": 3,
+                "patch_size": 14,
+                "image_size": 980,
+                "layer_norm_eps": 1e-6,
+                "insert_layer_id": 6,
+                "window_kernel_size": [2, 2]
+            }
+        }"#;
+        let config = config_from(json)
+            .expect("build minicpmo config")
+            .expect("vision tower");
+        assert_eq!(config.kind, VisionTowerKind::MiniCpmo);
+        assert_eq!(config.num_layers, 27);
+        assert_eq!(config.num_heads, 16);
+        assert_eq!(config.num_kv_heads, 16);
+        assert_eq!(config.head_dim, 72);
+        assert_eq!(config.num_position_embeddings, 4900);
+        assert_eq!(config.norm_eps, 1e-6);
+        assert_eq!(config.downsample_factor, 4);
+        assert_eq!(config.preprocess.patch_size, 14);
+        assert_eq!(config.preprocess.merge_size, 4);
+        assert_eq!(config.preprocess.temporal_patch, 1);
+        assert_eq!(config.preprocess.image_mean, vec![0.5; 3]);
+        assert_eq!(config.projector_hidden_size, 1152 * 4);
+        assert_eq!(config.text_hidden_size, 2048);
+        assert_eq!(config.insert_layer_id, 6);
+        assert_eq!(config.window_kernel_size, [2, 2]);
+        assert_eq!(config.merge_kernel_size, [2, 2]);
+        assert_eq!(config.merger_times, 1);
+        assert_eq!(config.image_feature_size, 64);
+        assert!(config.slice_mode && config.use_image_id);
+        assert!(config.uses_mrope);
+        assert!(!config.collapse_video_wrapper);
+        assert_eq!(config.image_token_id, 0);
+        assert_eq!(config.video_token_id, 0);
+        let preprocess = config.minicpm_preprocess.expect("minicpmo preprocessor");
+        assert_eq!(preprocess.patch_size, 14);
+        assert_eq!(preprocess.max_slice_nums, 9);
+        assert_eq!(preprocess.scale_resolution, 448);
+        assert_eq!(preprocess.token_divisor, 16);
+        assert!(preprocess.slice_mode);
+
+        let unsupported = json.replace("\"16x\"", "\"4x\"");
+        let error = config_from(&unsupported).expect_err("4x is unsupported");
+        assert!(
+            error.to_string().contains("downsample_mode"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -278,8 +278,48 @@ pub struct VisionHFConfig {
     pub spatial_merge_size: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub temporal_patch_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub window_kernel_size: Vec<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub insert_layer_id: i64,
     #[serde(default)]
     pub rope_parameters: Option<RopeParams>,
+}
+
+/// MiniCPM-o's slicing half of a multimodal config (`slice_config`).
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct SliceHFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub patch_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_slice_nums: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub scale_resolution: i64,
+}
+
+/// MiniCPM-o's Whisper encoder half of a multimodal config (`audio_config`).
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct WhisperAudioHFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub model_type: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d_model: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub encoder_attention_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub encoder_ffn_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub encoder_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_hidden_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_source_positions: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_mel_bins: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub activation_function: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub scale_embedding: bool,
 }
 
 /// Audio tower half of an `lfm3_omni` config (`audio_encoder_config`).
@@ -701,6 +741,38 @@ pub struct HFConfig {
     #[serde(default, deserialize_with = "null_or")]
     pub projector_bias: bool,
 
+    // MiniCPM-o multimodal wrapper fields. The published checkpoint carries
+    // these at the top level; the reference defaults omitted fields and are
+    // applied by `finish_minicpmo_config`.
+    #[serde(default)]
+    pub slice_config: Option<SliceHFConfig>,
+    #[serde(default = "default_true", deserialize_with = "null_or")]
+    pub slice_mode: bool,
+    #[serde(default = "default_true", deserialize_with = "null_or")]
+    pub use_image_id: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_feature_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub insert_layer_id: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub downsample_mode: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub merge_kernel_size: Vec<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub merger_times: i64,
+    #[serde(default = "default_true", deserialize_with = "null_or")]
+    pub drop_vision_last_layer: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mrope_mode: String,
+    #[serde(default)]
+    pub audio_config: Option<WhisperAudioHFConfig>,
+    #[serde(default = "default_audio_pool_step", deserialize_with = "null_or")]
+    pub audio_pool_step: i64,
+    #[serde(default = "default_audio_chunk_length", deserialize_with = "null_or")]
+    pub audio_chunk_length: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub stream_input: bool,
+
     #[serde(default)]
     pub audio_encoder_config: Option<AudioEncoderHFConfig>,
     #[serde(default, deserialize_with = "null_or")]
@@ -1112,6 +1184,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_pool_step() -> i64 {
+    5
+}
+
+fn default_audio_chunk_length() -> f64 {
+    1.0
+}
+
 /// Parses a `config.json` blob, applying config merging, RoPE profile
 /// synthesis, and field defaulting.
 pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
@@ -1144,6 +1224,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     finish_inkling_config(&mut cfg)?;
     finish_qwen4_config(&mut cfg)?;
     finish_qwen35_moe_config(&mut cfg)?;
+    finish_minicpmo_config(&mut cfg);
     finish_zaya_config(&mut cfg)?;
     crate::mamba::finish_config(&mut cfg, &root)?;
     crate::dory2::finish_dory2_config(&mut cfg, &root)?;
@@ -1324,6 +1405,51 @@ fn finish_qwen35_moe_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
             .collect();
     }
     Ok(())
+}
+
+/// Applies the `MiniCPMOConfig` defaults omitted from the published
+/// `config.json` and fills the absent `slice_config` block.
+fn finish_minicpmo_config(cfg: &mut HFConfig) {
+    if !is_minicpmo_config(cfg) {
+        return;
+    }
+    if cfg.insert_layer_id == 0 {
+        cfg.insert_layer_id = 6;
+    }
+    if cfg.downsample_mode.is_empty() {
+        cfg.downsample_mode = "16x".to_string();
+    }
+    if cfg.merge_kernel_size.is_empty() {
+        cfg.merge_kernel_size = vec![2, 2];
+    }
+    if cfg.merger_times == 0 {
+        cfg.merger_times = 1;
+    }
+    if cfg.audio_pool_step == 0 {
+        cfg.audio_pool_step = 5;
+    }
+    if cfg.audio_chunk_length == 0.0 {
+        cfg.audio_chunk_length = 1.0;
+    }
+    if cfg.image_feature_size == 0 {
+        cfg.image_feature_size = 64;
+    }
+    if cfg.mrope_mode.is_empty() {
+        cfg.mrope_mode = "disabled".to_string();
+    }
+    if cfg.slice_config.is_none() {
+        let patch_size = cfg
+            .vision_config
+            .as_ref()
+            .map(|vision| vision.patch_size)
+            .filter(|size| *size > 0)
+            .unwrap_or(14);
+        cfg.slice_config = Some(SliceHFConfig {
+            patch_size,
+            max_slice_nums: 1,
+            scale_resolution: 448,
+        });
+    }
 }
 
 /// True when the config names a ZAYA architecture (`model_type: "zaya"` or

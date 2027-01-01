@@ -164,6 +164,9 @@ fn map_vision_weights<M, V>(
                 merger: map_projector_weights(&qwen.merger, &mut matrix, &mut vector)?,
             }))
         }
+        VisionTowerInner::MiniCpmo(_) => Err(unsupported(
+            "MiniCPM-o vision tower is CPU-only in this build",
+        )),
     }
 }
 

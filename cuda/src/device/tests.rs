@@ -4900,6 +4900,14 @@ fn synthetic_vision_fixture(
 
     let cfg = VisionConfig {
         kind: VisionTowerKind::Lfm3Vl,
+        insert_layer_id: 0,
+        window_kernel_size: [2, 2],
+        merge_kernel_size: [2, 2],
+        merger_times: 1,
+        image_feature_size: 64,
+        slice_mode: true,
+        use_image_id: true,
+        minicpm_preprocess: None,
         preprocess: PreprocessConfig {
             in_channels,
             patch_size,
@@ -5498,6 +5506,14 @@ fn qwen35_synthetic_head_dim_72_cuda_matches_cpu() {
 
     let cfg = VisionConfig {
         kind: VisionTowerKind::Qwen35,
+        insert_layer_id: 0,
+        window_kernel_size: [2, 2],
+        merge_kernel_size: [2, 2],
+        merger_times: 1,
+        image_feature_size: 64,
+        slice_mode: true,
+        use_image_id: true,
+        minicpm_preprocess: None,
         hidden_size: hidden,
         intermediate_size: intermediate,
         num_layers: 1,
@@ -5688,6 +5704,14 @@ fn qwen35_bf16_vision_tower_cuda_matches_cpu() {
 
     let cfg = VisionConfig {
         kind: VisionTowerKind::Qwen35,
+        insert_layer_id: 0,
+        window_kernel_size: [2, 2],
+        merge_kernel_size: [2, 2],
+        merger_times: 1,
+        image_feature_size: 64,
+        slice_mode: true,
+        use_image_id: true,
+        minicpm_preprocess: None,
         hidden_size: hidden,
         intermediate_size: intermediate,
         num_layers: depth,

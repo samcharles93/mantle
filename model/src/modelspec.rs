@@ -742,6 +742,37 @@ pub fn minicpmo_spec() -> ArchSpec {
     spec
 }
 
+/// Token names of the MiniCPM-o multimodal prompt syntax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MiniCpmoTokenNames {
+    pub image: &'static str,
+    pub image_end: &'static str,
+    pub slice: &'static str,
+    pub slice_end: &'static str,
+    pub image_id_start: &'static str,
+    pub image_id_end: &'static str,
+    pub audio_start: &'static str,
+    pub audio_end: &'static str,
+    pub unk: &'static str,
+    pub listen: &'static str,
+}
+
+/// The special token names around MiniCPM-o image, slice and audio spans.
+pub fn minicpmo_token_names() -> MiniCpmoTokenNames {
+    MiniCpmoTokenNames {
+        image: "<image>",
+        image_end: "</image>",
+        slice: "<slice>",
+        slice_end: "</slice>",
+        image_id_start: "<image_id>",
+        image_id_end: "</image_id>",
+        audio_start: "<|audio_start|>",
+        audio_end: "<|audio_end|>",
+        unk: "<unk>",
+        listen: "<|listen|>",
+    }
+}
+
 /// Qwen4 hybrid (`qwen4_moe`): Qwen3.5's DeltaNet and gated attention with
 /// parallel residual streams in place of the layer norms, a softmax-routed MoE
 /// with stacked halves-ordered experts and a gated shared expert on every

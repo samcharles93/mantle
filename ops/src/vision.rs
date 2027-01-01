@@ -367,7 +367,7 @@ fn decode_image_rgb(raw: &[u8]) -> Result<RgbImage, String> {
     }
 }
 
-fn decode_png(raw: &[u8]) -> Result<RgbImage, String> {
+fn read_png_samples(raw: &[u8]) -> Result<(Vec<u16>, usize, usize, usize), String> {
     let mut decoder = png::Decoder::new(Cursor::new(raw));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder
@@ -384,6 +384,11 @@ fn decode_png(raw: &[u8]) -> Result<RgbImage, String> {
         info.color_type,
         info.bit_depth,
     )?;
+    Ok((samples, channels, height, width))
+}
+
+fn decode_png(raw: &[u8]) -> Result<RgbImage, String> {
+    let (samples, channels, height, width) = read_png_samples(raw)?;
     Ok(compose_rgb8(&samples, channels, height, width))
 }
 
@@ -417,7 +422,7 @@ fn expand_png_samples(
     Ok((samples, channels))
 }
 
-fn decode_jpeg(raw: &[u8]) -> Result<RgbImage, String> {
+fn read_jpeg_samples(raw: &[u8]) -> Result<(Vec<u16>, usize, usize, usize), String> {
     let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(raw));
     let decoded = decoder
         .decode()
@@ -427,18 +432,35 @@ fn decode_jpeg(raw: &[u8]) -> Result<RgbImage, String> {
         .ok_or_else(|| "vision: decode image: no JPEG header".to_string())?;
     let width = info.width as usize;
     let height = info.height as usize;
-    match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => {
-            let samples: Vec<u16> = decoded.iter().map(|&v| u16::from(v) * 0x101).collect();
-            Ok(compose_rgb8(&samples, 1, height, width))
+    let channels = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        other => {
+            return Err(format!(
+                "vision: decode image: unsupported JPEG pixel format {other:?}"
+            ));
         }
-        jpeg_decoder::PixelFormat::RGB24 => {
-            let samples: Vec<u16> = decoded.iter().map(|&v| u16::from(v) * 0x101).collect();
-            Ok(compose_rgb8(&samples, 3, height, width))
-        }
-        other => Err(format!(
-            "vision: decode image: unsupported JPEG pixel format {other:?}"
-        )),
+    };
+    let samples: Vec<u16> = decoded.iter().map(|&v| u16::from(v) * 0x101).collect();
+    Ok((samples, channels, height, width))
+}
+
+fn decode_jpeg(raw: &[u8]) -> Result<RgbImage, String> {
+    let (samples, channels, height, width) = read_jpeg_samples(raw)?;
+    Ok(compose_rgb8(&samples, channels, height, width))
+}
+
+/// Decodes PNG or JPEG bytes to channel-first RGB8 with alpha dropped the way
+/// PIL's `Image.convert("RGB")` does, rather than composited over white.
+fn decode_image_rgb_pil(raw: &[u8]) -> Result<RgbImage, String> {
+    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        let (samples, channels, height, width) = read_png_samples(raw)?;
+        Ok(compose_rgb8_drop_alpha(&samples, channels, height, width))
+    } else if raw.starts_with(&[0xff, 0xd8]) {
+        let (samples, channels, height, width) = read_jpeg_samples(raw)?;
+        Ok(compose_rgb8_drop_alpha(&samples, channels, height, width))
+    } else {
+        Err("vision: decode image: not PNG or JPEG".to_string())
     }
 }
 
@@ -454,7 +476,19 @@ fn composite_over_white(channel: u16, alpha: u16) -> u8 {
     (value * 255.0).round() as u8
 }
 
-fn compose_rgb8(samples: &[u16], channels: usize, height: usize, width: usize) -> RgbImage {
+/// PIL's `Image.convert("RGB")` drops alpha without compositing, scaling
+/// 16-bit samples to their full range.
+fn drop_alpha_rgb8(channel: u16) -> u8 {
+    ((u32::from(channel) * 255 + 32_767) / 65_535) as u8
+}
+
+fn compose_rgb8_mode(
+    samples: &[u16],
+    channels: usize,
+    height: usize,
+    width: usize,
+    over_white: bool,
+) -> RgbImage {
     let plane = height * width;
     let mut pixels = vec![0u8; 3 * plane];
     for index in 0..plane {
@@ -470,15 +504,34 @@ fn compose_rgb8(samples: &[u16], channels: usize, height: usize, width: usize) -
                 samples[at + 3],
             ),
         };
-        pixels[index] = composite_over_white(r, a);
-        pixels[plane + index] = composite_over_white(g, a);
-        pixels[2 * plane + index] = composite_over_white(b, a);
+        if over_white {
+            pixels[index] = composite_over_white(r, a);
+            pixels[plane + index] = composite_over_white(g, a);
+            pixels[2 * plane + index] = composite_over_white(b, a);
+        } else {
+            pixels[index] = drop_alpha_rgb8(r);
+            pixels[plane + index] = drop_alpha_rgb8(g);
+            pixels[2 * plane + index] = drop_alpha_rgb8(b);
+        }
     }
     RgbImage {
         pixels,
         height,
         width,
     }
+}
+
+fn compose_rgb8(samples: &[u16], channels: usize, height: usize, width: usize) -> RgbImage {
+    compose_rgb8_mode(samples, channels, height, width, true)
+}
+
+fn compose_rgb8_drop_alpha(
+    samples: &[u16],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> RgbImage {
+    compose_rgb8_mode(samples, channels, height, width, false)
 }
 
 /// HF's `smart_resize`: round both dimensions to a multiple of `factor`, then
@@ -882,6 +935,617 @@ pub fn process_video_frames(
         }
     }
     Ok((out, [segments, gh, gw]))
+}
+
+/// MiniCPM-o image preprocessing parameters (`MiniCPMVImageProcessor`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiniCpmoPreprocessConfig {
+    pub patch_size: usize,
+    pub max_slice_nums: usize,
+    pub scale_resolution: usize,
+    pub size_divisor: usize,
+    pub token_divisor: usize,
+    pub slice_mode: bool,
+    pub image_mean: [f64; 3],
+    pub image_std: [f64; 3],
+    pub rescale_factor: f64,
+}
+
+/// Visual token accounting for one MiniCPM-o image placeholder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageTokenCounts {
+    pub source: usize,
+    pub patch: usize,
+    pub grid: Option<[usize; 2]>,
+}
+
+/// Raster-order patch payload and per-block geometry for one MiniCPM-o image.
+#[derive(Clone, Debug)]
+pub struct MiniCpmoImage {
+    pub pixels: Vec<f32>,
+    pub grids: Vec<[usize; 3]>,
+    pub tgt_sizes: Vec<[usize; 2]>,
+    pub counts: ImageTokenCounts,
+}
+
+const PIL_PRECISION_BITS: u32 = 22;
+
+fn validate_minicpm_config(cfg: &MiniCpmoPreprocessConfig) -> Result<(), String> {
+    if cfg.patch_size == 0 {
+        return Err("vision: minicpm: patch_size must be positive".to_string());
+    }
+    if cfg.scale_resolution == 0 {
+        return Err("vision: minicpm: scale_resolution must be positive".to_string());
+    }
+    if cfg.size_divisor == 0 {
+        return Err("vision: minicpm: size_divisor must be positive".to_string());
+    }
+    if cfg.token_divisor == 0 {
+        return Err("vision: minicpm: token_divisor must be positive".to_string());
+    }
+    Ok(())
+}
+
+/// Pillow's bicubic kernel (`a = -0.5`), written in Pillow's Horner order so
+/// the rounded coefficients match bit for bit.
+fn pil_bicubic(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 {
+        ((1.5 * x - 2.5) * x) * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Fixed-point coefficients for one Pillow resample axis.
+struct PilAxisCoeffs {
+    xmin: Vec<usize>,
+    count: Vec<usize>,
+    q: Vec<i32>,
+    ksize: usize,
+}
+
+/// Pillow's `precompute_coeffs` and `normalize_coeffs_8bpc` for BICUBIC on one
+/// axis, with 22-bit fixed-point weights.
+fn pil_precompute_coeffs(in_size: usize, out_size: usize) -> Result<PilAxisCoeffs, String> {
+    if in_size == 0 || out_size == 0 {
+        return Err(format!(
+            "vision: pil resize requires positive sizes, got {in_size}->{out_size}"
+        ));
+    }
+    let scale = in_size as f64 / out_size as f64;
+    let filterscale = scale.max(1.0);
+    let support = 2.0 * filterscale;
+    let ksize = support.ceil() as usize * 2 + 1;
+    let inv_filterscale = 1.0 / filterscale;
+    let quantise_scale = (1u64 << PIL_PRECISION_BITS) as f64;
+    let mut xmin = Vec::with_capacity(out_size);
+    let mut count = Vec::with_capacity(out_size);
+    let mut q = vec![0i32; out_size * ksize];
+    let mut weights = vec![0.0f64; ksize];
+    for out in 0..out_size {
+        let center = (out as f64 + 0.5) * scale;
+        let start = ((center - support + 0.5) as i64).max(0) as usize;
+        let end = ((center + support + 0.5) as i64).min(in_size as i64);
+        let taps = (end - start as i64).max(0) as usize;
+        weights.fill(0.0);
+        let mut total = 0.0f64;
+        for (tap, slot) in weights.iter_mut().enumerate().take(taps) {
+            let weight = pil_bicubic((tap as f64 + start as f64 - center + 0.5) * inv_filterscale);
+            *slot = weight;
+            total += weight;
+        }
+        if total != 0.0 {
+            for weight in weights.iter_mut().take(taps) {
+                *weight /= total;
+            }
+        }
+        let row = &mut q[out * ksize..(out + 1) * ksize];
+        for (tap, slot) in row.iter_mut().enumerate().take(ksize) {
+            let weight = weights[tap];
+            let scaled = weight * quantise_scale;
+            *slot = if weight < 0.0 {
+                (-0.5 + scaled) as i32
+            } else {
+                (0.5 + scaled) as i32
+            };
+        }
+        xmin.push(start);
+        count.push(taps);
+    }
+    Ok(PilAxisCoeffs {
+        xmin,
+        count,
+        q,
+        ksize,
+    })
+}
+
+fn pil_resize_horizontal_u8(
+    pixels: &[u8],
+    height: usize,
+    width: usize,
+    out_width: usize,
+    coeffs: &PilAxisCoeffs,
+) -> Vec<u8> {
+    let mut out = vec![0u8; 3 * height * out_width];
+    let half = 1i64 << (PIL_PRECISION_BITS - 1);
+    for channel in 0..3 {
+        let src_plane = channel * height * width;
+        let dst_plane = channel * height * out_width;
+        for y in 0..height {
+            let src_row = &pixels[src_plane + y * width..][..width];
+            let dst_row = &mut out[dst_plane + y * out_width..][..out_width];
+            for (out_x, slot) in dst_row.iter_mut().enumerate() {
+                let xmin = coeffs.xmin[out_x];
+                let taps = coeffs.count[out_x];
+                let q = &coeffs.q[out_x * coeffs.ksize..(out_x + 1) * coeffs.ksize];
+                let mut acc = half;
+                for tap in 0..taps {
+                    acc += i64::from(src_row[xmin + tap]) * i64::from(q[tap]);
+                }
+                *slot = (acc >> PIL_PRECISION_BITS).clamp(0, 255) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn pil_resize_vertical_u8(
+    pixels: &[u8],
+    height: usize,
+    width: usize,
+    out_height: usize,
+    coeffs: &PilAxisCoeffs,
+) -> Vec<u8> {
+    let mut out = vec![0u8; 3 * out_height * width];
+    let half = 1i64 << (PIL_PRECISION_BITS - 1);
+    for channel in 0..3 {
+        let src_plane = channel * height * width;
+        let dst_plane = channel * out_height * width;
+        for x in 0..width {
+            for out_y in 0..out_height {
+                let ymin = coeffs.xmin[out_y];
+                let taps = coeffs.count[out_y];
+                let q = &coeffs.q[out_y * coeffs.ksize..(out_y + 1) * coeffs.ksize];
+                let mut acc = half;
+                for tap in 0..taps {
+                    acc +=
+                        i64::from(pixels[src_plane + (ymin + tap) * width + x]) * i64::from(q[tap]);
+                }
+                out[dst_plane + out_y * width + x] =
+                    (acc >> PIL_PRECISION_BITS).clamp(0, 255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Resizes channel-first RGB8 with Pillow's two-pass uint8 BICUBIC resampler:
+/// Pillow's pass order, support and 22-bit fixed-point weights, rounding back
+/// to uint8 between passes.
+fn pil_resize_rgb8(
+    pixels: &[u8],
+    height: usize,
+    width: usize,
+    new_height: usize,
+    new_width: usize,
+) -> Result<Vec<u8>, String> {
+    let expected = 3usize
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or_else(|| format!("vision: pil resize size overflow for {width}x{height}"))?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "vision: pil resize expects {expected} pixel bytes for {width}x{height}, got {}",
+            pixels.len()
+        ));
+    }
+    if new_width == width && new_height == height {
+        return Ok(pixels.to_vec());
+    }
+
+    let need_horizontal = new_width != width;
+    let need_vertical = new_height != height;
+    let height_delta = height as i64 - new_height as i64;
+    let width_delta = width as i64 - new_width as i64;
+    // Pillow shrinks the vertical pass first when height drops by more than
+    // twice the width reduction, so the horizontal pass scans fewer rows.
+    let horizontal_first = !(height_delta > 0 && height_delta > width_delta * 2);
+
+    let horizontal = if need_horizontal {
+        Some(pil_precompute_coeffs(width, new_width)?)
+    } else {
+        None
+    };
+    let vertical = if need_vertical {
+        Some(pil_precompute_coeffs(height, new_height)?)
+    } else {
+        None
+    };
+
+    let mut current = pixels.to_vec();
+    let mut current_height = height;
+    let mut current_width = width;
+    if horizontal_first {
+        if let Some(coeffs) = horizontal.as_ref() {
+            current = pil_resize_horizontal_u8(
+                &current,
+                current_height,
+                current_width,
+                new_width,
+                coeffs,
+            );
+            current_width = new_width;
+        }
+        if let Some(coeffs) = vertical.as_ref() {
+            current =
+                pil_resize_vertical_u8(&current, current_height, current_width, new_height, coeffs);
+            current_height = new_height;
+        }
+    } else {
+        if let Some(coeffs) = vertical.as_ref() {
+            current =
+                pil_resize_vertical_u8(&current, current_height, current_width, new_height, coeffs);
+            current_height = new_height;
+        }
+        if let Some(coeffs) = horizontal.as_ref() {
+            current = pil_resize_horizontal_u8(
+                &current,
+                current_height,
+                current_width,
+                new_width,
+                coeffs,
+            );
+            current_width = new_width;
+        }
+    }
+    let _ = (current_height, current_width);
+    Ok(current)
+}
+
+/// Pillow-compatible `ensure_divide`: round half-to-even to a divisor with a
+/// floor of one divisor.
+fn ensure_divide_pil(length: f64, divisor: usize) -> Result<usize, String> {
+    if divisor == 0 {
+        return Err("vision: minicpm: divisor must be positive".to_string());
+    }
+    let rounded = (length / divisor as f64).round_ties_even() as i64;
+    let scaled = rounded * divisor as i64;
+    Ok(scaled.max(divisor as i64) as usize)
+}
+
+fn find_best_resize_pil(
+    width: f64,
+    height: f64,
+    cfg: &MiniCpmoPreprocessConfig,
+    allow_upscale: bool,
+) -> Result<(usize, usize), String> {
+    if width <= 0.0 || height <= 0.0 {
+        return Err(format!(
+            "vision: minicpm: resize requires positive dimensions, got {width}x{height}"
+        ));
+    }
+    let (mut width_out, mut height_out) = (width, height);
+    let limit = (cfg.scale_resolution as f64) * (cfg.scale_resolution as f64);
+    if width_out * height_out > limit || allow_upscale {
+        let ratio = width_out / height_out;
+        height_out = (cfg.scale_resolution as f64 / ratio.sqrt()).trunc();
+        width_out = (height_out * ratio).trunc();
+    }
+    let best_width = ensure_divide_pil(width_out, cfg.size_divisor)?;
+    let best_height = ensure_divide_pil(height_out, cfg.size_divisor)?;
+    Ok((best_width, best_height))
+}
+
+fn get_refine_size_pil(
+    width: usize,
+    height: usize,
+    grid: [usize; 2],
+    cfg: &MiniCpmoPreprocessConfig,
+) -> Result<(usize, usize, usize, usize), String> {
+    let [grid_x, grid_y] = grid;
+    if grid_x == 0 || grid_y == 0 {
+        return Err(format!(
+            "vision: minicpm: invalid slice grid [{grid_x}, {grid_y}]"
+        ));
+    }
+    let refine_width = ensure_divide_pil(width as f64, grid_x)?;
+    let refine_height = ensure_divide_pil(height as f64, grid_y)?;
+    let grid_width = refine_width as f64 / grid_x as f64;
+    let grid_height = refine_height as f64 / grid_y as f64;
+    let (best_width, best_height) = find_best_resize_pil(grid_width, grid_height, cfg, true)?;
+    let refine_width = best_width
+        .checked_mul(grid_x)
+        .ok_or_else(|| "vision: minicpm: refine width overflow".to_string())?;
+    let refine_height = best_height
+        .checked_mul(grid_y)
+        .ok_or_else(|| "vision: minicpm: refine height overflow".to_string())?;
+    Ok((refine_width, refine_height, best_width, best_height))
+}
+
+fn sliced_grid_pil(
+    width: usize,
+    height: usize,
+    cfg: &MiniCpmoPreprocessConfig,
+) -> Result<Option<[usize; 2]>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "vision: minicpm: image must have positive dimensions, got {width}x{height}"
+        ));
+    }
+    let log_ratio = (width as f64 / height as f64).ln();
+    let ratio = (width as f64 * height as f64)
+        / ((cfg.scale_resolution as f64) * (cfg.scale_resolution as f64));
+    let multiple = (ratio.ceil() as usize).min(cfg.max_slice_nums);
+    if multiple <= 1 {
+        return Ok(None);
+    }
+    let mut candidate_split_nums = Vec::new();
+    for delta in [-1i64, 0, 1] {
+        let candidate = multiple as i64 + delta;
+        if candidate == 1 || candidate > cfg.max_slice_nums as i64 {
+            continue;
+        }
+        candidate_split_nums.push(candidate as usize);
+    }
+    let mut candidate_grids = Vec::new();
+    for split_nums in candidate_split_nums {
+        for m in 1..=split_nums {
+            if split_nums % m == 0 {
+                candidate_grids.push([m, split_nums / m]);
+            }
+        }
+    }
+    let mut best_grid = [1usize, 1usize];
+    let mut min_error = f64::INFINITY;
+    for grid in candidate_grids {
+        let error = (log_ratio - (grid[0] as f64 / grid[1] as f64).ln()).abs();
+        if error < min_error {
+            best_grid = grid;
+            min_error = error;
+        }
+    }
+    Ok(Some(best_grid))
+}
+
+fn crop_rgb_block(src: &RgbImage, x0: usize, y0: usize, width: usize, height: usize) -> RgbImage {
+    let mut pixels = vec![0u8; 3 * width * height];
+    for channel in 0..3 {
+        for y in 0..height {
+            let src_start = channel * src.height * src.width + (y0 + y) * src.width + x0;
+            let dst_start = channel * height * width + y * width;
+            pixels[dst_start..dst_start + width]
+                .copy_from_slice(&src.pixels[src_start..src_start + width]);
+        }
+    }
+    RgbImage {
+        pixels,
+        height,
+        width,
+    }
+}
+
+fn resize_rgb_block(image: &RgbImage, width: usize, height: usize) -> Result<RgbImage, String> {
+    let pixels = pil_resize_rgb8(&image.pixels, image.height, image.width, height, width)?;
+    Ok(RgbImage {
+        pixels,
+        height,
+        width,
+    })
+}
+
+fn slice_minicpm_blocks(
+    image: &RgbImage,
+    cfg: &MiniCpmoPreprocessConfig,
+) -> Result<(Vec<RgbImage>, ImageTokenCounts), String> {
+    let patch_tokens = cfg
+        .patch_size
+        .checked_mul(cfg.patch_size)
+        .and_then(|patch_area| patch_area.checked_mul(cfg.token_divisor))
+        .ok_or_else(|| "vision: minicpm: token count overflow".to_string())?;
+
+    if !cfg.slice_mode {
+        let tokens = image
+            .width
+            .checked_mul(image.height)
+            .ok_or_else(|| "vision: minicpm: image size overflow".to_string())?
+            / patch_tokens;
+        return Ok((
+            vec![RgbImage {
+                pixels: image.pixels.clone(),
+                height: image.height,
+                width: image.width,
+            }],
+            ImageTokenCounts {
+                source: tokens,
+                patch: 0,
+                grid: None,
+            },
+        ));
+    }
+
+    let grid = sliced_grid_pil(image.width, image.height, cfg)?;
+    let mut blocks = Vec::new();
+    let counts = if let Some(grid) = grid {
+        let [grid_x, grid_y] = grid;
+        let (source_width, source_height) =
+            find_best_resize_pil(image.width as f64, image.height as f64, cfg, false)?;
+        let source = resize_rgb_block(image, source_width, source_height)?;
+        let (refine_width, refine_height, patch_width, patch_height) =
+            get_refine_size_pil(image.width, image.height, grid, cfg)?;
+        let refine = resize_rgb_block(image, refine_width, refine_height)?;
+        let slice_count = grid_x
+            .checked_mul(grid_y)
+            .ok_or_else(|| "vision: minicpm: slice count overflow".to_string())?;
+        blocks.reserve(1 + slice_count);
+        blocks.push(source);
+        for row in 0..grid_y {
+            for col in 0..grid_x {
+                blocks.push(crop_rgb_block(
+                    &refine,
+                    col * patch_width,
+                    row * patch_height,
+                    patch_width,
+                    patch_height,
+                ));
+            }
+        }
+        let source_tokens = source_width
+            .checked_mul(source_height)
+            .ok_or_else(|| "vision: minicpm: source token overflow".to_string())?
+            / patch_tokens;
+        let patch_tokens_per_slice = patch_width
+            .checked_mul(patch_height)
+            .ok_or_else(|| "vision: minicpm: patch token overflow".to_string())?
+            / patch_tokens;
+        ImageTokenCounts {
+            source: source_tokens,
+            patch: patch_tokens_per_slice,
+            grid: Some(grid),
+        }
+    } else {
+        let (source_width, source_height) =
+            find_best_resize_pil(image.width as f64, image.height as f64, cfg, true)?;
+        let source = resize_rgb_block(image, source_width, source_height)?;
+        let source_tokens = source_width
+            .checked_mul(source_height)
+            .ok_or_else(|| "vision: minicpm: source token overflow".to_string())?
+            / patch_tokens;
+        blocks.push(source);
+        ImageTokenCounts {
+            source: source_tokens,
+            patch: 0,
+            grid: None,
+        }
+    };
+    Ok((blocks, counts))
+}
+
+fn patchify_raster_rgb8(
+    pixels: &[u8],
+    height: usize,
+    width: usize,
+    cfg: &MiniCpmoPreprocessConfig,
+    out: &mut Vec<f32>,
+) -> Result<[usize; 2], String> {
+    let patch = cfg.patch_size;
+    let required = patch
+        .checked_mul(4)
+        .ok_or_else(|| "vision: minicpm: patch size overflow".to_string())?;
+    if !height.is_multiple_of(required) || !width.is_multiple_of(required) {
+        return Err(format!(
+            "vision: minicpm: image {width}x{height} must be divisible by {required}"
+        ));
+    }
+    if pixels.len() != 3 * height * width {
+        return Err(format!(
+            "vision: minicpm: patchify expects {} pixel bytes, got {}",
+            3 * height * width,
+            pixels.len()
+        ));
+    }
+    let grid_h = height / patch;
+    let grid_w = width / patch;
+    let patch_dim = 3 * patch * patch;
+    let additional = grid_h
+        .checked_mul(grid_w)
+        .and_then(|patches| patches.checked_mul(patch_dim))
+        .ok_or_else(|| "vision: minicpm: patch payload overflow".to_string())?;
+    out.reserve(additional);
+    let mean = cfg.image_mean.map(|value| value as f32);
+    let std = cfg.image_std.map(|value| value as f32);
+    // The reference rescales with float32 `rgb / 255`; dividing by the
+    // reciprocal keeps that rounding for rescale_factor = 1/255.
+    let rescale_divisor = (1.0 / cfg.rescale_factor) as f32;
+    for patch_y in 0..grid_h {
+        for patch_x in 0..grid_w {
+            for channel in 0..3 {
+                let plane = channel * height * width;
+                for py in 0..patch {
+                    let row = plane + (patch_y * patch + py) * width + patch_x * patch;
+                    for px in 0..patch {
+                        let rescaled = pixels[row + px] as f32 / rescale_divisor;
+                        let value = (rescaled - mean[channel]) / std[channel];
+                        out.push(value);
+                    }
+                }
+            }
+        }
+    }
+    Ok([grid_h, grid_w])
+}
+
+/// Preprocesses one encoded image with MiniCPM-o's slicing, Pillow bicubic
+/// resize, per-block normalisation and raster patchification.
+pub fn process_minicpm_image(
+    raw: &[u8],
+    cfg: &MiniCpmoPreprocessConfig,
+) -> Result<MiniCpmoImage, String> {
+    validate_minicpm_config(cfg)?;
+    let image = decode_image_rgb_pil(raw)?;
+    let (blocks, counts) = slice_minicpm_blocks(&image, cfg)?;
+    let mut pixels = Vec::new();
+    let mut grids = Vec::with_capacity(blocks.len());
+    let mut tgt_sizes = Vec::with_capacity(blocks.len());
+    for block in &blocks {
+        let [grid_h, grid_w] =
+            patchify_raster_rgb8(&block.pixels, block.height, block.width, cfg, &mut pixels)?;
+        grids.push([1, grid_h, grid_w]);
+        tgt_sizes.push([grid_h, grid_w]);
+    }
+    Ok(MiniCpmoImage {
+        pixels,
+        grids,
+        tgt_sizes,
+        counts,
+    })
+}
+
+/// Nearest-neighbour 2-D position ids for MiniCPM-o's learned position table.
+///
+/// Mirrors float32 `torch.bucketize(torch.arange(h) / h, torch.arange(1 / side, 1, 1 / side), right=True)`,
+/// flattened row-major per block and concatenated across blocks.
+pub fn nearest_position_ids(tgt_sizes: &[[usize; 2]], side: usize) -> Result<Vec<usize>, String> {
+    if side == 0 {
+        return Err("vision: nearest_position_ids requires side > 0".to_string());
+    }
+    let boundaries: Vec<f32> = (1..side)
+        .map(|index| (index as f64 / side as f64) as f32)
+        .collect();
+    let mut total = 0usize;
+    for (block, &[height, width]) in tgt_sizes.iter().enumerate() {
+        if height == 0 || width == 0 {
+            return Err(format!(
+                "vision: nearest_position_ids block {block} has zero dimension [{height}, {width}]"
+            ));
+        }
+        let patches = height
+            .checked_mul(width)
+            .ok_or_else(|| format!("vision: nearest_position_ids overflow for block {block}"))?;
+        total = total
+            .checked_add(patches)
+            .ok_or_else(|| "vision: nearest_position_ids overflow".to_string())?;
+    }
+    let mut ids = Vec::with_capacity(total);
+    for &[height, width] in tgt_sizes {
+        let cols: Vec<usize> = (0..width)
+            .map(|x| {
+                let coord = x as f32 / width as f32;
+                boundaries.partition_point(|&boundary| boundary <= coord)
+            })
+            .collect();
+        for y in 0..height {
+            let coord = y as f32 / height as f32;
+            let row = boundaries.partition_point(|&boundary| boundary <= coord);
+            for &col in &cols {
+                ids.push(row * side + col);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -1723,5 +2387,335 @@ mod tests {
             land
         );
         assert!(compute_resized_dims(0, 100, ResizeMode::SmartResize, &config).is_err());
+    }
+
+    fn minicpm_small_config() -> MiniCpmoPreprocessConfig {
+        MiniCpmoPreprocessConfig {
+            patch_size: 2,
+            max_slice_nums: 9,
+            scale_resolution: 8,
+            size_divisor: 8,
+            token_divisor: 16,
+            slice_mode: true,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            rescale_factor: 1.0 / 255.0,
+        }
+    }
+
+    fn minicpm_real_config() -> MiniCpmoPreprocessConfig {
+        MiniCpmoPreprocessConfig {
+            patch_size: 14,
+            max_slice_nums: 9,
+            scale_resolution: 448,
+            size_divisor: 56,
+            token_divisor: 16,
+            slice_mode: true,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            rescale_factor: 1.0 / 255.0,
+        }
+    }
+
+    #[test]
+    fn minicpm_slice_geometry_matches_reference() {
+        let small = minicpm_small_config();
+        let real = minicpm_real_config();
+
+        // Python round is half-to-even; 0.5 rounds down, 1.5 and 2.5 round to 2.
+        assert_eq!(ensure_divide_pil(4.0, 8).unwrap(), 8);
+        assert_eq!(ensure_divide_pil(12.0, 8).unwrap(), 16);
+        assert_eq!(ensure_divide_pil(20.0, 8).unwrap(), 16);
+        assert_eq!(
+            find_best_resize_pil(24.0, 8.0, &small, true).unwrap(),
+            (16, 8)
+        );
+        assert_eq!(
+            find_best_resize_pil(8.0, 8.0, &small, false).unwrap(),
+            (8, 8)
+        );
+
+        assert_eq!(sliced_grid_pil(448, 448, &real).unwrap(), None);
+        assert_eq!(sliced_grid_pil(896, 448, &real).unwrap(), Some([2, 1]));
+        assert_eq!(sliced_grid_pil(448, 896, &real).unwrap(), Some([1, 2]));
+        // Square aspect with only split counts 1..3 available: [1, 2] and [2, 1]
+        // tie on error, and strict `<` keeps the earlier [1, 2].
+        assert_eq!(sliced_grid_pil(500, 500, &real).unwrap(), Some([1, 2]));
+        assert_eq!(sliced_grid_pil(1000, 1000, &real).unwrap(), Some([2, 2]));
+        assert_eq!(sliced_grid_pil(640, 480, &real).unwrap(), Some([2, 1]));
+        assert_eq!(sliced_grid_pil(2000, 1500, &real).unwrap(), Some([3, 3]));
+        assert_eq!(sliced_grid_pil(400, 300, &real).unwrap(), None);
+        assert_eq!(sliced_grid_pil(16, 8, &small).unwrap(), Some([2, 1]));
+        assert_eq!(sliced_grid_pil(24, 8, &small).unwrap(), Some([3, 1]));
+        assert_eq!(sliced_grid_pil(8, 8, &small).unwrap(), None);
+
+        assert_eq!(
+            find_best_resize_pil(100.0, 70.0, &real, true).unwrap(),
+            (560, 392)
+        );
+        assert_eq!(
+            find_best_resize_pil(100.0, 70.0, &real, false).unwrap(),
+            (112, 56)
+        );
+        assert_eq!(
+            find_best_resize_pil(1000.0, 1000.0, &real, true).unwrap(),
+            (448, 448)
+        );
+        assert_eq!(
+            find_best_resize_pil(2000.0, 1500.0, &real, false).unwrap(),
+            (504, 392)
+        );
+        assert_eq!(
+            get_refine_size_pil(1000, 800, [2, 2], &real).unwrap(),
+            (1008, 784, 504, 392)
+        );
+        assert_eq!(
+            get_refine_size_pil(500, 500, [1, 2], &real).unwrap(),
+            (616, 672, 616, 336)
+        );
+    }
+
+    #[test]
+    fn pil_bicubic_resize_matches_pillow_bytes() {
+        // 3x2 RGB (channel-first) resized by Pillow 13.0.0 BICUBIC.
+        let input = vec![
+            10u8, 40, 70, 100, 130, 160, 20, 50, 80, 110, 140, 170, 30, 60, 90, 120, 150, 180,
+        ];
+        assert_eq!(
+            pil_resize_rgb8(&input, 2, 3, 3, 5).unwrap(),
+            vec![
+                2, 13, 34, 55, 66, 53, 64, 85, 106, 117, 104, 115, 136, 157, 168, 12, 23, 44, 65,
+                76, 63, 74, 95, 116, 127, 114, 125, 146, 167, 178, 22, 33, 54, 75, 86, 73, 84, 105,
+                126, 137, 124, 135, 156, 177, 188,
+            ]
+        );
+        assert_eq!(
+            pil_resize_rgb8(&input, 2, 3, 1, 2).unwrap(),
+            vec![64, 106, 74, 116, 84, 126]
+        );
+
+        // 4x6 RGB pattern exercising both Pillow pass orders:
+        // height 6 -> 1 shrinks more than twice as much as width 4 -> 3, so
+        // the vertical pass runs first; 4x6 -> 1x4 and 4x6 -> 5x4 cover the
+        // horizontal-first and mixed up/downscale branches.
+        let mut pattern = vec![0u8; 3 * 6 * 4];
+        for y in 0..6usize {
+            for x in 0..4usize {
+                for channel in 0..3usize {
+                    let index = (y * 4 + x) * 3 + channel;
+                    pattern[channel * 24 + y * 4 + x] = ((index * 37 + 11) % 256) as u8;
+                }
+            }
+        }
+        assert_eq!(
+            pil_resize_rgb8(&pattern, 6, 4, 1, 3).unwrap(),
+            vec![138, 137, 108, 128, 130, 137, 109, 148, 123]
+        );
+        assert_eq!(
+            pil_resize_rgb8(&pattern, 6, 4, 4, 1).unwrap(),
+            vec![116, 144, 130, 120, 108, 141, 140, 135, 125, 126, 150, 108]
+        );
+        assert_eq!(
+            pil_resize_rgb8(&pattern, 6, 4, 4, 5).unwrap(),
+            vec![
+                80, 78, 162, 178, 49, 149, 174, 140, 111, 144, 127, 160, 130, 100, 133, 222, 93,
+                120, 146, 17, 116, 135, 111, 82, 93, 204, 88, 93, 167, 180, 65, 152, 160, 139, 170,
+                153, 104, 164, 183, 54, 48, 144, 153, 122, 141, 141, 97, 153, 169, 52, 124, 201,
+                143, 93, 187, 16, 101, 154, 140, 98,
+            ]
+        );
+        assert!(pil_resize_rgb8(&input, 2, 3, 3, 3).is_ok(), "identity copy");
+        assert!(
+            pil_resize_rgb8(&input[..17], 2, 3, 3, 5).is_err(),
+            "ragged buffer"
+        );
+    }
+
+    #[test]
+    fn minicpm_image_drops_alpha_and_patchifies_raster_channel_first() {
+        let mut cfg = minicpm_small_config();
+        cfg.image_mean = [0.0; 3];
+        cfg.image_std = [1.0; 3];
+        cfg.rescale_factor = 1.0;
+        let mut pixels = Vec::new();
+        for y in 0..8usize {
+            for x in 0..8usize {
+                pixels.push([
+                    (y * 16 + x) as u8,
+                    (x * 16 + y) as u8,
+                    (200 - (x + y)) as u8,
+                    0,
+                ]);
+            }
+        }
+        let raw = rgba_png(&pixels, 8, 8);
+        let over_white = decode_image_rgb(&raw).expect("decode over white");
+        assert_eq!(
+            over_white.pixels[0], 255,
+            "existing decode still composites alpha over white"
+        );
+
+        let image = process_minicpm_image(&raw, &cfg).expect("process");
+        assert_eq!(
+            image.counts,
+            ImageTokenCounts {
+                source: 1,
+                patch: 0,
+                grid: None,
+            }
+        );
+        assert_eq!(image.grids, vec![[1, 4, 4]]);
+        assert_eq!(image.tgt_sizes, vec![[4, 4]]);
+        let mut want = Vec::new();
+        for patch_y in 0..4usize {
+            for patch_x in 0..4usize {
+                for channel in 0..3usize {
+                    for py in 0..2usize {
+                        for px in 0..2usize {
+                            let x = patch_x * 2 + px;
+                            let y = patch_y * 2 + py;
+                            let value = match channel {
+                                0 => y * 16 + x,
+                                1 => x * 16 + y,
+                                _ => 200 - (x + y),
+                            };
+                            want.push(value as f32);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(image.pixels, want);
+    }
+
+    #[test]
+    fn minicpm_normalisation_matches_reference_float32() {
+        let cfg = minicpm_small_config();
+        let mut pixels = vec![[0u8, 0, 0, 255]; 8 * 8];
+        pixels[0] = [0, 255, 128, 255];
+        pixels[1] = [64, 0, 255, 255];
+        pixels[8] = [255, 64, 0, 255];
+        pixels[9] = [128, 128, 64, 255];
+        let image = process_minicpm_image(&rgba_png(&pixels, 8, 8), &cfg).expect("process");
+        let bits: Vec<u32> = image.pixels[..12]
+            .iter()
+            .map(|value| value.to_bits())
+            .collect();
+        // Reference float32 arithmetic: (sample / 255 - 0.5) / 0.5.
+        assert_eq!(
+            bits,
+            vec![
+                0xbf800000, 0xbefefefe, 0x3f800000, 0x3b808100, 0x3f800000, 0xbf800000, 0xbefefefe,
+                0x3b808100, 0x3b808100, 0x3f800000, 0xbf800000, 0xbefefefe,
+            ]
+        );
+    }
+
+    #[test]
+    fn minicpm_slice_blocks_are_source_then_row_major_patches() {
+        let mut cfg = minicpm_small_config();
+        cfg.image_mean = [0.0; 3];
+        cfg.image_std = [1.0; 3];
+        cfg.rescale_factor = 1.0;
+        let mut pixels = Vec::new();
+        for y in 0..8usize {
+            for x in 0..16usize {
+                pixels.push([(x * 16) as u8, (y * 16) as u8, 128, 255]);
+            }
+        }
+        let image = process_minicpm_image(&rgba_png(&pixels, 16, 8), &cfg).expect("process");
+        assert_eq!(
+            image.counts,
+            ImageTokenCounts {
+                source: 1,
+                patch: 1,
+                grid: Some([2, 1]),
+            }
+        );
+        assert_eq!(image.grids, vec![[1, 4, 4]; 3]);
+        assert_eq!(image.tgt_sizes, vec![[4, 4]; 3]);
+        let block_floats = 16 * 3 * 2 * 2;
+        assert_eq!(image.pixels.len(), 3 * block_floats);
+        let left = &image.pixels[block_floats..2 * block_floats];
+        let right = &image.pixels[2 * block_floats..3 * block_floats];
+        assert_eq!(left[0], 0.0, "left slice starts at x=0");
+        assert_eq!(left[15 * 12 + 3], 112.0, "left slice ends at x=7");
+        assert_eq!(right[0], 128.0, "right slice starts at x=8");
+        assert_eq!(right[15 * 12 + 3], 240.0, "right slice ends at x=15");
+    }
+
+    #[test]
+    fn minicpm_slice_mode_false_keeps_the_original_image() {
+        let mut cfg = minicpm_small_config();
+        cfg.slice_mode = false;
+        cfg.scale_resolution = 16;
+        cfg.image_mean = [0.0; 3];
+        cfg.image_std = [1.0; 3];
+        cfg.rescale_factor = 1.0;
+        let mut pixels = Vec::new();
+        for y in 0..8usize {
+            for x in 0..8usize {
+                pixels.push([(x * 8 + y) as u8, 0, 0, 255]);
+            }
+        }
+        let image = process_minicpm_image(&rgba_png(&pixels, 8, 8), &cfg).expect("process");
+        assert_eq!(
+            image.counts,
+            ImageTokenCounts {
+                source: 1,
+                patch: 0,
+                grid: None,
+            }
+        );
+        assert_eq!(image.grids, vec![[1, 4, 4]], "no resize and no slices");
+        assert_eq!(image.tgt_sizes, vec![[4, 4]]);
+        assert_eq!(image.pixels[0], 0.0);
+        assert_eq!(image.pixels[15 * 12 + 3], 63.0);
+    }
+
+    #[test]
+    fn minicpm_position_ids_errors_and_bounds() {
+        assert_eq!(
+            nearest_position_ids(&[[4, 4]], 4).unwrap(),
+            (0usize..16).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            nearest_position_ids(&[[4, 4], [4, 4]], 4).unwrap(),
+            [
+                0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+                8, 9, 10, 11, 12, 13, 14, 15,
+            ]
+            .to_vec()
+        );
+        // Matches torch.bucketize on side=70, including the exact 0.5 boundary.
+        assert_eq!(
+            nearest_position_ids(&[[8, 4]], 70).unwrap(),
+            vec![
+                0, 17, 35, 52, 560, 577, 595, 612, 1190, 1207, 1225, 1242, 1820, 1837, 1855, 1872,
+                2450, 2467, 2485, 2502, 3010, 3027, 3045, 3062, 3640, 3657, 3675, 3692, 4270, 4287,
+                4305, 4322,
+            ]
+        );
+        assert!(nearest_position_ids(&[[4, 4]], 0).is_err());
+        assert!(nearest_position_ids(&[[0, 4]], 70).is_err());
+
+        let mut cfg = minicpm_small_config();
+        cfg.slice_mode = false;
+        let tiny = rgba_png(&[[0, 0, 0, 255]; 16], 4, 4);
+        let error = process_minicpm_image(&tiny, &cfg).expect_err("4x4 is not patch*4 tiled");
+        assert!(error.contains("divisible by 8"), "{error}");
+        assert!(process_minicpm_image(b"not an image", &cfg).is_err());
+
+        cfg.patch_size = 0;
+        assert!(process_minicpm_image(&tiny, &cfg).is_err());
+        let mut bogus = minicpm_small_config();
+        bogus.scale_resolution = 0;
+        assert!(process_minicpm_image(&tiny, &bogus).is_err());
+        bogus.scale_resolution = 8;
+        bogus.size_divisor = 0;
+        assert!(process_minicpm_image(&tiny, &bogus).is_err());
+        bogus.size_divisor = 8;
+        bogus.token_divisor = 0;
+        assert!(process_minicpm_image(&tiny, &bogus).is_err());
     }
 }

@@ -29,6 +29,8 @@ pub struct ProcessorConfig {
     pub video_processor: Option<VideoProcessorConfig>,
     #[serde(default)]
     pub feature_extractor: Option<ProcessorFeatureExtractor>,
+    #[serde(default)]
+    pub audio_processor: Option<ProcessorFeatureExtractor>,
 }
 
 /// The `feature_extractor` block, the log-mel front end's parameters.
@@ -61,6 +63,18 @@ pub struct ProcessorFeatureExtractor {
     pub encoder_stride: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub padding_value: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub chunk_length: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_samples: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub nb_max_frames: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub dynamic_log_norm: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub dynamic_range_db: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub log_floor_db: f64,
 }
 
 /// A processor `size` block: the pixel bounds `smart_resize` scales into or
@@ -105,6 +119,24 @@ pub struct ImageProcessorConfig {
     pub resample: Option<i64>,
     #[serde(default)]
     pub size: Option<ProcessorSize>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_slice_nums: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub scale_resolution: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_feature_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub size_divisor: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub version: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub slice_mode: Option<bool>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub use_image_id: Option<bool>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub norm_mean: Vec<f64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub norm_std: Vec<f64>,
 }
 
 /// The `video_processor` block. Per-frame resizing uses `size`; `fps` is the
@@ -142,9 +174,40 @@ pub fn load_processor_config_bytes(raw: &[u8]) -> Result<Option<ProcessorConfig>
             || flat.do_normalize.is_some()
             || flat.max_soft_tokens > 0
             || flat.pooling_kernel_size > 0
-            || flat.resample.is_some();
+            || flat.resample.is_some()
+            || flat.max_slice_nums > 0
+            || flat.scale_resolution > 0
+            || flat.image_feature_size > 0
+            || flat.size_divisor > 0
+            || flat.version != 0.0
+            || flat.slice_mode.is_some()
+            || flat.use_image_id.is_some()
+            || !flat.norm_mean.is_empty()
+            || !flat.norm_std.is_empty();
         if has_any {
             cfg.image_processor = Some(flat);
+        }
+    }
+    if cfg.audio_processor.is_none() {
+        let flat: ProcessorFeatureExtractor = serde_json::from_slice(raw)?;
+        let has_any = flat.feature_size > 0
+            || flat.sampling_rate > 0
+            || flat.n_fft > 0
+            || flat.hop_length > 0
+            || flat.win_length > 0
+            || flat.log_floor != 0.0
+            || flat.normalization_offset != 0.0
+            || flat.normalization_divisor != 0.0
+            || flat.encoder_stride > 0
+            || flat.padding_value != 0.0
+            || flat.chunk_length != 0.0
+            || flat.n_samples > 0
+            || flat.nb_max_frames > 0
+            || flat.dynamic_log_norm
+            || flat.dynamic_range_db != 0.0
+            || flat.log_floor_db != 0.0;
+        if has_any {
+            cfg.audio_processor = Some(flat);
         }
     }
     Ok(Some(cfg))

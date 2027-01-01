@@ -163,13 +163,14 @@ pub trait Model {
     }
 
     /// Prefill a pre-expanded multimodal prompt, carrying 3D MRoPE positions,
-    /// `rope_delta`, and image attention metadata when present.
+    /// `rope_delta`, `decode_axis_delta`, and image attention metadata when present.
     fn prefill_multimodal(
         &mut self,
         prompt: &crate::multimodal::ExpandedPrompt,
     ) -> Result<Vec<f32>, String> {
         if prompt.positions_3d.is_some()
             || prompt.rope_delta != 0
+            || prompt.decode_axis_delta.is_some()
             || prompt.bidirectional_image_attn
         {
             return Err(
@@ -1166,6 +1167,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             Some(prompt)
                 if prompt.positions_3d.is_some()
                     || prompt.rope_delta != 0
+                    || prompt.decode_axis_delta.is_some()
                     || prompt.bidirectional_image_attn =>
             {
                 if !self.context.is_empty() {

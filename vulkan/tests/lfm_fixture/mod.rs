@@ -133,6 +133,14 @@ impl File {
         let file = ModelFile::map(&self.0).unwrap();
         let vision = VisionConfig {
             kind: VisionTowerKind::Lfm3Vl,
+            insert_layer_id: 0,
+            window_kernel_size: [2, 2],
+            merge_kernel_size: [2, 2],
+            merger_times: 1,
+            image_feature_size: 64,
+            slice_mode: true,
+            use_image_id: true,
+            minicpm_preprocess: None,
             preprocess: PreprocessConfig {
                 in_channels: 3,
                 patch_size: 4,

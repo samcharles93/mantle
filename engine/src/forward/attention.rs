@@ -44,6 +44,39 @@ pub(super) fn attn_params(instance: &Instance, index: usize) -> AttnParams {
     }
 }
 
+/// RoPE position offset for one decode row: the scalar `rope_delta` and, after
+/// a canvas MRoPE prefill, per-axis `[t, h, w]` deltas added to the KV position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RopeDecode {
+    pub(crate) delta: isize,
+    pub(crate) axis: Option<[isize; 3]>,
+}
+
+impl RopeDecode {
+    pub(crate) fn scalar(delta: isize) -> Self {
+        Self { delta, axis: None }
+    }
+
+    /// Per-axis MRoPE positions `[kv_pos + d0, kv_pos + d1, kv_pos + d2]` when
+    /// axis deltas are present, else `None` so the caller keeps scalar `delta`.
+    pub(crate) fn axis_positions(self, kv_pos: usize) -> Result<Option<[usize; 3]>, ForwardError> {
+        let Some(axis) = self.axis else {
+            return Ok(None);
+        };
+        let mut pos = [0usize; 3];
+        for (slot, delta) in pos.iter_mut().zip(axis) {
+            let shifted = (kv_pos as i128) + (delta as i128);
+            *slot = usize::try_from(shifted).map_err(|_| {
+                shape_error(
+                    "rope",
+                    format!("effective mrope position {kv_pos} + ({delta}) is out of range"),
+                )
+            })?;
+        }
+        Ok(Some(pos))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attention<T: TraceSink + ?Sized>(
     instance: &mut Instance,
@@ -52,7 +85,7 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
     specache: Option<&mut crate::specache::SpecacheState>,
     index: usize,
     pos: usize,
-    rope_delta: isize,
+    rope: RopeDecode,
     pos_3d: Option<[usize; 3]>,
     mut trace: Option<&mut T>,
 ) -> Result<(), ForwardError> {
@@ -111,8 +144,8 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
             }
         }
         apply_qk_norm_rope(
-            layer, instance, index, &params, n_head, q_dim, kv_stride, eps, pos, rope_delta,
-            pos_3d, used_cca, q, k, v, head_tmp,
+            layer, instance, index, &params, n_head, q_dim, kv_stride, eps, pos, rope, pos_3d,
+            used_cca, q, k, v, head_tmp,
         )?;
         project_attn_gate(
             layer,
@@ -372,7 +405,7 @@ fn apply_qk_norm_rope(
     kv_stride: usize,
     eps: f32,
     pos: usize,
-    rope_delta: isize,
+    rope: RopeDecode,
     pos_3d: Option<[usize; 3]>,
     used_cca: bool,
     q: &mut [f32],
@@ -401,9 +434,16 @@ fn apply_qk_norm_rope(
     if params.apply_rope {
         let (inv_freq, rope_scale) = layer.rope(instance);
         if !inv_freq.is_empty() {
-            if let (Some(pos_thw), Some(spec)) = (pos_3d, instance.mrope.as_ref())
-                && inv_freq.len() == spec.axis_map.len()
-            {
+            let mrope = instance
+                .mrope
+                .as_ref()
+                .filter(|spec| inv_freq.len() == spec.axis_map.len());
+            let pos_thw = match (pos_3d, mrope) {
+                (Some(pos3d), Some(_)) => Some(pos3d),
+                (None, Some(_)) => rope.axis_positions(pos)?,
+                _ => None,
+            };
+            if let (Some(pos_thw), Some(spec)) = (pos_thw, mrope) {
                 apply_mrope_checked(
                     &mut q[..q_dim],
                     n_head,
@@ -425,7 +465,7 @@ fn apply_qk_norm_rope(
                     )?;
                 }
             } else {
-                let rope_pos = effective_rope_pos(pos, rope_delta)?;
+                let rope_pos = effective_rope_pos(pos, rope.delta)?;
                 apply_rope_checked(
                     &mut q[..q_dim],
                     n_head,
@@ -1075,5 +1115,29 @@ pub(super) fn rms_norm_no_weight(dst: &mut [f32], eps: f32) {
     let scale = (1.0f64 / ((sum / dst.len() as f32 + eps) as f64).sqrt()) as f32;
     for v in dst.iter_mut() {
         *v *= scale;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RopeDecode, effective_rope_pos};
+
+    #[test]
+    fn axis_positions_shift_each_axis_from_kv_pos() {
+        let rope = RopeDecode {
+            delta: 7,
+            axis: Some([5, -2, 3]),
+        };
+        assert_eq!(rope.axis_positions(10).unwrap(), Some([15, 8, 13]));
+        assert!(rope.axis_positions(1).is_err());
+        assert_eq!(RopeDecode::scalar(7).axis_positions(10).unwrap(), None);
+        assert_eq!(RopeDecode::default().axis_positions(10).unwrap(), None);
+    }
+
+    #[test]
+    fn scalar_rope_pos_applies_delta_to_kv_pos() {
+        assert_eq!(effective_rope_pos(10, 0).unwrap(), 10);
+        assert_eq!(effective_rope_pos(10, -3).unwrap(), 7);
+        assert!(effective_rope_pos(2, -3).is_err());
     }
 }
