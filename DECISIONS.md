@@ -1053,6 +1053,30 @@ Consequences: Every active quantised dtype in Mantle now belongs strictly to
 Tier 1 or Tier 2 under ADR-036. Any legacy `q4` container fails fast with an
 explicit removed-dtype error.
 
+## ADR-038: CPU raw q8 uses an 8-lane vectorised float-summation order
+
+Status: accepted (2027-01-02)
+
+Context: ADR-008 requires a summation-order change to carry its own ADR and a
+measured benefit. The CPU `q8` matvec now reads the mapped payload through
+`matvec_raw_q8`, the CPU counterpart of CUDA's ADR-010 fast `q8` path, instead
+of the sequential cached matvec with widened `f16` scales.
+
+Decision: 2D and grouped raw `q8` matvecs accumulate eight 32-element block dots
+at a time in AVX2 lanes. The row sum is the 8-lane reduction
+`((lane0 + lane4) + (lane1 + lane5)) + ((lane2 + lane6) + (lane3 + lane7))`,
+followed by scalar tail blocks in index order. AVX2, AVX-VNNI and AVX-512 use
+the same lane order and agree bit for bit; rows remain independent and
+deterministic. The kernel test accepts divergence from the sequential path only
+within the existing `assert_nq4_within_bound` tolerance.
+
+Consequences: CPU raw `q8` is no longer bit-identical to the sequential cached
+matvec, only within the stated tolerance; `mantle compare` against the BF16
+Qwen3.5-0.8B reference is unchanged in mean KL (0.06135), top-1 agreement
+(92.56%) and model PPL (8.2130). On Qwen3.5-0.8B.q8 (CPU, Alder Lake, five
+interleaved pairs), generation rose from 33.7 to 36.5 tok/s median (33.3 to 35.4
+tok/s min).
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.
