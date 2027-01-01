@@ -1,13 +1,14 @@
 //! OpenAI Responses API endpoints:
-//! - `POST /v1/responses` (non-streaming JSON and SSE streaming)
-//! - `GET /v1/responses/{id}`
+//! - `POST /v1/responses` (non-streaming JSON, SSE streaming, and `background: true`)
+//! - `GET /v1/responses/{id}` (polling JSON and `?stream=true&starting_after=N` resume)
+//! - `POST /v1/responses/{id}/cancel`
 //! - `DELETE /v1/responses/{id}`
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -17,16 +18,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::ServeState;
+use super::background::{BackgroundJob, BackgroundRegistry, CancelResult, StreamLog};
 use super::error::ApiError;
-use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
+use super::slots::{EventStream, GenerateJob, GenerateOutcome, StreamEvent};
 use super::store::{ResponseRecord, ResponseStore};
 use super::wire::{
     MantleRunMeta, MappedSseStream, SamplingInput, StopInput, StreamEncoder, apply_instructions,
     apply_tool_choice, assistant_message_from_outcome, collect_outcome, extract_text_from_content,
-    is_unsupported_media_type, make_tool_call, message_content, normalize_optional_model,
-    normalize_role, normalize_tools, parse_reasoning_effort, parse_response_format_responses,
-    parse_tool_arguments, resolve_tool_name, sse_keepalive, tool_call_arguments_json,
-    unix_timestamp_secs, validate_sampling,
+    is_unsupported_media_type, make_tool_call, message_content, normalize_media_engine_error,
+    normalize_optional_model, normalize_role, normalize_tools, parse_reasoning_effort,
+    parse_response_format_responses, parse_tool_arguments, resolve_tool_name, sse_keepalive,
+    tool_call_arguments_json, unix_timestamp_secs, validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +69,16 @@ pub(crate) struct CreateResponseRequest {
     store: bool,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    background: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GetResponseQuery {
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    starting_after: Option<u64>,
 }
 
 fn default_store() -> bool {
@@ -106,6 +118,12 @@ struct ResponsesUsage {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ResponseError {
+    code: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct ResponseObject {
     id: String,
     object: &'static str,
@@ -113,9 +131,13 @@ struct ResponseObject {
     status: &'static str,
     model: String,
     previous_response_id: Option<String>,
+    background: bool,
+    error: Option<ResponseError>,
+    incomplete_details: Option<serde_json::Value>,
     output: Vec<serde_json::Value>,
-    usage: ResponsesUsage,
-    mantle: MantleRunMeta,
+    usage: Option<ResponsesUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mantle: Option<MantleRunMeta>,
 }
 
 /// `POST /v1/responses` handler.
@@ -124,6 +146,21 @@ pub(crate) async fn create_response(
     headers: HeaderMap,
     Json(req): Json<CreateResponseRequest>,
 ) -> Result<Response, ApiError> {
+    if req.background {
+        if !req.store {
+            return Err(ApiError::invalid_request(
+                "background_requires_store",
+                "background responses require `store: true`",
+            ));
+        }
+        if state.store.capacity() == 0 {
+            return Err(ApiError::invalid_request(
+                "background_requires_store",
+                "background responses require response storage (--max-responses > 0)",
+            ));
+        }
+    }
+
     let previous_response_id = req
         .previous_response_id
         .as_deref()
@@ -133,12 +170,32 @@ pub(crate) async fn create_response(
 
     let (mut messages, mut media) = match previous_response_id.as_deref() {
         Some(prev_id) => {
+            if let Some(active) = state.background.get_active(prev_id) {
+                return Err(ApiError::invalid_request(
+                    "previous_response_not_ready",
+                    format!(
+                        "previous response {prev_id} is not completed (status: {})",
+                        active.status()
+                    ),
+                ));
+            }
             let parent = state.store.get(prev_id).ok_or_else(|| {
                 ApiError::not_found(
                     "previous_response_not_found",
                     format!("previous response not found: {prev_id}"),
                 )
             })?;
+            let status = parent
+                .response
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("completed");
+            if status != "completed" {
+                return Err(ApiError::invalid_request(
+                    "previous_response_not_completed",
+                    format!("previous response {prev_id} cannot be chained (status: {status})"),
+                ));
+            }
             (parent.messages.clone(), Arc::clone(&parent.media))
         }
         None => (Vec::new(), Arc::default()),
@@ -195,6 +252,58 @@ pub(crate) async fn create_response(
     let created_at = unix_timestamp_secs();
     let model_id = stream.model_id().to_string();
 
+    if req.background {
+        let stream_log = req.stream.then(|| Arc::new(StreamLog::new()));
+        let bg_job = Arc::new(BackgroundJob::new(
+            response_id.clone(),
+            created_at,
+            model_id.clone(),
+            previous_response_id.clone(),
+            stream.started_handle(),
+            stream.cancel_handle(),
+            stream_log.clone(),
+        ));
+        state.background.register(Arc::clone(&bg_job));
+        let initial_status = if bg_job.is_started() {
+            "in_progress"
+        } else {
+            "queued"
+        };
+        let initial_payload = pending_response_json(
+            &response_id,
+            created_at,
+            &model_id,
+            previous_response_id.as_deref(),
+            initial_status,
+            None,
+        );
+        if let Some(ref log) = stream_log {
+            log.push(
+                "response.created",
+                json!({
+                    "type": "response.created",
+                    "response": &initial_payload,
+                }),
+            );
+        }
+        let stored_history = history.unwrap_or_default();
+        tokio::spawn(run_background_job(
+            Arc::clone(&bg_job),
+            stream,
+            stored_history,
+            media,
+            Arc::clone(&state.store),
+            Arc::clone(&state.background),
+            initial_status == "in_progress",
+        ));
+        if let Some(log) = stream_log {
+            return Ok(Sse::new(log.tail(None))
+                .keep_alive(sse_keepalive())
+                .into_response());
+        }
+        return Ok(Json(initial_payload).into_response());
+    }
+
     if req.stream {
         let initial = VecDeque::from([sse_event(
             "response.created",
@@ -207,6 +316,7 @@ pub(crate) async fn create_response(
                     "status": "in_progress",
                     "model": model_id,
                     "previous_response_id": previous_response_id,
+                    "background": false,
                     "output": [],
                 }
             }),
@@ -220,10 +330,7 @@ pub(crate) async fn create_response(
                 media,
                 response_store: Arc::clone(&state.store),
             },
-            next_index: 0,
-            reasoning_open: None,
-            message_open: None,
-            open_tool_calls: std::collections::BTreeMap::new(),
+            items: ResponsesItemEncoder::default(),
         };
         let sse_stream = MappedSseStream::new(stream, encoder, initial);
         return Ok(Sse::new(sse_stream)
@@ -236,6 +343,8 @@ pub(crate) async fn create_response(
         response_id.clone(),
         created_at,
         previous_response_id,
+        false,
+        "completed",
         &outcome,
     );
     let Some(mut stored_messages) = history else {
@@ -259,11 +368,99 @@ pub(crate) async fn create_response(
 pub(crate) async fn get_response(
     State(state): State<ServeState>,
     Path(id): Path<String>,
+    Query(query): Query<GetResponseQuery>,
 ) -> Result<Response, ApiError> {
+    if query.stream {
+        if let Some(log) = state.background.get_stream_log(&id) {
+            return Ok(Sse::new(log.tail(query.starting_after))
+                .keep_alive(sse_keepalive())
+                .into_response());
+        }
+        if state.background.get_active(&id).is_some() || state.store.get(&id).is_some() {
+            return Err(ApiError::invalid_request(
+                "stream_not_available",
+                "response was not created with streaming enabled",
+            ));
+        }
+        return Err(ApiError::not_found(
+            "response_not_found",
+            format!("response not found: {id}"),
+        ));
+    }
+
+    if let Some(job) = state.background.get_active(&id) {
+        let payload = job.snapshot_json(|status| {
+            pending_response_json(
+                &job.id,
+                job.created_at,
+                &job.model,
+                job.previous_response_id.as_deref(),
+                status,
+                None,
+            )
+        });
+        return Ok(Json(payload).into_response());
+    }
+
     let record = state.store.get(&id).ok_or_else(|| {
         ApiError::not_found("response_not_found", format!("response not found: {id}"))
     })?;
     Ok(Json(&record.response).into_response())
+}
+
+/// `POST /v1/responses/{id}/cancel` handler.
+pub(crate) async fn cancel_response(
+    State(state): State<ServeState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if let Some(job) = state.background.get_active(&id) {
+        return match job.request_cancel(|| {
+            pending_response_json(
+                &job.id,
+                job.created_at,
+                &job.model,
+                job.previous_response_id.as_deref(),
+                "cancelled",
+                None,
+            )
+        }) {
+            CancelResult::Cancelled(payload) => Ok(Json(payload).into_response()),
+            CancelResult::AlreadyFinished(payload) => cancel_terminal_response(&payload),
+            CancelResult::Deleted => Err(ApiError::not_found(
+                "response_not_found",
+                format!("response not found: {id}"),
+            )),
+        };
+    }
+
+    let record = state.store.get(&id).ok_or_else(|| {
+        ApiError::not_found("response_not_found", format!("response not found: {id}"))
+    })?;
+    cancel_terminal_response(&record.response)
+}
+
+fn cancel_terminal_response(payload: &serde_json::Value) -> Result<Response, ApiError> {
+    if payload
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Err(ApiError::invalid_request(
+            "cannot_cancel_response",
+            "only background responses can be cancelled",
+        ));
+    }
+    let status = payload
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if status == "cancelled" {
+        return Ok(Json(payload).into_response());
+    }
+    Err(ApiError::invalid_request(
+        "cannot_cancel_response",
+        format!("cannot cancel response with status `{status}`"),
+    ))
 }
 
 /// `DELETE /v1/responses/{id}` handler.
@@ -271,7 +468,7 @@ pub(crate) async fn delete_response(
     State(state): State<ServeState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.store.delete(&id) {
+    if !state.background.delete(&id, &state.store) {
         return Err(ApiError::not_found(
             "response_not_found",
             format!("response not found: {id}"),
@@ -559,17 +756,22 @@ fn build_response_object(
     id: String,
     created_at: i64,
     previous_response_id: Option<String>,
+    background: bool,
+    status: &'static str,
     outcome: &GenerateOutcome,
 ) -> ResponseObject {
     ResponseObject {
         id,
         object: "response",
         created_at,
-        status: "completed",
+        status,
         model: outcome.model.clone(),
         previous_response_id,
+        background,
+        error: None,
+        incomplete_details: None,
         output: build_output_items(outcome),
-        usage: ResponsesUsage {
+        usage: Some(ResponsesUsage {
             input_tokens: outcome.input_tokens,
             output_tokens: outcome.output_tokens,
             total_tokens: outcome.input_tokens + outcome.output_tokens,
@@ -579,13 +781,47 @@ fn build_response_object(
             output_tokens_details: OutputTokensDetails {
                 reasoning_tokens: outcome.reasoning_tokens,
             },
-        },
-        mantle: MantleRunMeta::from(outcome),
+        }),
+        mantle: Some(MantleRunMeta::from(outcome)),
     }
+}
+
+fn pending_response_json(
+    id: &str,
+    created_at: i64,
+    model: &str,
+    previous_response_id: Option<&str>,
+    status: &str,
+    error: Option<ResponseError>,
+) -> serde_json::Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "model": model,
+        "previous_response_id": previous_response_id,
+        "background": true,
+        "error": error,
+        "incomplete_details": null,
+        "output": [],
+        "usage": null,
+    })
 }
 
 fn sse_event(event_type: &str, payload: serde_json::Value) -> Event {
     Event::default().event(event_type).data(payload.to_string())
+}
+
+struct EncodedSse {
+    event: &'static str,
+    payload: serde_json::Value,
+}
+
+impl EncodedSse {
+    fn into_event(self) -> Event {
+        sse_event(self.event, self.payload)
+    }
 }
 
 struct ResponsesStreamMeta {
@@ -597,44 +833,47 @@ struct ResponsesStreamMeta {
     response_store: Arc<ResponseStore>,
 }
 
-struct ResponsesEncoder {
-    meta: ResponsesStreamMeta,
+#[derive(Default)]
+struct ResponsesItemEncoder {
     next_index: usize,
     reasoning_open: Option<(usize, String)>,
     message_open: Option<(usize, String)>,
     open_tool_calls: std::collections::BTreeMap<usize, usize>,
 }
 
-impl ResponsesEncoder {
-    fn close_reasoning(&mut self, out: &mut VecDeque<Event>) {
+impl ResponsesItemEncoder {
+    fn close_reasoning(&mut self, out: &mut VecDeque<EncodedSse>) {
         if let Some((idx, text)) = self.reasoning_open.take() {
-            out.push_back(sse_event(
-                "response.output_item.done",
-                json!({
+            out.push_back(EncodedSse {
+                event: "response.output_item.done",
+                payload: json!({
                     "type": "response.output_item.done",
                     "output_index": idx,
                     "item": reasoning_item_json(idx, &text),
                 }),
-            ));
+            });
         }
     }
 
-    fn close_message(&mut self, out: &mut VecDeque<Event>) {
+    fn close_message(&mut self, out: &mut VecDeque<EncodedSse>) {
         if let Some((idx, text)) = self.message_open.take() {
-            out.push_back(sse_event(
-                "response.output_item.done",
-                json!({
+            out.push_back(EncodedSse {
+                event: "response.output_item.done",
+                payload: json!({
                     "type": "response.output_item.done",
                     "output_index": idx,
                     "item": message_item_json(idx, &text, "completed"),
                 }),
-            ));
+            });
         }
     }
-}
 
-impl StreamEncoder for ResponsesEncoder {
-    fn on_event(&mut self, event: StreamEvent, out: &mut VecDeque<Event>) -> bool {
+    fn close_open_items(&mut self, out: &mut VecDeque<EncodedSse>) {
+        self.close_reasoning(out);
+        self.close_message(out);
+    }
+
+    fn push_delta(&mut self, event: StreamEvent, out: &mut VecDeque<EncodedSse>) {
         match event {
             StreamEvent::ReasoningDelta(delta) => {
                 let idx = if let Some((idx, buf)) = self.reasoning_open.as_mut() {
@@ -643,27 +882,26 @@ impl StreamEncoder for ResponsesEncoder {
                 } else {
                     let idx = self.next_index;
                     self.next_index += 1;
-                    out.push_back(sse_event(
-                        "response.output_item.added",
-                        json!({
+                    out.push_back(EncodedSse {
+                        event: "response.output_item.added",
+                        payload: json!({
                             "type": "response.output_item.added",
                             "output_index": idx,
                             "item": reasoning_item_json(idx, ""),
                         }),
-                    ));
+                    });
                     self.reasoning_open = Some((idx, delta.clone()));
                     idx
                 };
-                out.push_back(sse_event(
-                    "response.reasoning_text.delta",
-                    json!({
+                out.push_back(EncodedSse {
+                    event: "response.reasoning_text.delta",
+                    payload: json!({
                         "type": "response.reasoning_text.delta",
                         "item_id": format!("rs_{idx}"),
                         "output_index": idx,
                         "delta": delta,
                     }),
-                ));
-                false
+                });
             }
             StreamEvent::TextDelta(delta) => {
                 self.close_reasoning(out);
@@ -673,53 +911,44 @@ impl StreamEncoder for ResponsesEncoder {
                 } else {
                     let idx = self.next_index;
                     self.next_index += 1;
-                    out.push_back(sse_event(
-                        "response.output_item.added",
-                        json!({
+                    out.push_back(EncodedSse {
+                        event: "response.output_item.added",
+                        payload: json!({
                             "type": "response.output_item.added",
                             "output_index": idx,
                             "item": message_item_json(idx, "", "in_progress"),
                         }),
-                    ));
+                    });
                     self.message_open = Some((idx, delta.clone()));
                     idx
                 };
-                out.push_back(sse_event(
-                    "response.output_text.delta",
-                    json!({
+                out.push_back(EncodedSse {
+                    event: "response.output_text.delta",
+                    payload: json!({
                         "type": "response.output_text.delta",
                         "item_id": format!("msg_{idx}"),
                         "output_index": idx,
                         "delta": delta,
                     }),
-                ));
-                false
+                });
             }
             StreamEvent::ToolCallStart {
                 index,
                 call_id,
                 name,
             } => {
-                self.close_reasoning(out);
-                self.close_message(out);
+                self.close_open_items(out);
                 let idx = self.next_index;
                 self.next_index += 1;
                 self.open_tool_calls.insert(index, idx);
-                out.push_back(sse_event(
-                    "response.output_item.added",
-                    json!({
+                out.push_back(EncodedSse {
+                    event: "response.output_item.added",
+                    payload: json!({
                         "type": "response.output_item.added",
                         "output_index": idx,
-                        "item": function_call_item_json(
-                            idx,
-                            &call_id,
-                            &name,
-                            "",
-                            "in_progress",
-                        ),
+                        "item": function_call_item_json(idx, &call_id, &name, "", "in_progress"),
                     }),
-                ));
-                false
+                });
             }
             StreamEvent::ToolCallArgsDelta {
                 index,
@@ -728,9 +957,9 @@ impl StreamEncoder for ResponsesEncoder {
                 delta,
             } => {
                 if let Some(&idx) = self.open_tool_calls.get(&index) {
-                    out.push_back(sse_event(
-                        "response.function_call_arguments.delta",
-                        json!({
+                    out.push_back(EncodedSse {
+                        event: "response.function_call_arguments.delta",
+                        payload: json!({
                             "type": "response.function_call_arguments.delta",
                             "item_id": format!("fc_{idx}"),
                             "output_index": idx,
@@ -738,9 +967,8 @@ impl StreamEncoder for ResponsesEncoder {
                             "name": name,
                             "delta": delta,
                         }),
-                    ));
+                    });
                 }
-                false
             }
             StreamEvent::ToolCallDone {
                 index,
@@ -750,9 +978,9 @@ impl StreamEncoder for ResponsesEncoder {
             } => {
                 if let Some(idx) = self.open_tool_calls.remove(&index) {
                     let item_id = format!("fc_{idx}");
-                    out.push_back(sse_event(
-                        "response.function_call_arguments.done",
-                        json!({
+                    out.push_back(EncodedSse {
+                        event: "response.function_call_arguments.done",
+                        payload: json!({
                             "type": "response.function_call_arguments.done",
                             "item_id": item_id,
                             "output_index": idx,
@@ -760,10 +988,10 @@ impl StreamEncoder for ResponsesEncoder {
                             "name": name,
                             "arguments": arguments,
                         }),
-                    ));
-                    out.push_back(sse_event(
-                        "response.output_item.done",
-                        json!({
+                    });
+                    out.push_back(EncodedSse {
+                        event: "response.output_item.done",
+                        payload: json!({
                             "type": "response.output_item.done",
                             "output_index": idx,
                             "item": function_call_item_json(
@@ -774,13 +1002,11 @@ impl StreamEncoder for ResponsesEncoder {
                                 "completed",
                             ),
                         }),
-                    ));
+                    });
                 }
-                false
             }
             StreamEvent::ToolCalls(calls) => {
-                self.close_reasoning(out);
-                self.close_message(out);
+                self.close_open_items(out);
                 for call in calls {
                     let idx = self.next_index;
                     self.next_index += 1;
@@ -791,9 +1017,9 @@ impl StreamEncoder for ResponsesEncoder {
                         call.id
                     };
                     let args = tool_call_arguments_json(call.function.arguments.as_ref());
-                    out.push_back(sse_event(
-                        "response.output_item.added",
-                        json!({
+                    out.push_back(EncodedSse {
+                        event: "response.output_item.added",
+                        payload: json!({
                             "type": "response.output_item.added",
                             "output_index": idx,
                             "item": function_call_item_json(
@@ -804,10 +1030,10 @@ impl StreamEncoder for ResponsesEncoder {
                                 "in_progress",
                             ),
                         }),
-                    ));
-                    out.push_back(sse_event(
-                        "response.function_call_arguments.delta",
-                        json!({
+                    });
+                    out.push_back(EncodedSse {
+                        event: "response.function_call_arguments.delta",
+                        payload: json!({
                             "type": "response.function_call_arguments.delta",
                             "item_id": item_id,
                             "output_index": idx,
@@ -815,10 +1041,10 @@ impl StreamEncoder for ResponsesEncoder {
                             "name": call.function.name,
                             "delta": args,
                         }),
-                    ));
-                    out.push_back(sse_event(
-                        "response.function_call_arguments.done",
-                        json!({
+                    });
+                    out.push_back(EncodedSse {
+                        event: "response.function_call_arguments.done",
+                        payload: json!({
                             "type": "response.function_call_arguments.done",
                             "item_id": item_id,
                             "output_index": idx,
@@ -826,10 +1052,10 @@ impl StreamEncoder for ResponsesEncoder {
                             "name": call.function.name,
                             "arguments": args,
                         }),
-                    ));
-                    out.push_back(sse_event(
-                        "response.output_item.done",
-                        json!({
+                    });
+                    out.push_back(EncodedSse {
+                        event: "response.output_item.done",
+                        payload: json!({
                             "type": "response.output_item.done",
                             "output_index": idx,
                             "item": function_call_item_json(
@@ -840,17 +1066,32 @@ impl StreamEncoder for ResponsesEncoder {
                                 "completed",
                             ),
                         }),
-                    ));
+                    });
                 }
-                false
             }
+            StreamEvent::Done(_) | StreamEvent::Error(_) => {}
+        }
+    }
+}
+
+struct ResponsesEncoder {
+    meta: ResponsesStreamMeta,
+    items: ResponsesItemEncoder,
+}
+
+impl StreamEncoder for ResponsesEncoder {
+    fn on_event(&mut self, event: StreamEvent, out: &mut VecDeque<Event>) -> bool {
+        let mut frames = VecDeque::new();
+        match event {
             StreamEvent::Done(outcome) => {
-                self.close_reasoning(out);
-                self.close_message(out);
+                self.items.close_open_items(&mut frames);
+                out.extend(frames.into_iter().map(EncodedSse::into_event));
                 let payload = build_response_object(
                     self.meta.id.clone(),
                     self.meta.created_at,
                     self.meta.previous_response_id.clone(),
+                    false,
+                    "completed",
                     &outcome,
                 );
                 let payload_value = match serde_json::to_value(&payload) {
@@ -897,6 +1138,236 @@ impl StreamEncoder for ResponsesEncoder {
                 ));
                 true
             }
+            other => {
+                self.items.push_delta(other, &mut frames);
+                out.extend(frames.into_iter().map(EncodedSse::into_event));
+                false
+            }
         }
+    }
+}
+
+async fn run_background_job(
+    job: Arc<BackgroundJob>,
+    mut stream: EventStream,
+    mut history: Vec<Arc<Message>>,
+    media: Arc<MediaInput>,
+    store: Arc<ResponseStore>,
+    background: Arc<BackgroundRegistry>,
+    mut in_progress_sent: bool,
+) {
+    let stream_log = job.stream_log();
+    let mut items = ResponsesItemEncoder::default();
+    let mut frames = VecDeque::new();
+
+    let emit_in_progress = |in_progress_sent: &mut bool| {
+        if !*in_progress_sent && let Some(ref log) = stream_log {
+            *in_progress_sent = true;
+            let resp = pending_response_json(
+                &job.id,
+                job.created_at,
+                &job.model,
+                job.previous_response_id.as_deref(),
+                "in_progress",
+                None,
+            );
+            log.push(
+                "response.in_progress",
+                json!({
+                    "type": "response.in_progress",
+                    "response": resp,
+                }),
+            );
+        }
+    };
+
+    enum Terminal {
+        Done(GenerateOutcome),
+        Error(ApiError),
+        Cancelled,
+        Closed,
+    }
+
+    let terminal = loop {
+        let next = tokio::select! {
+            biased;
+            () = job.cancelled() => break Terminal::Cancelled,
+            ev = stream.next_event() => ev,
+        };
+        match next {
+            Some(StreamEvent::Done(outcome)) => break Terminal::Done(outcome),
+            Some(StreamEvent::Error(err)) => {
+                break Terminal::Error(normalize_media_engine_error(err));
+            }
+            Some(event) => {
+                if let Some(ref log) = stream_log {
+                    emit_in_progress(&mut in_progress_sent);
+                    items.push_delta(event, &mut frames);
+                    while let Some(frame) = frames.pop_front() {
+                        log.push(frame.event, frame.payload);
+                    }
+                }
+            }
+            None => break Terminal::Closed,
+        }
+    };
+
+    // Dropping `stream` ensures CancelOnDrop flips the worker flag if we exited
+    // via `job.cancelled()` while the worker was still queued or generating.
+    drop(stream);
+
+    if let Some(ref log) = stream_log
+        && matches!(terminal, Terminal::Done(_))
+    {
+        emit_in_progress(&mut in_progress_sent);
+        items.close_open_items(&mut frames);
+        while let Some(frame) = frames.pop_front() {
+            log.push(frame.event, frame.payload);
+        }
+    }
+
+    let created_at_unix = u64::try_from(job.created_at).unwrap_or(0);
+    let (terminal_event, persisted_payload) = match terminal {
+        Terminal::Done(outcome) => {
+            let mut event_name = "response.completed";
+            let payload = background.finish(&job, &store, |cancel_requested| {
+                let cancelled = cancel_requested || outcome.stop_reason == "cancelled";
+                let status = if cancelled {
+                    event_name = "response.cancelled";
+                    "cancelled"
+                } else {
+                    "completed"
+                };
+                let obj = build_response_object(
+                    job.id.clone(),
+                    job.created_at,
+                    job.previous_response_id.clone(),
+                    true,
+                    status,
+                    &outcome,
+                );
+                let response = serde_json::to_value(&obj).unwrap_or_else(|_| {
+                    pending_response_json(
+                        &job.id,
+                        job.created_at,
+                        &job.model,
+                        job.previous_response_id.as_deref(),
+                        status,
+                        None,
+                    )
+                });
+                if !cancelled {
+                    history.push(Arc::new(assistant_message_from_outcome(&outcome)));
+                }
+                ResponseRecord {
+                    id: job.id.clone(),
+                    created_at_unix,
+                    messages: history,
+                    media,
+                    response,
+                }
+            });
+            (event_name, payload)
+        }
+        Terminal::Error(err) => {
+            let mut event_name = "response.failed";
+            let payload = background.finish(&job, &store, |cancel_requested| {
+                let (status, error) = if cancel_requested {
+                    event_name = "response.cancelled";
+                    ("cancelled", None)
+                } else {
+                    (
+                        "failed",
+                        Some(ResponseError {
+                            code: err.code.to_string(),
+                            message: err.message.clone(),
+                        }),
+                    )
+                };
+                let response = pending_response_json(
+                    &job.id,
+                    job.created_at,
+                    &job.model,
+                    job.previous_response_id.as_deref(),
+                    status,
+                    error,
+                );
+                ResponseRecord {
+                    id: job.id.clone(),
+                    created_at_unix,
+                    messages: history,
+                    media,
+                    response,
+                }
+            });
+            (event_name, payload)
+        }
+        Terminal::Cancelled => {
+            let payload = background.finish(&job, &store, |_cancel_requested| {
+                let response = pending_response_json(
+                    &job.id,
+                    job.created_at,
+                    &job.model,
+                    job.previous_response_id.as_deref(),
+                    "cancelled",
+                    None,
+                );
+                ResponseRecord {
+                    id: job.id.clone(),
+                    created_at_unix,
+                    messages: history,
+                    media,
+                    response,
+                }
+            });
+            ("response.cancelled", payload)
+        }
+        Terminal::Closed => {
+            let mut event_name = "response.failed";
+            let payload = background.finish(&job, &store, |cancel_requested| {
+                let (status, error) = if cancel_requested {
+                    event_name = "response.cancelled";
+                    ("cancelled", None)
+                } else {
+                    (
+                        "failed",
+                        Some(ResponseError {
+                            code: "stream_closed".to_string(),
+                            message: "generation worker closed stream before completion"
+                                .to_string(),
+                        }),
+                    )
+                };
+                let response = pending_response_json(
+                    &job.id,
+                    job.created_at,
+                    &job.model,
+                    job.previous_response_id.as_deref(),
+                    status,
+                    error,
+                );
+                ResponseRecord {
+                    id: job.id.clone(),
+                    created_at_unix,
+                    messages: history,
+                    media,
+                    response,
+                }
+            });
+            (event_name, payload)
+        }
+    };
+
+    if let Some(ref log) = stream_log {
+        if let Some(payload) = persisted_payload {
+            log.push(
+                terminal_event,
+                json!({
+                    "type": terminal_event,
+                    "response": payload,
+                }),
+            );
+        }
+        log.close();
     }
 }

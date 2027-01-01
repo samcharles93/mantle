@@ -1,5 +1,6 @@
 //! `mantle serve`: OpenAI-compatible HTTP/1.1 inference server.
 
+pub(crate) mod background;
 pub(crate) mod chat;
 pub(crate) mod decide;
 pub(crate) mod error;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::turn::ServeLoadOpts;
 use crate::{config, paths, style, verify};
 
+use self::background::BackgroundRegistry;
 use self::error::ApiError;
 use self::lookup_cache::LookupIndexCache;
 use self::models::{ModelCatalog, ResolvedModel};
@@ -365,6 +367,7 @@ pub(crate) struct ServeState {
     pub catalog: Arc<ModelCatalog>,
     pub slots: Arc<SlotPool>,
     pub store: Arc<ResponseStore>,
+    pub background: Arc<BackgroundRegistry>,
     pub lookup_enabled: bool,
     pub lookup_cache: Arc<LookupIndexCache>,
     pub decision_cache: Arc<decide::DecisionCache>,
@@ -469,6 +472,10 @@ pub(crate) fn router(state: ServeState, max_body_bytes: usize) -> Router {
         .route(
             "/v1/responses/{id}",
             get(responses::get_response).delete(responses::delete_response),
+        )
+        .route(
+            "/v1/responses/{id}/cancel",
+            post(responses::cancel_response),
         )
         .route("/v1/chat/completions", post(chat::create_chat_completion))
         .route("/v1/decisions", post(decide::create_decision))
@@ -835,10 +842,12 @@ pub(crate) fn run(
         .map_err(paths::Usage)?,
     );
 
+    let background = Arc::new(BackgroundRegistry::new(args.max_responses));
     let state = ServeState {
         catalog,
         slots: Arc::clone(&slots),
         store,
+        background: Arc::clone(&background),
         lookup_enabled,
         lookup_cache,
         decision_cache: Arc::new(decide::DecisionCache::new(args.decide_cache_size)),
@@ -864,6 +873,7 @@ pub(crate) fn run(
         Ok::<(), std::io::Error>(())
     });
 
+    background.cancel_all();
     slots.shutdown();
     result.map_err(Into::into)
 }
@@ -1005,6 +1015,48 @@ mod tests {
             allowed_roots: Vec<PathBuf>,
             decide_cache_size: usize,
         ) -> Self {
+            Self::start_full(
+                tag,
+                loader,
+                queue_limit,
+                max_body_bytes,
+                lookup_enabled,
+                allowed_roots,
+                decide_cache_size,
+                16,
+            )
+            .await
+        }
+
+        async fn start_with_store_capacity(
+            tag: &str,
+            loader: Arc<MockLoader>,
+            store_capacity: usize,
+        ) -> Self {
+            Self::start_full(
+                tag,
+                loader as Arc<dyn slots::SlotLoader>,
+                4,
+                DEFAULT_MAX_BODY_BYTES,
+                false,
+                Vec::new(),
+                decide::DEFAULT_DECIDE_CACHE_SIZE,
+                store_capacity,
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn start_full(
+            tag: &str,
+            loader: Arc<dyn slots::SlotLoader>,
+            queue_limit: usize,
+            max_body_bytes: usize,
+            lookup_enabled: bool,
+            allowed_roots: Vec<PathBuf>,
+            decide_cache_size: usize,
+            store_capacity: usize,
+        ) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1054,11 +1106,12 @@ mod tests {
                 )
                 .expect("start slots"),
             );
-            let store = Arc::new(ResponseStore::new(16));
+            let store = Arc::new(ResponseStore::new(store_capacity));
             let state = ServeState {
                 catalog,
                 slots,
                 store,
+                background: Arc::new(BackgroundRegistry::new(store_capacity)),
                 lookup_enabled,
                 lookup_cache: Arc::new(LookupIndexCache::new(8, allowed_roots)),
                 decision_cache: Arc::new(decide::DecisionCache::new(decide_cache_size)),
@@ -1093,6 +1146,7 @@ mod tests {
             if let Some(join) = self.join.take() {
                 join.await.expect("server join");
             }
+            self.state.background.cancel_all();
             self.state.slots.shutdown();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -3921,5 +3975,523 @@ models:
         assert!(err.contains("--mtp"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn poll_response_until_status(
+        addr: SocketAddr,
+        id: &str,
+        expected: &[&str],
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (st, _, body) = req_json(addr, "GET", format!("/v1/responses/{id}"), None).await;
+            assert_eq!(st, 200, "GET /v1/responses/{id}: {body}");
+            let status = body["status"].as_str().unwrap_or("");
+            if expected.contains(&status) {
+                return body;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {id} to reach {expected:?}; last body: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn responses_background_poll_complete_chain_and_validation() {
+        run_async(async {
+            // Zero store capacity rejects background: true with 400.
+            let zero_loader = Arc::new(MockLoader::new());
+            let zero_server =
+                TestServer::start_with_store_capacity("resp-bg-zero", zero_loader, 0).await;
+            let (st, _, err) = req_json(
+                zero_server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "hi",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "background_requires_store");
+            zero_server.shutdown().await;
+
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().tool_calls = vec![sample_tool_call()];
+            let server = TestServer::start("resp-bg-poll", Arc::clone(&loader), 4).await;
+
+            // background: true with store: false is rejected.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "hi",
+                    "background": true,
+                    "store": false
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "background_requires_store");
+
+            // Submit a background response and poll to completion.
+            let (st, _, created) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "instructions": "Be brief.",
+                    "input": "Weather in Sydney?",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let bg_id = created["id"].as_str().expect("bg_id").to_string();
+            assert_eq!(created["background"], true);
+            assert!(
+                matches!(created["status"].as_str(), Some("queued" | "in_progress")),
+                "expected queued/in_progress initial status: {created}"
+            );
+            assert!(created["usage"].is_null());
+
+            let done = poll_response_until_status(server.addr, &bg_id, &["completed"]).await;
+            assert_eq!(done["id"], bg_id);
+            assert_eq!(done["background"], true);
+            assert_eq!(done["status"], "completed");
+            assert!(done["error"].is_null());
+            assert_eq!(done["mantle"]["backend"], "mock");
+            let out = done["output"].as_array().expect("output array");
+            assert_eq!(out[0]["type"], "reasoning");
+            assert_eq!(out[1]["type"], "message");
+            assert_eq!(out[2]["type"], "function_call");
+
+            // Cancelling an already-completed background response returns 400.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{bg_id}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "cannot_cancel_response");
+
+            // GET ?stream=true on a non-streaming background response returns 400.
+            let (st, _, err) = req_json(
+                server.addr,
+                "GET",
+                format!("/v1/responses/{bg_id}?stream=true"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "stream_not_available");
+
+            // Chain a follow-up turn off the completed background response.
+            loader.profile.lock().unwrap().tool_calls.clear();
+            let (st, _, fg) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": bg_id,
+                    "input": [{
+                        "type": "function_call_output",
+                        "call_id": "call_weather_1",
+                        "output": "{\"temp_c\": 21}"
+                    }]
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(fg["background"], false);
+            assert!(
+                fg["usage"]["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap()
+                    > 0,
+                "expected KV prefix reuse on turn chained from background response: {fg}"
+            );
+
+            // Cancelling a synchronous (non-background) response returns 400.
+            let fg_id = fg["id"].as_str().unwrap();
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{fg_id}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "cannot_cancel_response");
+
+            // Cancelling a missing response returns 404.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses/resp_does_not_exist/cancel".to_string(),
+                None,
+            )
+            .await;
+            assert_eq!(st, 404);
+            assert_eq!(err["error"]["code"], "response_not_found");
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn responses_background_cancel_in_progress_queued_idempotent_and_delete() {
+        run_async(async {
+            let gate = Arc::new(Barrier::new(2));
+            let loader = Arc::new(MockLoader {
+                gate: Some(Arc::clone(&gate)),
+                ..MockLoader::new()
+            });
+            let saw_cancel = Arc::clone(&loader.saw_cancel);
+            let server = TestServer::start("resp-bg-cancel", Arc::clone(&loader), 4).await;
+
+            // Job 1 enters execute_generate and blocks on `gate`.
+            let (st, _, r1) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "long 95B task",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let id1 = r1["id"].as_str().unwrap().to_string();
+
+            let active1 = poll_response_until_status(server.addr, &id1, &["in_progress"]).await;
+            assert_eq!(active1["status"], "in_progress");
+
+            // Chaining off an in-progress response is rejected with 400.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": id1,
+                    "input": "too early"
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "previous_response_not_ready");
+
+            // Job 2 and Job 3 remain queued behind Job 1.
+            let (st, _, r2) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "queued job 2",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let id2 = r2["id"].as_str().unwrap().to_string();
+            let (st, _, g2) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id2}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(g2["status"], "queued");
+
+            let (st, _, r3) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "queued job 3 to delete",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let id3 = r3["id"].as_str().unwrap().to_string();
+
+            // DELETE on a queued background job cancels and removes it without zombies.
+            let (st, _, del3) =
+                req_json(server.addr, "DELETE", format!("/v1/responses/{id3}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(del3["deleted"], true);
+            let (st, _, _) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id3}"), None).await;
+            assert_eq!(st, 404);
+
+            // Cancel queued Job 2 immediately (does not block on Job 1).
+            let (st, _, c2) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{id2}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(c2["status"], "cancelled");
+
+            // Double-cancel on Job 2 is idempotent.
+            let (st, _, c2_again) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{id2}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(c2_again["status"], "cancelled");
+
+            // Cancel in-progress Job 1, then release the worker barrier.
+            let (st, _, c1) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{id1}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(c1["status"], "cancelled");
+
+            gate.wait();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !saw_cancel.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_cancel.load(Ordering::Relaxed),
+                "expected POST /cancel to flip the worker cancel AtomicBool"
+            );
+
+            // Job 1 remains cancelled (monotonic) and cannot be chained.
+            let (st, _, g1) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id1}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(g1["status"], "cancelled");
+
+            let (st, _, c1_again) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{id1}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(c1_again["status"], "cancelled");
+
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": id1,
+                    "input": "chain after cancel"
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "previous_response_not_completed");
+
+            // Deleted Job 3 stayed absent after worker drained.
+            let (st, _, _) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id3}"), None).await;
+            assert_eq!(st, 404);
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn responses_background_stream_survives_disconnect_and_resumes_from_starting_after() {
+        run_async(async {
+            let pause_gate = Arc::new(Barrier::new(2));
+            let loader = Arc::new(MockLoader {
+                pause_gate: Some(Arc::clone(&pause_gate)),
+                ..MockLoader::new()
+            });
+            let saw_cancel = Arc::clone(&loader.saw_cancel);
+            let server = TestServer::start("resp-bg-sse", Arc::clone(&loader), 4).await;
+            let addr = server.addr;
+
+            // Connect with background: true + stream: true, read through the first
+            // output_text.delta, then intentionally drop the TCP connection.
+            let (resp_id, last_seq) = tokio::task::spawn_blocking(move || {
+                let payload = json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "stream in background",
+                    "background": true,
+                    "stream": true
+                })
+                .to_string();
+                let mut stream = TcpStream::connect(addr).expect("connect");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("read timeout");
+                let req = format!(
+                    "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+                stream.write_all(req.as_bytes()).expect("write");
+
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let mut resp_id = String::new();
+                let mut last_seq = 0u64;
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read line");
+                    assert!(n > 0, "unexpected EOF before text delta");
+                    let trimmed = line.trim();
+                    if let Some(data) = trimmed.strip_prefix("data:") {
+                        let val: serde_json::Value =
+                            serde_json::from_str(data.trim()).expect("sse json");
+                        if val["type"] == "response.created" {
+                            resp_id = val["response"]["id"].as_str().unwrap().to_string();
+                        }
+                        if let Some(seq) = val["sequence_number"].as_u64() {
+                            last_seq = seq;
+                        }
+                        if val["type"] == "response.output_text.delta" {
+                            break;
+                        }
+                    }
+                }
+                // Drop the HTTP client connection before releasing the worker.
+                drop(reader);
+                (resp_id, last_seq)
+            })
+            .await
+            .expect("client task");
+
+            // Give the dropped socket a brief moment before releasing the worker;
+            // background mode must NOT cancel on client disconnect.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pause_gate.wait();
+
+            let done = poll_response_until_status(server.addr, &resp_id, &["completed"]).await;
+            assert_eq!(done["status"], "completed");
+            assert!(
+                !saw_cancel.load(Ordering::Relaxed),
+                "background streaming job must survive HTTP disconnect without cancelling"
+            );
+
+            // Resume stream from `starting_after = last_seq`: only later frames replay.
+            let raw = req_raw(
+                server.addr,
+                "GET",
+                format!("/v1/responses/{resp_id}?stream=true&starting_after={last_seq}"),
+                None,
+            )
+            .await;
+            assert_eq!(raw.status, 200);
+            let frames = parse_sse_frames(&raw.body);
+            assert!(!frames.is_empty(), "expected resumed SSE frames");
+            for (_, data) in &frames {
+                let val: serde_json::Value = serde_json::from_str(data).expect("frame json");
+                let seq = val["sequence_number"].as_u64().expect("sequence_number");
+                assert!(seq > last_seq, "expected seq > {last_seq}, got {seq}");
+            }
+            let last_event = frames.last().unwrap().0.as_deref();
+            assert_eq!(last_event, Some("response.completed"));
+
+            // DELETE removes both the stored record and the retained stream log.
+            let (st, _, _) = req_json(
+                server.addr,
+                "DELETE",
+                format!("/v1/responses/{resp_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            let (st, _, _) = req_json(
+                server.addr,
+                "GET",
+                format!("/v1/responses/{resp_id}?stream=true"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 404);
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn responses_background_worker_error_records_failed_status() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().generate_error =
+                Some(ApiError::context_length_exceeded("context full: 4096"));
+            let server = TestServer::start("resp-bg-fail", Arc::clone(&loader), 4).await;
+
+            let (st, _, created) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "too long",
+                    "background": true
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let id = created["id"].as_str().unwrap().to_string();
+
+            let failed = poll_response_until_status(server.addr, &id, &["failed"]).await;
+            assert_eq!(failed["status"], "failed");
+            assert_eq!(failed["background"], true);
+            assert_eq!(failed["error"]["code"], "context_length_exceeded");
+            assert!(
+                failed["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("context full")
+            );
+
+            // Failed responses cannot be cancelled or chained.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                format!("/v1/responses/{id}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "cannot_cancel_response");
+
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": id,
+                    "input": "after failure"
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "previous_response_not_completed");
+
+            server.shutdown().await;
+        });
     }
 }

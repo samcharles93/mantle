@@ -118,7 +118,7 @@ mantle serve --models-path "$MANTLE_MODELS_DIR" --decide-model gemma-3-270m-it.k
 Endpoints:
 - `GET /healthz` — server and slot residency status
 - `GET /v1/models` — discovered `.mcf` catalog and active slots
-- `POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — Responses API (SSE streaming, tool calls, reasoning, `previous_response_id` KV reuse)
+- `POST /v1/responses`, `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`, `DELETE /v1/responses/{id}` — Responses API (SSE streaming, `background: true` async polling and resumable streams, tool calls, reasoning, `previous_response_id` KV reuse)
 - `POST /v1/chat/completions` — Chat Completions (SSE streaming, `stream_options.include_usage`)
 - `POST /v1/decisions` — zero-decode logit scoring for `predicate`, `choice`, and `score` questions (uses native calibrated System One inference when backed by a Decision Model such as `LiquidAI/d1-2B`)
 - `POST /v1/systemone` — native Decision Model System One endpoint (`noul`, `choice`, `multiple` choice, `score`, pointer `text`/`number`/`date` extraction, and grid `number` estimation with packed `set` attention and embedded `calibration.json`)

@@ -67,6 +67,7 @@ impl Drop for CancelOnDrop {
 pub(crate) struct EventStream {
     model_id: String,
     rx: tokio_mpsc::Receiver<StreamEvent>,
+    started: Arc<AtomicBool>,
     _cancel: CancelOnDrop,
 }
 
@@ -74,17 +75,30 @@ impl EventStream {
     pub(crate) fn new(
         model_id: String,
         rx: tokio_mpsc::Receiver<StreamEvent>,
+        started: Arc<AtomicBool>,
         cancel: CancelOnDrop,
     ) -> Self {
         Self {
             model_id,
             rx,
+            started,
             _cancel: cancel,
         }
     }
 
     pub(crate) fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    /// Returns the shared flag flipped to `true` once the worker dequeues and
+    /// starts executing this job.
+    pub(crate) fn started_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.started)
+    }
+
+    /// Returns the shared cancellation flag checked by the worker and engine.
+    pub(crate) fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self._cancel.0)
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<StreamEvent> {
@@ -2197,6 +2211,7 @@ enum WorkerCommand {
     Generate {
         target: ResolvedModel,
         job: GenerateJob,
+        started: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         tx: tokio_mpsc::Sender<StreamEvent>,
     },
@@ -2370,17 +2385,24 @@ impl SlotPool {
             .unwrap_or(self.default_sampling);
         job.sampling = job.sampling.or(sampling_defaults);
         let model_id = target.id.clone();
+        let started = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) =
             tokio_mpsc::channel::<StreamEvent>(if job.final_only { 1 } else { 64 });
         let cmd = WorkerCommand::Generate {
             target,
             job,
+            started: Arc::clone(&started),
             cancel: Arc::clone(&cancel),
             tx: event_tx,
         };
         send_bounded(&self.main_tx, cmd, "main")?;
-        Ok(EventStream::new(model_id, event_rx, CancelOnDrop(cancel)))
+        Ok(EventStream::new(
+            model_id,
+            event_rx,
+            started,
+            CancelOnDrop(cancel),
+        ))
     }
 
     fn resolve_decision_target(
@@ -2687,12 +2709,14 @@ fn run_main_worker(
             WorkerCommand::Generate {
                 target,
                 job,
+                started,
                 cancel,
                 tx,
             } => {
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
+                started.store(true, Ordering::Release);
                 if let Err(err) = ensure_loaded(
                     &mut active,
                     &target,
@@ -2723,9 +2747,13 @@ fn run_main_worker(
                             Ok(WorkerCommand::Generate {
                                 target: next_target,
                                 job: next_job,
+                                started: next_started,
                                 cancel: next_cancel,
                                 tx: next_tx,
                             }) if next_target.id == target_id && next_job.media.is_empty() => {
+                                if !next_cancel.load(Ordering::Relaxed) {
+                                    next_started.store(true, Ordering::Release);
+                                }
                                 Some(BatchGenerateRequest {
                                     job: next_job,
                                     cancel: next_cancel,
@@ -2905,6 +2933,7 @@ pub(crate) mod tests {
         pub stop_reason: &'static str,
         pub decide_logits: Vec<Vec<f32>>,
         pub system_one_answers: Option<serde_json::Map<String, serde_json::Value>>,
+        pub generate_error: Option<ApiError>,
     }
 
     impl Default for MockProfile {
@@ -2917,6 +2946,7 @@ pub(crate) mod tests {
                 stop_reason: "eos",
                 decide_logits: Vec::new(),
                 system_one_answers: None,
+                generate_error: None,
             }
         }
     }
@@ -2925,6 +2955,7 @@ pub(crate) mod tests {
         id: String,
         events: Arc<Mutex<Vec<LifecycleEvent>>>,
         gate: Option<Arc<Barrier>>,
+        pause_gate: Option<Arc<Barrier>>,
         saw_cancel: Arc<AtomicBool>,
         profile: Arc<Mutex<MockProfile>>,
         recorded_jobs: Arc<Mutex<Vec<GenerateJob>>>,
@@ -2968,6 +2999,9 @@ pub(crate) mod tests {
         ) -> Result<GenerateOutcome, ApiError> {
             self.recorded_jobs.lock().unwrap().push(job.clone());
             let profile = self.profile.lock().unwrap().clone();
+            if let Some(err) = profile.generate_error {
+                return Err(err);
+            }
 
             // Simulate KV prefix matching across turns using per-message signatures.
             let prompt_sig: Vec<String> = job
@@ -3017,6 +3051,12 @@ pub(crate) mod tests {
                 }
             } else if !profile.tool_calls.is_empty() {
                 emit(StreamEvent::ToolCalls(profile.tool_calls.clone()));
+            }
+            if let Some(pause_gate) = &self.pause_gate {
+                pause_gate.wait();
+                if cancel.load(Ordering::Relaxed) {
+                    self.saw_cancel.store(true, Ordering::Relaxed);
+                }
             }
             if let Some(gate) = &self.gate {
                 gate.wait();
@@ -3116,6 +3156,7 @@ pub(crate) mod tests {
     pub(crate) struct MockLoader {
         pub events: Arc<Mutex<Vec<LifecycleEvent>>>,
         pub gate: Option<Arc<Barrier>>,
+        pub pause_gate: Option<Arc<Barrier>>,
         pub saw_cancel: Arc<AtomicBool>,
         pub profile: Arc<Mutex<MockProfile>>,
         pub recorded_jobs: Arc<Mutex<Vec<GenerateJob>>>,
@@ -3129,6 +3170,7 @@ pub(crate) mod tests {
             Self {
                 events: Arc::new(Mutex::new(Vec::new())),
                 gate: None,
+                pause_gate: None,
                 saw_cancel: Arc::new(AtomicBool::new(false)),
                 profile: Arc::new(Mutex::new(MockProfile::default())),
                 recorded_jobs: Arc::new(Mutex::new(Vec::new())),
@@ -3158,6 +3200,7 @@ pub(crate) mod tests {
                 id: model_id.to_string(),
                 events: Arc::clone(&self.events),
                 gate: self.gate.clone(),
+                pause_gate: self.pause_gate.clone(),
                 saw_cancel: Arc::clone(&self.saw_cancel),
                 profile: Arc::clone(&self.profile),
                 recorded_jobs: Arc::clone(&self.recorded_jobs),
@@ -3938,6 +3981,7 @@ pub(crate) mod tests {
                     path: tiny_path(),
                 },
                 job,
+                started: Arc::new(AtomicBool::new(false)),
                 cancel: Arc::new(AtomicBool::new(false)),
                 tx: events,
             })
@@ -4818,6 +4862,7 @@ pub(crate) mod tests {
         tx.send(WorkerCommand::Generate {
             target: target.clone(),
             job: make_turn_job(),
+            started: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             tx: ev_tx1,
         })
@@ -4841,6 +4886,7 @@ pub(crate) mod tests {
         tx.send(WorkerCommand::Generate {
             target,
             job: make_turn_job(),
+            started: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             tx: ev_tx2,
         })
