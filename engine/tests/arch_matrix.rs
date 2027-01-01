@@ -24,9 +24,9 @@ use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, agnes_moe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
     gemma3_conditional_spec, gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec,
     granite_spec, inkling2_spec, lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec,
-    llama_spec, minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
-    nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec,
-    qwen35_spec, smol_lm3_spec, zaya_spec,
+    llama_spec, minicpm5_moe_spec, minicpmo_spec, mistral_spec, mistral3_spec, mistral5_spec,
+    muse_glimmer_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec,
+    qwen35_moe_spec, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 use mcf::DType;
 
@@ -99,6 +99,12 @@ fn entries() -> Vec<Entry> {
             spec: qwen35_moe_spec,
             profile: Profile::DeltaNet,
             notes: "`delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported)",
+        },
+        Entry {
+            spec_fn: "minicpmo_spec",
+            spec: minicpmo_spec,
+            profile: Profile::DeltaNet,
+            notes: "`delta_net` + `fused_q_gate` + per-expert MoE under `llm.` (text slice)",
         },
         Entry {
             spec_fn: "qwen4_moe_spec",

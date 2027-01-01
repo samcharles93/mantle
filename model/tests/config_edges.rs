@@ -887,6 +887,61 @@ fn multi_tower_vision_fields_and_top_level_mrope_preserve_defaults_on_null() {
 }
 
 #[test]
+fn minicpmo_published_config_detects_the_wrapped_qwen35_moe_spec() {
+    let raw = br#"{
+        "architectures": ["MiniCPMO"],
+        "model_type": "minicpmo",
+        "text_model_type": "qwen3_5_moe_text",
+        "mrope_mode": "canvas",
+        "attn_output_gate": true,
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "layer_types": [
+            "linear_attention", "linear_attention", "linear_attention", "full_attention"
+        ],
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": false,
+        "rope_parameters": {
+            "rope_theta": 10000000,
+            "rope_type": "default",
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": true,
+            "mrope_section": [11, 11, 10]
+        }
+    }"#;
+    let mut cfg = load_hf_config_bytes(raw).expect("minicpmo config");
+    assert_eq!(cfg.text_model_type, "qwen3_5_moe_text");
+    assert!(cfg.attn_output_gate);
+    assert!((cfg.partial_rotary_factor - 0.25).abs() < 1e-12);
+    let rope = cfg.rope_parameters.as_ref().expect("rope_parameters");
+    assert_eq!(rope.rope_theta, 10_000_000.0);
+    assert_eq!(rope.mrope_section, vec![11, 11, 10]);
+    let spec = detect_arch(&mut cfg).expect("detect minicpmo");
+    assert_eq!(spec.name, "minicpmo");
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate
+    );
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert_eq!(spec.moe_router_norm_eps, 0.0);
+}
+
+#[test]
 fn full_attention_lookup_uses_the_normalized_layer_type() {
     let layer_types = vec!["conv".to_string(), "full_attention".to_string()];
     assert!(!is_full_attention_layer_type(&layer_types, 0));

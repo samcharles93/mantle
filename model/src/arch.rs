@@ -17,8 +17,8 @@ use crate::modelspec::{
     ArchSpec, afmoe_spec, agnes_moe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
     gemma3_conditional_spec, gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec,
     granite_spec, inkling2_spec, lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec,
-    llama_spec, minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
-    nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_moe_spec,
+    llama_spec, minicpm5_moe_spec, minicpmo_spec, mistral_spec, mistral3_spec, mistral5_spec,
+    muse_glimmer_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_moe_spec,
     qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 
@@ -339,6 +339,10 @@ pub struct HFConfig {
     pub model_type: String,
     #[serde(default, deserialize_with = "null_or")]
     pub architectures: Vec<String>,
+    /// The wrapped text decoder's model type when the top-level config is a
+    /// multimodal wrapper (MiniCPM-o's `text_model_type`).
+    #[serde(default, deserialize_with = "null_or")]
+    pub text_model_type: String,
 
     #[serde(default, deserialize_with = "null_or")]
     pub block_dim: i64,
@@ -1262,9 +1266,23 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// True when the config names a MiniCPM-o wrapper whose text decoder is the
+/// Qwen3.5-MoE stack (`model_type: "minicpmo"` / `MiniCPMO` or
+/// `text_model_type: "qwen3_5_moe_text"`).
+pub fn is_minicpmo_config(cfg: &HFConfig) -> bool {
+    let matches = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.contains("minicpmo") || lower.contains("minicpm_o")
+    };
+    matches(&cfg.model_type)
+        || cfg.architectures.iter().any(|arch| matches(arch))
+        || matches(&cfg.text_model_type)
+}
+
 /// True when the config names a Qwen3.5-MoE architecture
 /// (`model_type: "qwen3_5_moe"` / `"qwen3_5_moe_text"` or
-/// `Qwen3_5MoeForConditionalGeneration` / `Qwen3_5MoeForCausalLM`).
+/// `Qwen3_5MoeForConditionalGeneration` / `Qwen3_5MoeForCausalLM`). A
+/// MiniCPM-o text wrapper carries the same decoder and defaults.
 pub fn is_qwen35_moe_config(cfg: &HFConfig) -> bool {
     let matches = |value: &str| {
         let lower = value.trim().to_ascii_lowercase();
@@ -1272,7 +1290,10 @@ pub fn is_qwen35_moe_config(cfg: &HFConfig) -> bool {
             || lower.contains("qwen35_moe")
             || lower.contains("qwen3_5moe")
     };
-    matches(&cfg.model_type) || cfg.architectures.iter().any(|arch| matches(arch))
+    is_minicpmo_config(cfg)
+        || matches(&cfg.model_type)
+        || cfg.architectures.iter().any(|arch| matches(arch))
+        || matches(&cfg.text_model_type)
 }
 
 /// Applies the HF `Qwen3_5MoeTextConfig` defaults omitted from `config.json`.
@@ -2106,6 +2127,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         && !has_arch("lfm2_moe")
         && !has_arch("lfm2moe")
         && !has_arch("minicpm5")
+        && !is_minicpmo_config(cfg)
         && !has_arch("zaya")
     {
         return Err(ModelError::MoeUnsupported);
@@ -2152,6 +2174,11 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if is_agnes_moe_config(cfg) {
         return Ok(agnes_moe_spec());
+    }
+    if is_minicpmo_config(cfg) {
+        // Must precede the qwen3_5_moe arm: the wrapper's text model type is
+        // `qwen3_5_moe_text`, but its tensor names live under `llm.model.`.
+        return Ok(minicpmo_spec());
     }
     if is_qwen4_config(cfg) {
         return Ok(qwen4_moe_spec());

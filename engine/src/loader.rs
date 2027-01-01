@@ -1644,6 +1644,7 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
             || tag.contains("gemma2")
             || tag.contains("gemma3")
             || tag.contains("qwen3_5")
+            || tag.contains("minicpmo")
             || tag.contains("qwen4_moe")
             || tag.contains("qwen4_exp")
             || tag.contains("agnes_moe")
@@ -1753,6 +1754,7 @@ fn ensure_supported_arch(spec: &ArchSpec, cfg: &HFConfig) -> Result<(), LoadErro
         | "gemma4"
         | "qwen3_5"
         | "qwen3_5_moe"
+        | "minicpmo"
         | "granite"
         | "granitemoehybrid"
         | "falcon_h1"

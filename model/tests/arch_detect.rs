@@ -80,6 +80,72 @@ fn detect_qwen35_moe_vlm_and_text_variants() {
 }
 
 #[test]
+fn detect_minicpmo_wrapper_selects_the_llm_prefixed_separate_moe_spec() {
+    let mut wrapped = cfg("minicpmo", &["MiniCPMO"]);
+    wrapped.text_model_type = "qwen3_5_moe_text".to_string();
+    wrapped.num_experts = 256;
+    let spec = detect_arch(&mut wrapped).expect("minicpmo");
+    assert_eq!(spec.name, "minicpmo");
+    assert_eq!(
+        name(&spec.names.wq, 3),
+        "llm.model.layers.3.self_attn.q_proj.weight"
+    );
+    assert_eq!(
+        name(&spec.names.delta_qkv_proj, 0),
+        "llm.model.layers.0.linear_attn.in_proj_qkv.weight"
+    );
+    assert_eq!(spec.names.embedding, "llm.model.embed_tokens.weight");
+    assert_eq!(spec.names.output_norm, "llm.model.norm.weight");
+    assert_eq!(
+        name(&spec.names.moe_router, 0),
+        "llm.model.layers.0.mlp.gate.weight"
+    );
+    assert_eq!(
+        spec.names.moe_expert_gate.as_ref().expect("expert gate")(0, 7),
+        "llm.model.layers.0.mlp.experts.7.gate_proj.weight"
+    );
+    assert_eq!(
+        spec.names.moe_expert_up.as_ref().expect("expert up")(0, 7),
+        "llm.model.layers.0.mlp.experts.7.up_proj.weight"
+    );
+    assert_eq!(
+        spec.names.moe_expert_down.as_ref().expect("expert down")(0, 7),
+        "llm.model.layers.0.mlp.experts.7.down_proj.weight"
+    );
+    assert!(spec.names.moe_experts_gate_up.is_none());
+    assert!(spec.names.moe_experts_down.is_none());
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate
+    );
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert_eq!(
+        spec.moe_router_norm_eps, 0.0,
+        "Qwen3.5 router divides by the bare top-k sum"
+    );
+    let outs = (spec.names.output_candidates.as_ref().expect("outputs"))();
+    assert_eq!(
+        outs,
+        vec![
+            "llm.lm_head.weight",
+            "llm.model.lm_head.weight",
+            "llm.model.embed_tokens.weight",
+        ]
+    );
+
+    // A config that carries only the wrapped model type still finds the arm.
+    let mut by_text = cfg("", &[]);
+    by_text.text_model_type = "qwen3_5_moe_text".to_string();
+    assert_eq!(
+        detect_arch(&mut by_text).expect("detect").name,
+        "qwen3_5_moe"
+    );
+}
+
+#[test]
 fn load_merges_text_config_attn_output_gate() {
     let raw = br#"{
         "model_type": "qwen3_5",

@@ -950,6 +950,104 @@ fn qwen3_5_moe_matches_the_tiny_oracle() {
     assert!(TOL < bias_error, "fixture cannot see dt_bias");
 }
 
+/// MiniCPM-o 5.5 against the tiny reference: the wrapped Qwen3.5-MoE decoder
+/// under `llm.`, with one gate/up/down weight per expert and a gated shared
+/// expert, through the production loader and token loop.
+#[test]
+fn minicpmo_matches_the_tiny_oracle() {
+    use crate::runtime::MoEExperts;
+
+    let container = oracle_path("minicpmo", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("minicpmo", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let input_ids: Vec<i32> = doc["input_ids"][0]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|id| id.as_i64().expect("token") as i32)
+        .collect();
+    const TOL: f32 = 1e-5;
+
+    let opened = crate::loader::open_container(&container).expect("open container");
+    assert_eq!(opened.spec.name, "minicpmo", "arch dispatch");
+    assert_eq!(
+        opened.spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate
+    );
+    assert_eq!(
+        opened.spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert_eq!(opened.spec.moe_router_norm_eps, 0.0);
+    let opts = crate::loader::LoadOptions::default();
+    let load = || crate::loader::load_model(&container, 0, &opts).expect("load model");
+    let instance = load();
+    assert_eq!(
+        instance
+            .layers
+            .iter()
+            .filter(|layer| layer.delta_net.is_some())
+            .count(),
+        3
+    );
+    for (layer, loaded) in instance.layers.iter().enumerate() {
+        let moe = loaded.moe.as_ref().expect("every layer has MoE");
+        assert!(loaded.ffn_up.is_none(), "layer {layer}: no dense FFN");
+        assert!(
+            matches!(moe.experts, MoEExperts::Separate(_)),
+            "layer {layer}: per-expert layout"
+        );
+        assert!(
+            moe.shared
+                .as_ref()
+                .and_then(|shared| shared.output_gate.as_ref())
+                .is_some(),
+            "layer {layer}: gated shared expert"
+        );
+    }
+
+    let (residual, mixer, logits) = qwen3_5_tiny_gaps(instance, &doc, &input_ids);
+    println!("minicpmo tiny: residual {residual:.3e}, mixer {mixer:.3e}, logits {logits:.3e}");
+    assert!(residual < TOL, "residual {residual:.3e}");
+    assert!(mixer < TOL, "mixer {mixer:.3e}");
+    assert!(logits < TOL, "final logits {logits:.3e}");
+
+    let mut swapped = load();
+    let MoEExperts::Separate(experts) =
+        &mut swapped.layers[0].moe.as_mut().expect("layer 0 moe").experts
+    else {
+        panic!("layer 0 is separate layout")
+    };
+    let crate::runtime::MoEExpert { gate, up, .. } = &mut experts[0];
+    std::mem::swap(gate, up);
+    let (layout_error, ..) = qwen3_5_tiny_gaps(swapped, &doc, &input_ids);
+    let mut ungated = load();
+    ungated.layers[0]
+        .moe
+        .as_mut()
+        .expect("layer 0 moe")
+        .shared
+        .as_mut()
+        .expect("shared expert")
+        .output_gate = None;
+    let (gate_error, ..) = qwen3_5_tiny_gaps(ungated, &doc, &input_ids);
+    println!(
+        "minicpmo tiny discrimination: swapped gate/up {layout_error:.3e}, dropped shared gate {gate_error:.3e}"
+    );
+    assert!(TOL < layout_error, "fixture cannot see the separate layout");
+    assert!(
+        TOL < gate_error,
+        "fixture cannot see the shared output gate"
+    );
+}
+
 /// MiniCPM5-MoE against the tiny reference: the gated grouped-query
 /// attention, the dense first layer, the DeepSeek-style router with its
 /// selection bias and scale, the shared expert beside the routed experts,

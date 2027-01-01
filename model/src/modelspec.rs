@@ -720,6 +720,28 @@ pub(crate) fn qwen35_moe_spec_prefixed(P: &str) -> ArchSpec {
     spec
 }
 
+/// MiniCPM-o 5.5 (`minicpmo`): the Qwen3.5-MoE text decoder under the outer
+/// `llm.` prefix, with one weight per expert and projection rather than the
+/// stacked tensors `Qwen3_5MoeForConditionalGeneration` ships. The published
+/// checkpoint carries compressed-tensors W4A16 weights, which
+/// `mantle pack` imports as `gq4-128` under these per-expert names.
+pub fn minicpmo_spec() -> ArchSpec {
+    let mut spec = qwen35_moe_spec_prefixed("llm.model.");
+    spec.name = "minicpmo".to_string();
+    spec.names.output_candidates = outputs(&[
+        "llm.lm_head.weight",
+        "llm.model.lm_head.weight",
+        "llm.model.embed_tokens.weight",
+    ]);
+    spec.names.moe_experts_gate_up = None;
+    spec.names.moe_experts_down = None;
+    spec.names.moe_expert_gate = n2("llm.model.layers.%d.mlp.experts.%d.gate_proj.weight");
+    spec.names.moe_expert_up = n2("llm.model.layers.%d.mlp.experts.%d.up_proj.weight");
+    spec.names.moe_expert_down = n2("llm.model.layers.%d.mlp.experts.%d.down_proj.weight");
+    spec.moe_expert_layout = MoEExpertLayout::Separate;
+    spec
+}
+
 /// Qwen4 hybrid (`qwen4_moe`): Qwen3.5's DeltaNet and gated attention with
 /// parallel residual streams in place of the layer norms, a softmax-routed MoE
 /// with stacked halves-ordered experts and a gated shared expert on every

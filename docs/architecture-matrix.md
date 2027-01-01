@@ -11,6 +11,7 @@
 | `qwen3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only (retiring) |
 | `qwen35_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` |
 | `qwen35_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported) |
+| `minicpmo_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + per-expert MoE under `llm.` (text slice) |
 | `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported) |
 | `agnes_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `qwen4_moe` layout with `agnes_*` layer types (`delta_net` + `qsa_indexer` + `ngram_embed`) |
 | `qwen4_mtp_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [x] | Prediction block (not a standalone decoder) |
