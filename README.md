@@ -146,7 +146,7 @@ mantle pack /path/to/model /work/models/mcf/MyModel.mcf
 | `tq-64` / `tq-128` / `tq-256` | ~1.88 / 1.75 / 1.69 bpw | Yes | Yes | Packed ternary (`RawTable`) |
 | `gqN-G` | ~2..8 bpw | No | No | CPU-only (also produced when importing compressed-tensors checkpoints) |
 
-Only `nq4`, `tq`, and `tc` consume `--calibration` and `--importance`. Legacy `q4`, `k2`, `k3`, and `uq*` containers still load on CPU, but producing new ones is retired in favour of `k4`, `tc2-*`, `tc3-*`, `tq-*`, and `nq4-*`.
+Only `nq4`, `tq`, and `tc` consume `--calibration` and `--importance`. Legacy `q4` containers still load, though producing new ones is retired in favour of `k4` and `nq4-*`. Early `k2`, `k3`, `uq*`, `int4`, and `int8` formats have been removed (their dtype codes remain reserved; see [DECISIONS.md](DECISIONS.md) ADR-034).
 
 ### Single-command mixed-precision quantisation
 

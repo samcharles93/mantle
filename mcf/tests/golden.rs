@@ -8,8 +8,8 @@ use mcf::{
     TensorIndex, TensorIndexRecord, WriteTarget, Writer, bf16_from_f32,
     decode_audio_tokenizer_section, encode_audio_tokenizer_section, encode_gq_payload,
     encode_gq_tensor, encode_k_tensor, encode_model_info, encode_q_tensor,
-    encode_quant_info_section, encode_tensor_index_section, encode_uq_payload, encode_uq_tensor,
-    gq_dtype, gq_payload_layout_for, uq_payload_layout_for,
+    encode_quant_info_section, encode_tensor_index_section, gq_dtype, gq_payload_layout_for,
+    validate_tensor_store,
 };
 use serde::Deserialize;
 
@@ -347,34 +347,13 @@ fn golden_payload_encoders_match_fixture() {
             }
             "c_k4.weight" => encode_k_tensor(&src, rows, cols, 4).expect("k4"),
             "d_q4.weight" => encode_q_tensor(&src, rows, cols, 4).expect("q4"),
-            "e_uq4.weight" => {
-                let dtype = DType::UQ4;
-                let layout = uq_payload_layout_for(&tensor.shape, dtype).expect("layout");
-                let levels = layout.codebook_elems as usize;
-                let codebooks: Vec<f32> = (0..layout.super_count as usize * levels)
-                    .map(|i| (i % levels) as f32 * 0.125 - 1.0)
-                    .collect();
-                let scales: Vec<f32> = (0..layout.total_blocks as usize)
-                    .map(|i| 0.01 * (i + 1) as f32)
-                    .collect();
-                let indices: Vec<u8> = (0..rows * cols).map(|i| (i % levels) as u8).collect();
-                encode_uq_payload(&tensor.shape, dtype, &codebooks, &scales, &indices)
-                    .expect("uq payload")
-            }
             "f_gqt.weight" => {
                 let (dtype, payload) =
                     encode_gq_tensor(&src, rows, cols, 4, 64).expect("gq tensor");
                 assert_eq!(dtype.0, tensor.dtype);
                 payload
             }
-            "g_uqt.weight" => {
-                let (dtype, payload) =
-                    encode_uq_tensor(&src, rows, cols, 4, None).expect("uq tensor");
-                assert_eq!(dtype.0, tensor.dtype);
-                payload
-            }
             "h_q8.weight" => encode_q_tensor(&src, rows, cols, 8).expect("q8"),
-            "i_k3.weight" => encode_k_tensor(&src, rows, cols, 3).expect("k3"),
             other => panic!("unexpected tensor {other}"),
         };
         assert_eq!(
@@ -408,10 +387,14 @@ fn golden_writer_reproduces_container() {
         "writer output differs from Go container"
     );
 
-    // The written container parses to the same header and directory.
+    // The written container parses to the same header and directory and passes
+    // full tensor-store validation.
     let reparsed = File::from_bytes(written).expect("reparsed");
     assert_eq!(reparsed.header(), file.header());
     assert_eq!(reparsed.sections(), file.sections());
+    let index_bytes = section_bytes(&reparsed, SectionType::TENSOR_INDEX);
+    let index = TensorIndex::parse(&index_bytes).expect("index parses");
+    validate_tensor_store(&reparsed, &index).expect("golden tensor store validates");
 }
 
 #[test]

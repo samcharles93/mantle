@@ -6117,11 +6117,6 @@ fn weight_from_mat_with_pool(
                 packed4x8: None,
             };
             if quant_cache_wanted(other, opts) {
-                if other.is_uq() {
-                    return Err(LoadError::Unsupported(format!(
-                        "{name}: UQ codebook quant cache is outside this unit"
-                    )));
-                }
                 let build = || {
                     build_quant_cache(&quant).map_err(|message| LoadError::Quant {
                         name: name.to_string(),

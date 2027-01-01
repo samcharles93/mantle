@@ -282,8 +282,6 @@ pub fn k_dtype_for_bits(bits: u32) -> Result<DType> {
     match bits {
         6 => Ok(DType::K6),
         4 => Ok(DType::K4),
-        3 => Ok(DType::K3),
-        2 => Ok(DType::K2),
         _ => Err(McfError::InvalidInput("mcf: unsupported k* bit width")),
     }
 }
@@ -414,7 +412,7 @@ pub fn pack_q8_packed(
     Ok(payload)
 }
 
-/// Encodes a row-major rank-2 tensor as a k2, k3, k4 or k6 payload.
+/// Encodes a row-major rank-2 tensor as a k4 or k6 payload.
 pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
     let dtype = k_dtype_for_bits(bits)?;
     check_encode_shape(src, rows, cols)?;

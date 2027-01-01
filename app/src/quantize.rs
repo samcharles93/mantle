@@ -1238,16 +1238,14 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         ));
     }
     if trimmed == "k3" {
-        // The reader still loads k3 containers; only producing them stopped.
         return Err(QuantizeError::invalid(
-            "method \"k3\" is retired: tc3-64 runs natively on CUDA and uses calibration; \
+            "method \"k3\" was removed: tc3-64 runs natively on CUDA and uses calibration; \
              use tc3-64 or tc3-128",
         ));
     }
     if trimmed == "k2" {
-        // The reader still loads k2 containers; only producing them stopped.
         return Err(QuantizeError::invalid(
-            "method \"k2\" is retired: tc2-64 and tq-64 run natively on CUDA and use calibration; \
+            "method \"k2\" was removed: tc2-64 and tq-64 run natively on CUDA and use calibration; \
              use tc2-64 or tq-64",
         ));
     }
@@ -1263,9 +1261,9 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         });
     }
     if trimmed == "int8" || trimmed == "int4" {
-        return Err(QuantizeError::invalid(
-            "int* quantization is reserved for activations and is not implemented",
-        ));
+        return Err(QuantizeError::invalid(format!(
+            "method {value:?} was removed: int8 and int4 were never implemented and their dtype codes are reserved"
+        )));
     }
 
     if trimmed.starts_with("gq") {
@@ -1276,9 +1274,8 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     }
 
     if trimmed.starts_with("uq") {
-        // The reader still loads uq* containers; only producing them stopped.
         return Err(QuantizeError::invalid(format!(
-            "method {value:?} is retired: tc2-64, tc3-64 and nq4-32 run natively on CUDA \
+            "method {value:?} was removed: tc2-64, tc3-64 and nq4-32 run natively on CUDA \
              without codebook overhead; use tc2-64, tc3-64 or nq4-32"
         )));
     }
@@ -3136,13 +3133,22 @@ mod tests {
         let method = parse_quant_method("GQ2-32").expect("gq2-32");
         assert_eq!(method.name, "gq2-32");
 
-        for retired in ["q4", "k2", "k3", "uq2", "uq3", "uq4", "uq6"] {
-            let err = parse_quant_method(retired)
-                .expect_err("method must be retired")
+        let q4_err = parse_quant_method("q4")
+            .expect_err("q4 must be retired")
+            .to_string();
+        assert!(
+            q4_err.contains("retired"),
+            "q4 error should say retired: {q4_err}"
+        );
+        for removed in [
+            "k2", "k3", "int4", "int8", "uq2", "uq3", "uq4", "uq5", "uq6", "uq7", "uq8",
+        ] {
+            let err = parse_quant_method(removed)
+                .expect_err("method must be removed")
                 .to_string();
             assert!(
-                err.contains("retired"),
-                "{retired} error should say retired: {err}"
+                err.contains("removed"),
+                "{removed} error should say removed: {err}"
             );
         }
 

@@ -18,9 +18,9 @@ pub(crate) const BASE_MINOR: u16 = 2;
 /// Highest header minor version this reader implements.
 pub const CURRENT_MINOR: u16 = 8;
 
-/// Bit 0: quantized tensor payloads follow the 64-byte internal sub-region
-/// alignment rules. Required for files containing `q*`, `k*`, `uq*`, `gq*`,
-/// `nvfp4`, `mxfp8`, `mxfp4`, `nq4`, `tq`, `tc*`, `aq*`, or `int*` tensors.
+/// Bit 0: quantised tensor payloads follow the 64-byte internal sub-region
+/// alignment rules. Required for files containing `q*`, `k*`, `gq*`,
+/// `nvfp4`, `mxfp8`, `mxfp4`, `nq4`, `tq`, `tc*`, or `aq*` tensors.
 pub const FLAG_TENSOR_DATA_ALIGNED64: u64 = 1 << 0;
 
 /// Parsed fixed file header.

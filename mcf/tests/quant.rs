@@ -1,14 +1,14 @@
 //! Quantization payload, codec and metadata tests.
 
 use mcf::{
-    DType, FLAG_TENSOR_DATA_ALIGNED64, File, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE,
+    AqForm, DType, FLAG_TENSOR_DATA_ALIGNED64, File, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE,
     QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantInfo, QuantRecord, SectionType,
-    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
-    decode_gq_row, decode_uq_row, encode_gq_payload, encode_gq_tensor, encode_k_tensor,
-    encode_q_tensor, encode_quant_info_section, encode_tensor_index_section, encode_uq_payload,
-    encode_uq_tensor, expected_tensor_size, float32_to_fp16, fp16_to_f32, gq_dtype, gq_name,
-    gq_params, gq_payload_layout_for, is_gq_dtype, is_uq_dtype, quant_payload_size, uq_bits,
-    uq_dtype_for_bits, uq_payload_layout_for, validate_quant_record, validate_tensor_store,
+    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32,
+    bf16_to_f32, decode_gq_row, encode_aq_tensor, encode_gq_payload, encode_gq_tensor,
+    encode_k_tensor, encode_nq_tensor, encode_q_tensor, encode_quant_info_section,
+    encode_tc_tensor, encode_tensor_index_section, encode_tq_tensor, expected_tensor_size,
+    gq_dtype, gq_name, gq_params, gq_payload_layout_for, is_gq_dtype, nq_dtype, quant_payload_size,
+    tc_dtype, tq_dtype, validate_quant_index, validate_quant_record, validate_tensor_store,
 };
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -94,7 +94,7 @@ fn gq_dtype_registry() {
             seen.push(dtype);
             assert_eq!(gq_params(dtype), Some((bits, group)));
             assert!(dtype.requires_aligned64());
-            assert!(!is_uq_dtype(dtype));
+            assert!(!dtype.is_removed());
             assert_eq!(gq_name(dtype), Some(format!("gq{bits}-{group}")));
         }
     }
@@ -104,7 +104,7 @@ fn gq_dtype_registry() {
     for dtype in [
         DType::Q4,
         DType::K4,
-        DType::UQ4,
+        DType(0x0042),
         DType(0x0057),
         DType(0x004F),
         DType(0x0077),
@@ -250,157 +250,274 @@ fn bf16_helpers() {
     }
 }
 
-// ---------------------------------------------------------------- uq*
+// ---------------------------------------------------------------- removed dtypes
+
+const REMOVED_DTYPES: &[(u16, &str)] = &[
+    (0x0010, "int8"),
+    (0x0011, "int4"),
+    (0x0032, "k3"),
+    (0x0033, "k2"),
+    (0x0040, "uq2"),
+    (0x0041, "uq3"),
+    (0x0042, "uq4"),
+    (0x0043, "uq5"),
+    (0x0044, "uq6"),
+    (0x0045, "uq7"),
+    (0x0046, "uq8"),
+];
 
 #[test]
-fn uq_codec_round_trip() {
-    for dtype in [
-        DType::UQ2,
-        DType::UQ3,
-        DType::UQ4,
-        DType::UQ5,
-        DType::UQ6,
-        DType::UQ7,
-        DType::UQ8,
-    ] {
-        let bits = uq_bits(dtype).expect("bits");
-        let (rows, cols) = (3u64, 96u64);
-        let layout = uq_payload_layout_for(&[rows, cols], dtype).expect("layout");
-        let size = quant_payload_size(&[rows, cols], dtype).expect("size");
-        assert_eq!(layout.total_bytes, size);
+fn removed_dtypes_are_reserved_and_rejected_cleanly() {
+    for &(code, name) in REMOVED_DTYPES {
+        let dt = DType(code);
+        assert!(dt.is_removed(), "0x{code:04X} must be marked removed");
+        assert_eq!(dt.removed_name(), Some(name));
+        assert!(!dt.requires_aligned64());
+        assert_eq!(dt.to_string(), format!("{name} (removed)"));
 
-        let cb_elems = 1u64 << bits;
-        let mut codebooks = vec![0f32; (layout.super_count * cb_elems) as usize];
-        for (i, value) in codebooks.iter_mut().enumerate() {
-            *value = (i as u64 % cb_elems) as f32 * 0.25 - 2.0;
-        }
-        let scales: Vec<f32> = (0..layout.total_blocks)
-            .map(|i| 0.01 * (i + 1) as f32)
-            .collect();
-        let indices: Vec<u8> = (0..rows * cols).map(|i| (i % cb_elems) as u8).collect();
-        let payload =
-            encode_uq_payload(&[rows, cols], dtype, &codebooks, &scales, &indices).expect("encode");
-        assert_eq!(payload.len() as u64, size);
+        let err = quant_payload_size(&[2, 64], dt).expect_err("payload size rejected");
+        assert!(
+            matches!(err, McfError::RemovedDType(got) if got == dt),
+            "{err}"
+        );
+        assert!(err.to_string().contains(name), "{err}");
 
-        let mut dst = vec![0f32; cols as usize];
-        for r in 0..rows as usize {
-            decode_uq_row(&payload, &layout, r, cols as usize, &mut dst).expect("decode");
-            for c in 0..cols as usize {
-                let block = r * layout.blocks_per_row as usize + c / 32;
-                let super_block = r * layout.super_blocks_per_row as usize + (c / 32) / 8;
-                let index = indices[r * cols as usize + c] as u64;
-                let want_scale = fp16_to_f32(float32_to_fp16(scales[block]));
-                let want_cb = fp16_to_f32(float32_to_fp16(
-                    codebooks[super_block * cb_elems as usize + index as usize],
-                ));
-                assert!((dst[c] - want_scale * want_cb).abs() <= 1e-6);
+        let err = expected_tensor_size(&[2, 64], dt).expect_err("expected size rejected");
+        assert!(
+            matches!(err, McfError::RemovedDType(got) if got == dt),
+            "{err}"
+        );
+
+        // QuantInfo rejects removed dtypes on both parse and write rather than
+        // treating them as unknown future methods.
+        let rec = QuantRecord {
+            tensor_index: 0,
+            method: code as u8,
+            domain: QuantDomain::Weights as u8,
+            block_size: 32,
+            super_size: 256,
+            min_clip: -1.0,
+            max_clip: 1.0,
+        };
+        assert!(matches!(
+            validate_quant_record(&rec),
+            Err(McfError::RemovedDType(got)) if got == dt
+        ));
+        assert!(encode_quant_info_section(&[rec]).is_err());
+
+        let raw_qi = raw_quant_info_bytes(&[rec]);
+        let err = QuantInfo::parse(&raw_qi).expect_err("QuantInfo::parse rejects removed");
+        assert!(
+            matches!(err, McfError::RemovedDType(got) if got == dt),
+            "{err}"
+        );
+
+        // A container carrying a removed dtype (with or without QuantInfo) is
+        // rejected with RemovedDType rather than panicking or misparsing.
+        for with_quant_info in [false, true] {
+            let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+            writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64).expect("flags");
+            let mut td = writer
+                .begin_section(SectionType::TENSOR_DATA, 1)
+                .expect("begin data");
+            td.align(64).expect("align64");
+            let off = td.current_abs_offset().expect("off");
+            td.write_all(&[0u8; 256]).expect("write payload");
+            td.end().expect("end data");
+
+            let idx_bytes = encode_tensor_index_section(&[TensorIndexRecord {
+                name: format!("legacy_{name}.weight"),
+                dtype: dt,
+                shape: vec![2, 64],
+                shard_index: 0,
+                data_off: off,
+                data_size: 256,
+            }])
+            .expect("encode index");
+            writer
+                .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx_bytes)
+                .expect("write index");
+            if with_quant_info {
+                writer
+                    .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &raw_qi)
+                    .expect("write quant");
             }
+            writer.finalise().expect("finalise");
+
+            // Container header and TensorIndex remain inspectable.
+            let file = File::from_bytes(writer.into_inner().into_inner()).expect("open");
+            let idx = TensorIndex::parse(
+                file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+                    .unwrap(),
+            )
+            .expect("index parses for inspection");
+            assert_eq!(idx.entry(0).unwrap().dtype, dt);
+
+            // Validation fails closed with RemovedDType.
+            let err = validate_tensor_store(&file, &idx)
+                .expect_err("validate_tensor_store must reject removed dtype");
+            assert!(
+                matches!(err, McfError::RemovedDType(got) if got == dt),
+                "{name} (with_quant_info={with_quant_info}): {err}"
+            );
+            let err = validate_quant_index(file.header().flags, &idx, None)
+                .expect_err("validate_quant_index must reject removed dtype");
+            assert!(
+                matches!(err, McfError::RemovedDType(got) if got == dt),
+                "{name}: {err}"
+            );
         }
     }
+
+    assert!(mcf::k_dtype_for_bits(2).is_err());
+    assert!(mcf::k_dtype_for_bits(3).is_err());
+    assert!(encode_k_tensor(&[0f32; 64], 2, 32, 2).is_err());
+    assert!(encode_k_tensor(&[0f32; 64], 2, 32, 3).is_err());
 }
 
 #[test]
-fn uq_errors() {
-    assert!(is_uq_dtype(DType::UQ4));
-    assert!(!is_uq_dtype(DType::K4));
-    assert_eq!(uq_bits(DType::UQ4), Some(4));
-    assert_eq!(uq_bits(DType::F32), None);
-    assert!(uq_payload_layout_for(&[2, 2, 4, 4], DType::UQ4).is_err());
-    assert_eq!(
-        uq_payload_layout_for(&[2, 2, 32], DType::UQ4)
-            .expect("rank3 uq4")
-            .total_bytes,
-        uq_payload_layout_for(&[4, 32], DType::UQ4)
-            .expect("rank2 uq4")
-            .total_bytes,
-    );
-    assert!(uq_payload_layout_for(&[2, 64], DType::K4).is_err());
-
-    let layout = uq_payload_layout_for(&[1, 32], DType::UQ2).expect("layout");
-    let codebooks = vec![0f32; (layout.super_count * 4) as usize];
-    let mut indices = vec![0u8; 32];
-    indices[0] = 4;
-    assert!(encode_uq_payload(&[1, 32], DType::UQ2, &codebooks, &[0.5], &indices).is_err());
-
-    let payload = encode_uq_payload(
-        &[1, 32],
-        DType::UQ2,
-        &[1.0, 2.0, 3.0, 4.0],
-        &[0.5],
-        &[0u8; 32],
-    )
-    .expect("encode");
-    assert!(
-        decode_uq_row(
-            &payload[..payload.len() - 1],
-            &layout,
-            0,
-            32,
-            &mut [0f32; 32]
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn encode_uq_tensor_derived_codebook() {
+fn active_quant_formats_round_trip_and_validate_unchanged() {
     const ROWS: usize = 4;
     const COLS: usize = 256;
-    let mut state = 7u64;
-    let src: Vec<f32> = (0..ROWS * COLS)
-        .map(|_| ((unit(&mut state) * 2.0 - 1.0) * 0.05) as f32)
-        .collect();
-    let (dtype, payload) = encode_uq_tensor(&src, ROWS, COLS, 4, None).expect("encode");
-    assert_eq!(dtype, DType::UQ4);
-    let layout = uq_payload_layout_for(&[ROWS as u64, COLS as u64], dtype).expect("layout");
-    assert_eq!(payload.len() as u64, layout.total_bytes);
+    let src = synthetic_weights(ROWS, COLS, 17);
+    let cases: Vec<(&str, DType, u16, u16, Vec<u8>)> = vec![
+        (
+            "a_q8.weight",
+            DType::Q8,
+            32,
+            0,
+            encode_q_tensor(&src, ROWS, COLS, 8).expect("q8"),
+        ),
+        (
+            "b_q4.weight",
+            DType::Q4,
+            32,
+            0,
+            encode_q_tensor(&src, ROWS, COLS, 4).expect("q4"),
+        ),
+        (
+            "c_k6.weight",
+            DType::K6,
+            32,
+            256,
+            encode_k_tensor(&src, ROWS, COLS, 6).expect("k6"),
+        ),
+        (
+            "d_k4.weight",
+            DType::K4,
+            32,
+            256,
+            encode_k_tensor(&src, ROWS, COLS, 4).expect("k4"),
+        ),
+        (
+            "e_gq4.weight",
+            gq_dtype(4, 64).expect("gq4"),
+            64,
+            0,
+            encode_gq_tensor(&src, ROWS, COLS, 4, 64).expect("gq4").1,
+        ),
+        (
+            "f_nq4.weight",
+            nq_dtype(32).expect("nq4"),
+            32,
+            0,
+            encode_nq_tensor(&src, ROWS, COLS, 32).expect("nq4").1,
+        ),
+        (
+            "g_tq.weight",
+            tq_dtype(64).expect("tq"),
+            64,
+            256,
+            encode_tq_tensor(&src, ROWS, COLS, 64).expect("tq").1,
+        ),
+        (
+            "h_tc2.weight",
+            tc_dtype(2, 64).expect("tc2"),
+            64,
+            64,
+            encode_tc_tensor(&src, ROWS, COLS, 2, 64).expect("tc2").1,
+        ),
+        (
+            "i_tc3.weight",
+            tc_dtype(3, 64).expect("tc3"),
+            64,
+            64,
+            encode_tc_tensor(&src, ROWS, COLS, 3, 64).expect("tc3").1,
+        ),
+        (
+            "j_aq4.weight",
+            aq_dtype(AqForm::Offset),
+            256,
+            0,
+            encode_aq_tensor(&src, ROWS, COLS, aq_dtype(AqForm::Offset)).expect("aq4"),
+        ),
+        (
+            "k_aq4m.weight",
+            aq_dtype(AqForm::Min),
+            32,
+            0,
+            encode_aq_tensor(&src, ROWS, COLS, aq_dtype(AqForm::Min)).expect("aq4m"),
+        ),
+    ];
 
-    let mut dst = vec![0f32; COLS];
-    let sum_sq: f64 = src.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    let rms = (sum_sq / src.len() as f64).sqrt();
-    let mut sum_err_sq = 0f64;
-    for r in 0..ROWS {
-        decode_uq_row(&payload, &layout, r, COLS, &mut dst).expect("decode");
-        for c in 0..COLS {
-            let delta = f64::from(dst[c]) - f64::from(src[r * COLS + c]);
-            sum_err_sq += delta * delta;
+    let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+    writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64).expect("flags");
+    let mut max_minor = 2u16;
+    let mut t_records = Vec::with_capacity(cases.len());
+    let mut q_records = Vec::with_capacity(cases.len());
+    {
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin data");
+        for (i, (name, dtype, block_size, super_size, payload)) in cases.iter().enumerate() {
+            assert!(!dtype.is_removed());
+            assert!(dtype.requires_aligned64());
+            max_minor = max_minor.max(dtype.min_minor());
+            td.align(64).expect("align64");
+            let off = td.current_abs_offset().expect("off");
+            td.write_all(payload).expect("write");
+            t_records.push(TensorIndexRecord {
+                name: (*name).to_string(),
+                dtype: *dtype,
+                shape: vec![ROWS as u64, COLS as u64],
+                shard_index: 0,
+                data_off: off,
+                data_size: payload.len() as u64,
+            });
+            q_records.push(QuantRecord {
+                tensor_index: i as u32,
+                method: dtype.0 as u8,
+                domain: QuantDomain::Weights as u8,
+                block_size: *block_size,
+                super_size: *super_size,
+                min_clip: -1.0,
+                max_clip: 1.0,
+            });
         }
+        td.end().expect("end data");
     }
-    let rmse = (sum_err_sq / src.len() as f64).sqrt();
-    assert!(rmse <= 0.25 * rms, "rmse {rmse} too large vs rms {rms}");
-}
+    writer.require_minor(max_minor).expect("minor");
+    let idx_bytes = encode_tensor_index_section(&t_records).expect("encode index");
+    writer
+        .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx_bytes)
+        .expect("write index");
+    let q_bytes = encode_quant_info_section(&q_records).expect("encode quant");
+    writer
+        .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &q_bytes)
+        .expect("write quant");
+    writer.finalise().expect("finalise");
 
-#[test]
-fn encode_uq_tensor_explicit_codebook() {
-    const ROWS: usize = 1;
-    const COLS: usize = 256;
-    let levels: Vec<f32> = (0..16).map(|i| i as f32 - 8.0).collect();
-    let src: Vec<f32> = (0..COLS).map(|i| (i % 16) as f32 - 8.0).collect();
-    let codebooks = [levels];
-    let (dtype, payload) = encode_uq_tensor(&src, ROWS, COLS, 4, Some(&codebooks)).expect("encode");
-    let layout = uq_payload_layout_for(&[1, COLS as u64], dtype).expect("layout");
-    let mut dst = vec![0f32; COLS];
-    decode_uq_row(&payload, &layout, 0, COLS, &mut dst).expect("decode");
-    for i in 0..COLS {
-        assert!(
-            (f64::from(dst[i]) - f64::from(src[i])).abs() <= 0.51,
-            "elem {i}: got {} want {}",
-            dst[i],
-            src[i]
-        );
+    let file = File::from_bytes(writer.into_inner().into_inner()).expect("open");
+    let idx = TensorIndex::parse(
+        file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+            .unwrap(),
+    )
+    .expect("index");
+    validate_tensor_store(&file, &idx).expect("all active quant formats validate");
+    for (i, (_, dtype, _, _, payload)) in cases.iter().enumerate() {
+        assert_eq!(idx.entry(i).unwrap().dtype, *dtype);
+        assert_eq!(idx.tensor_data(&file, i).unwrap(), payload.as_slice());
     }
-    let (_, payload2) = encode_uq_tensor(&src, ROWS, COLS, 4, Some(&codebooks)).expect("encode");
-    assert_eq!(payload, payload2, "encode not deterministic");
-}
-
-#[test]
-fn uq_dtype_for_bits_mapping() {
-    for bits in 2u32..=8 {
-        let dtype = uq_dtype_for_bits(bits).expect("dtype");
-        assert_eq!(uq_bits(dtype), Some(bits));
-    }
-    assert!(uq_dtype_for_bits(1).is_err());
-    assert!(uq_dtype_for_bits(9).is_err());
 }
 
 // ---------------------------------------------------------------- q*/k*
@@ -441,7 +558,7 @@ fn encode_k_tensor_uses_full_sub_scale_range() {
     const ROWS: usize = 8;
     const COLS: usize = 512;
     let src = synthetic_weights(ROWS, COLS, 3);
-    for bits in [2u32, 3, 4, 6] {
+    for bits in [4u32, 6] {
         let payload = encode_k_tensor(&src, ROWS, COLS, bits).expect("encode");
         let dtype = mcf::k_dtype_for_bits(bits).expect("dtype");
         let want = quant_payload_size(&[ROWS as u64, COLS as u64], dtype).expect("size");
@@ -468,8 +585,8 @@ fn encode_is_deterministic_and_handles_zero_tensor() {
     let src = synthetic_weights(ROWS, COLS, 4);
     let q1 = encode_q_tensor(&src, ROWS, COLS, 4).expect("q");
     let q2 = encode_q_tensor(&src, ROWS, COLS, 4).expect("q");
-    let k1 = encode_k_tensor(&src, ROWS, COLS, 3).expect("k");
-    let k2 = encode_k_tensor(&src, ROWS, COLS, 3).expect("k");
+    let k1 = encode_k_tensor(&src, ROWS, COLS, 6).expect("k");
+    let k2 = encode_k_tensor(&src, ROWS, COLS, 6).expect("k");
     assert_eq!(q1, q2);
     assert_eq!(k1, k2);
 
@@ -497,7 +614,6 @@ fn quant_payload_sizes() {
     assert_eq!(quant_payload_size(&[2, 64], DType::Q8).expect("q8"), 192);
     assert_eq!(quant_payload_size(&[2, 64], DType::Q4).expect("q4"), 128);
     assert_eq!(quant_payload_size(&[2, 64], DType::K4).expect("k4"), 192);
-    assert_eq!(quant_payload_size(&[1, 64], DType::UQ4).expect("uq4"), 160);
     assert_eq!(
         quant_payload_size(&[1, 64], DType(0x0052)).expect("gq4"),
         96
@@ -509,31 +625,6 @@ fn quant_payload_sizes() {
     );
     assert!(quant_payload_size(&[1, 1, 64, 4], DType::Q4).is_err());
     assert!(quant_payload_size(&[0, 64], DType::Q4).is_err());
-
-    assert!(DType::INT8.requires_aligned64());
-    assert!(DType::INT4.requires_aligned64());
-    assert_eq!(
-        quant_payload_size(&[2, 64], DType::INT8).expect("int8"),
-        64 + 128
-    );
-    assert_eq!(
-        quant_payload_size(&[100], DType::INT8).expect("1d int8"),
-        64 + 100
-    );
-    assert_eq!(
-        quant_payload_size(&[2, 64], DType::INT4).expect("int4"),
-        64 + 64
-    );
-    assert_eq!(
-        quant_payload_size(&[3, 5], DType::INT4).expect("odd int4"),
-        64 + 8
-    );
-    assert_eq!(
-        expected_tensor_size(&[3, 5], DType::INT4).expect("expected odd int4"),
-        64 + 8
-    );
-    assert!(quant_payload_size(&[0, 64], DType::INT8).is_err());
-    assert!(quant_payload_size(&[u64::MAX, 2], DType::INT8).is_err());
 }
 
 // ---------------------------------------------------------------- QuantInfo
@@ -567,13 +658,6 @@ fn quant_info_round_trip_and_validation() {
     let mut bad = record;
     bad.domain = 2;
     assert!(mcf::encode_quant_info_section(&[bad]).is_err());
-
-    let mut int8 = record;
-    int8.method = DType::INT8.0 as u8;
-    int8.domain = QuantDomain::Activations as u8;
-    int8.block_size = 0;
-    int8.super_size = 0;
-    assert!(validate_quant_record(&int8).is_ok());
 
     let mut k = record;
     k.method = DType::K4.0 as u8;
@@ -752,217 +836,6 @@ fn quant_info_tolerates_unknown_future_method_on_read_but_rejects_on_write() {
     let idx = TensorIndex::parse(idx_bytes).unwrap();
     let err = validate_tensor_store(&mismatched, &idx).expect_err("mismatched method rejected");
     assert!(err.to_string().contains("does not match"), "{err}");
-}
-
-fn build_int_container(
-    dtype: DType,
-    shape: Vec<u64>,
-    payload_size: u64,
-    flags: u64,
-    align_payload: bool,
-    domain: Option<QuantDomain>,
-) -> File {
-    let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
-    if flags != 0 {
-        writer.add_flags(flags).expect("flags");
-    }
-    let mut td = writer
-        .begin_section(SectionType::TENSOR_DATA, 1)
-        .expect("begin data");
-    td.align(64).expect("align64");
-    if !align_payload {
-        td.write_all(&[0u8; 8]).expect("misalign");
-    }
-    let off = td.current_abs_offset().expect("off");
-    td.write_all(&vec![0u8; payload_size as usize])
-        .expect("write payload");
-    td.end().expect("end data");
-
-    let idx = encode_tensor_index_section(&[TensorIndexRecord {
-        name: "act".to_string(),
-        dtype,
-        shape,
-        shard_index: 0,
-        data_off: off,
-        data_size: payload_size,
-    }])
-    .expect("encode index");
-    writer
-        .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx)
-        .expect("write index");
-    if let Some(domain) = domain {
-        let qbytes = encode_quant_info_section(&[QuantRecord {
-            tensor_index: 0,
-            method: dtype.0 as u8,
-            domain: domain as u8,
-            block_size: 0,
-            super_size: 0,
-            min_clip: -1.0,
-            max_clip: 1.0,
-        }])
-        .expect("encode quant");
-        writer
-            .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &qbytes)
-            .expect("write quant");
-    }
-    writer.finalise().expect("finalise");
-    File::from_bytes(writer.into_inner().into_inner()).expect("open")
-}
-
-#[test]
-fn validate_tensor_store_enforces_int8_and_int4_layout_and_alignment() {
-    let cases = [
-        (DType::INT8, vec![2u64, 37], 74u64),
-        (DType::INT8, vec![19u64], 19u64),
-        (DType::INT4, vec![2u64, 37], 37u64),
-        (DType::INT4, vec![3u64, 5], 8u64),
-    ];
-
-    for (dtype, shape, data_bytes) in cases {
-        let weights_size = 64 + data_bytes;
-        let act_size = 128 + data_bytes;
-
-        // DomainWeights with matching QuantInfo passes; Activations size rejected.
-        let file = build_int_container(
-            dtype,
-            shape.clone(),
-            weights_size,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            true,
-            Some(QuantDomain::Weights),
-        );
-        let idx = TensorIndex::parse(
-            file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        validate_tensor_store(&file, &idx).expect("weights int* valid");
-
-        let wrong_for_weights = build_int_container(
-            dtype,
-            shape.clone(),
-            act_size,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            true,
-            Some(QuantDomain::Weights),
-        );
-        let idx = TensorIndex::parse(
-            wrong_for_weights
-                .section_data(
-                    wrong_for_weights
-                        .section(SectionType::TENSOR_INDEX)
-                        .unwrap(),
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        let err = validate_tensor_store(&wrong_for_weights, &idx)
-            .expect_err("activations size must fail under DomainWeights");
-        assert!(err.to_string().contains("size mismatch"), "{err}");
-
-        // DomainActivations with matching QuantInfo passes; Weights size rejected.
-        let file = build_int_container(
-            dtype,
-            shape.clone(),
-            act_size,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            true,
-            Some(QuantDomain::Activations),
-        );
-        let idx = TensorIndex::parse(
-            file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        validate_tensor_store(&file, &idx).expect("activations int* valid");
-
-        let wrong_for_act = build_int_container(
-            dtype,
-            shape.clone(),
-            weights_size,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            true,
-            Some(QuantDomain::Activations),
-        );
-        let idx = TensorIndex::parse(
-            wrong_for_act
-                .section_data(wrong_for_act.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let err = validate_tensor_store(&wrong_for_act, &idx)
-            .expect_err("weights size must fail under DomainActivations");
-        assert!(err.to_string().contains("size mismatch"), "{err}");
-
-        // Without QuantInfo, either valid domain size passes, other sizes fail.
-        for valid_size in [weights_size, act_size] {
-            let file = build_int_container(
-                dtype,
-                shape.clone(),
-                valid_size,
-                FLAG_TENSOR_DATA_ALIGNED64,
-                true,
-                None,
-            );
-            let idx = TensorIndex::parse(
-                file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
-                    .unwrap(),
-            )
-            .unwrap();
-            validate_tensor_store(&file, &idx).expect("int* without quantinfo valid");
-        }
-        let bad_size = build_int_container(
-            dtype,
-            shape.clone(),
-            weights_size + 1,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            true,
-            None,
-        );
-        let idx = TensorIndex::parse(
-            bad_size
-                .section_data(bad_size.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(validate_tensor_store(&bad_size, &idx).is_err());
-
-        // Missing FLAG_TENSOR_DATA_ALIGNED64 is rejected.
-        let missing_flag = build_int_container(
-            dtype,
-            shape.clone(),
-            act_size,
-            0,
-            true,
-            Some(QuantDomain::Activations),
-        );
-        let idx = TensorIndex::parse(
-            missing_flag
-                .section_data(missing_flag.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let err = validate_tensor_store(&missing_flag, &idx).expect_err("missing flag rejected");
-        assert!(err.to_string().contains("FlagTensorDataAligned64"), "{err}");
-
-        // Misaligned payload offset is rejected.
-        let misaligned = build_int_container(
-            dtype,
-            shape,
-            act_size,
-            FLAG_TENSOR_DATA_ALIGNED64,
-            false,
-            Some(QuantDomain::Activations),
-        );
-        let idx = TensorIndex::parse(
-            misaligned
-                .section_data(misaligned.section(SectionType::TENSOR_INDEX).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let err = validate_tensor_store(&misaligned, &idx).expect_err("misaligned rejected");
-        assert!(err.to_string().contains("64-byte aligned"), "{err}");
-    }
 }
 
 // ---------------------------------------------------------------- audio tokenizer

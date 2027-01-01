@@ -191,8 +191,8 @@ while continuing to read the rest of the container.
 
 ## Header Flags
 
-- FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeMXFP4, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
+- FlagTensorDataAligned64 (bit 0): indicates quantised tensor payloads follow the 64-byte internal sub-region alignment
+  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeMXFP4, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a header major or
@@ -211,21 +211,13 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 
 | ID (hex) | TensorDType | Family | Config | Role |
 | --- | --- | --- | --- | --- |
-| 0x10 | DTypeInt8 | Raw | 8-bit, tensor scale | Activations (asymmetric). |
-| 0x11 | DTypeInt4 | Raw | 4-bit, tensor scale | Activations (low precision). |
+| 0x10-0x11 | Reserved (removed `DTypeInt8`, `DTypeInt4`) | Removed | Permanently reserved; never reassigned | Removed; readers reject with a removed-dtype error. |
 | 0x20 | DTypeQ8 | Block | 8-bit, block 32 | High precision weights. |
-| 0x21 | DTypeQ4 | Block | 4-bit, block 32 | Standard weights. |
+| 0x21 | DTypeQ4 | Block | 4-bit, block 32 | Legacy weights (retired for writers). |
 | 0x30 | DTypeK6 | Super | 6-bit, block 32, super 256 | Efficient high-precision weights. |
 | 0x31 | DTypeK4 | Super | 4-bit, block 32, super 256 | Workhorse weights. |
-| 0x32 | DTypeK3 | Super | 3-bit, block 32, super 256 | Compressed weights. |
-| 0x33 | DTypeK2 | Super | 2-bit, block 32, super 256 | Extreme compression. |
-| 0x40 | DTypeUQ2 | UQ-Super (v1.1) | 2-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights (SLQ). |
-| 0x41 | DTypeUQ3 | UQ-Super (v1.1) | 3-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
-| 0x42 | DTypeUQ4 | UQ-Super (v1.1) | 4-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
-| 0x43 | DTypeUQ5 | UQ-Super (v1.1) | 5-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
-| 0x44 | DTypeUQ6 | UQ-Super (v1.1) | 6-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
-| 0x45 | DTypeUQ7 | UQ-Super (v1.1) | 7-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
-| 0x46 | DTypeUQ8 | UQ-Super (v1.1) | 8-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
+| 0x32-0x33 | Reserved (removed `DTypeK3`, `DTypeK2`) | Removed | Permanently reserved; never reassigned | Removed in favour of `tc3-*`, `tc2-*` and `tq-*`; readers reject with a removed-dtype error. |
+| 0x40-0x46 | Reserved (removed `DTypeUQ2`..`DTypeUQ8`) | Removed (v1.1) | Permanently reserved; never reassigned | Removed in favour of `tc2-*`, `tc3-*` and `nq4-*`; readers reject with a removed-dtype error. |
 | 0x50-0x56 | DTypeGQ (b=2..8, G=32) | Group (v1.2) | b-bit codes, bf16 scale per 32 columns | Symmetric group weights (GSQ, compressed-tensors). |
 | 0x80 | DTypeNVFP4 | Native block (v1.3) | E2M1 codes, E4M3 scale per 16, per-expert f32 factor, rank 3 | Published NVFP4 expert weights (Inkling-2-Mini). |
 | 0x81 | DTypeMXFP8 | Native block (v1.3) | E4M3 values, E8M0 scale per 32, rank 3 | Published MXFP8 expert weights. |
@@ -243,10 +235,10 @@ group 128. Method names are `gq<b>-<G>`.
 
 Excluded methods: q2, q3, q6, k8.
 
-The `uq*` family (0x40-0x46) is introduced in **v1.1**. Readers whose highest supported minor is 0 reject files
-using it at the header; no v1.0 file changes meaning.
-uq5-uq8 are deprecated for writers: their per-super-block codebook costs 2^b f16 values per 256 weights (uq8 is
-24.5 bits per weight, more than bf16). Readers keep decoding them.
+Removed methods (permanently reserved codes, see ADR-034): `int8` (`0x10`), `int4` (`0x11`), `k3` (`0x32`),
+`k2` (`0x33`), and `uq2`..`uq8` (`0x40`–`0x46`, originally v1.1). These codes are never reassigned. Readers reject any
+container or `QuantInfo` record carrying a removed dtype with a removed-dtype error rather than treating it as an
+unknown future method or misparsing its payload. Containers using only active dtypes are unaffected.
 
 The `gq*` family is introduced in **v1.2** (header minor version 2). Readers that support only earlier minors
 reject files using it at the header; no earlier file changes meaning.
@@ -320,8 +312,8 @@ QuantInfo records carry a domain flag that selects reconstruction logic:
 
 Constraints:
 
-- q*, k*, uq*, gq*, nq4, tq and tc* are restricted to DomainWeights.
-- int* supports DomainWeights and DomainActivations.
+- All active quantisation families (`q*`, `k*`, `gq*`, `nq4`, `tq`, `tc*`, `aq*`, `nvfp4`, `mxfp8`, `mxfp4`) are
+  restricted to DomainWeights.
 
 ### 3) QuantInfo Section Payload (v1)
 
@@ -360,10 +352,11 @@ QuantRecord layout (byte offsets):
 Forward compatibility: readers MUST validate the header (`Version == 1`, no trailing bytes), all structural record fields
 (reserved bytes `10..16` zero, unique `TensorIndex`, `Domain` in `{0, 1}`, finite `MinClip`/`MaxClip`, `TensorIndex` in
 range, and `TensorIndexEntry.DType == QuantRecord.Method`), and full method geometry (`Domain`, `BlockSize`, `SuperSize`)
-for every known quantization method. Readers MUST reject known non-quantized dtypes (`0x00`–`0x0C`) in `Method`. Within a
-supported header minor, readers MUST NOT reject `QuantInfo` for an unrecognised `Method` ID; they validate all structural
-fields and defer rejection until a tensor with that unknown `TensorDType` must be materialised. Writers MUST bump the
-header minor for a new method and only emit known quantization methods with valid geometry.
+for every known quantisation method. Readers MUST reject known non-quantised dtypes (`0x00`–`0x0C`) and removed dtype
+codes (`0x10`–`0x11`, `0x32`–`0x33`, `0x40`–`0x46`) in `Method`. Within a supported header minor, readers MUST NOT reject
+`QuantInfo` for an unrecognised future `Method` ID; they validate all structural fields and defer rejection until a
+tensor with that unknown `TensorDType` must be materialised. Writers MUST bump the header minor for a new method and
+only emit known quantisation methods with valid geometry.
 
 ### 4) Payload Layouts (Structure of Arrays)
 
@@ -383,29 +376,9 @@ Let rows = shape[0] and cols = shape[1]. Blocks are taken along the last dimensi
 
 Padding applies per row: values beyond cols in the final block of each row are treated as zero.
 
-#### Family int* (Raw)
-
-Used for activations or generic integer storage. `QuantRecord.BlockSize` is `0` and `SuperSize` is `0`.
-
-```
-[ Region 1: Scale ] (float32, 1 value, offset 0)
--> align64 (offset 64)
-[ Region 2: Zero ] (float32, 1 value, offset 64) present only if Domain=Activations
--> align64 (offset 128 if Domain=Activations, offset 64 if Domain=Weights)
-[ Region 3: Data ] (int8/int4 array, tightly packed across all elements)
-```
-
-Because `int*` is unblocked (`BlockSize = 0`), `Data` has no 32-element row padding: for `elements = product(shape)`,
-`Data` is `elements` bytes for `DTypeInt8` and `ceil(elements / 2)` bytes for `DTypeInt4` (low nibble = even element,
-high nibble = odd element; when `elements` is odd, the high nibble of the last byte is zero). Files containing
-`DTypeInt*` tensors MUST align each payload to 64 bytes and set `FlagTensorDataAligned64`. When `QuantInfo` contains a
-record for an `int*` tensor, readers validate the exact payload size for that record's `Domain` (`64 + data_bytes` for
-`DomainWeights`, `128 + data_bytes` for `DomainActivations`); when no `QuantInfo` record is present for the tensor,
-readers accept either valid domain size.
-
 #### Family q* (Block)
 
-Standard block-wise quantization.
+Standard block-wise quantisation.
 
 ```
 [ Region 1: BlockScales ] (float16 array, Count = totalBlocks)
@@ -415,7 +388,7 @@ Standard block-wise quantization.
 
 #### Family k* (Super-Block)
 
-Hierarchical quantization: super-block 256 containing sub-blocks of 32.
+Hierarchical quantisation: super-block 256 containing sub-blocks of 32 (`k4` and `k6`).
 
 ```
 [ Region 1: SuperScales ] (float16 array, Count = totalSuper)
@@ -428,24 +401,6 @@ Hierarchical quantization: super-block 256 containing sub-blocks of 32.
 
 k* is restricted to DomainWeights, so it has no minimum term. (Earlier revisions listed a SuperMins region for the
 activations domain, which k* cannot use; no writer ever produced it.)
-
-#### Family uq* (UQ-Super-Block, v1.1)
-
-Non-uniform codebook quantization (e.g. SLQ learned codebooks). Super-block 256 = 8 blocks of 32;
-each super-block carries an explicit codebook of `2^b` float16 levels. Indices are **unsigned**
-b-bit (LSB-first packing, same as k*); the codebook itself expresses any asymmetry, so there is
-no sign bit and no zero point.
-
-```
-[ Region 1: Codebooks ] (float16 array, Count = totalSuper * 2^b)
--> align64
-[ Region 2: BlockScales ] (float16 array, Count = totalBlocks)
--> align64
-[ Region 3: Indices ] (packed unsigned b-bit, totalBlocks * (32*b/8) bytes)
-```
-
-Reconstruction: `w = BlockScale * Codebook[idx]` (codebook selected by the element's super-block).
-Files containing `DTypeUQ*` MUST set `FlagTensorDataAligned64`, like q*/k*.
 
 #### Family gq* (Group, v1.2)
 
@@ -524,21 +479,20 @@ General rules:
 
 Packing by bit width:
 
-- k2 (2-bit): 4 items per byte.
+- 2-bit (`gq2`): 4 items per byte.
   - [ item3 (bits 6-7) | item2 (4-5) | item1 (2-3) | item0 (0-1) ]
-- k3 (3-bit): tight stream, 32 items in 12 bytes. Pack contiguous 3-bit chunks.
-- k4 / q4 / int4 (4-bit): 2 items per byte.
+- 3-bit (`gq3`): tight stream, 32 items in 12 bytes. Pack contiguous 3-bit chunks.
+- 4-bit (`k4`, `q4`, `gq4`): 2 items per byte.
   - item0 = low nibble (bits 0-3), item1 = high nibble (bits 4-7)
-- k6 (6-bit): tight stream, 4 items in 3 bytes (24 bits total).
-- uq* (b-bit): tight stream, unsigned, LSB first (e.g. uq4: 2 indices per byte, item0 = low nibble).
+- 6-bit (`k6`, `gq6`): tight stream, 4 items in 3 bytes (24 bits total).
 - nq4 (4-bit): 2 unsigned indices per byte, item0 = low nibble.
 - tq (ternary): five base-3 digits per byte inside 52-byte super-blocks, as defined in the tq family above.
 
-For symmetric weights (q* and k*), quantized values are two's-complement signed integers within the bit width, and Z is
-always 0. Readers MUST decode the full range, including the most-negative code (for example, 4-bit codes span [-8, 7]).
-Writers may use the most-negative code for widths below 8 bits; 8-bit writers keep codes in [-127, 127]. Block scales in
-q* may be negative. Files written before this clarification never used the most-negative code, so they decode unchanged.
-uq* indices are unsigned codebook indices, not signed values.
+For symmetric weights (q*, k* and gq*), quantised values are two's-complement signed integers within the bit width, and
+Z is always 0. Readers MUST decode the full range, including the most-negative code (for example, 4-bit codes span
+[-8, 7]). Writers may use the most-negative code for widths below 8 bits; 8-bit writers keep codes in [-127, 127]. Block
+scales in q* may be negative. Files written before this clarification never used the most-negative code, so they decode
+unchanged.
 
 ### 6) Reconstruction Formulas
 
@@ -555,9 +509,6 @@ S_block = S_super * (u6_subscale / 32.0)
 w = S_block * q_val
 ```
 
-For uq* (v1.1): `w = S_block * codebook_super[idx]`, where `codebook_super` is the f16 codebook of
-the element's super-block and `idx` is the unsigned b-bit index.
-
 For gq* (v1.2): `w = S_group * q_val`, where `S_group` is the bf16 scale of the element's group of G columns.
 
 For nq4 (v1.4): `w = S_group * NQ4Levels[idx]`, with `idx` the unsigned 4-bit index.
@@ -567,17 +518,10 @@ For tq (v1.4): `w = S_group * code`, with `code` in {-1, 0, 1}.
 For aq4 (v1.6): `w = (q + O_group) * S_group`; for aq4m (v1.6): `w = q * S_group + M_group`. `q` is the unsigned
 4-bit code and `S`, `O`, `M` are the f16 scale, fractional offset and minimum of the element's group.
 
-Asymmetric activations (int*):
-
-```
-x = S_global * (q_val - Z_global)
-```
-
 ### 7) Invariants
 
 1. For each row, if cols is not a multiple of 32, QuantData is padded with zeros to the next block boundary within that row,
    except where a family defines its own padding value (nq4 pads with index 8, tq with code 0).
 2. Offsets are derived at runtime using 64-byte alignment:
    OffsetN = (OffsetN-1 + SizeN-1 + 63) & ^63
-3. If DomainWeights and method is int*, the Zero field is omitted from the payload (Z is assumed 0).
-4. QuantRecord reserved bytes must be zero.
+3. QuantRecord reserved bytes must be zero.

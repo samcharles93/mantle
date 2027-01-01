@@ -20,7 +20,7 @@
 //! - Arithmetic on table offsets, name ranges, and payload geometry is checked
 //!   against overflow.
 //! - `QuantInfo` records are decoded explicitly from bytes.
-//! - The q*/k*/gq*/uq* encoders split independent rows into contiguous chunks
+//! - The q*/k*/gq* encoders split independent rows into contiguous chunks
 //!   across rayon's global pool. Rows write disjoint regions, so the payload is
 //!   byte-identical at any worker count.
 //! - [`gq_name`] returns `Option`, and [`ModelInfo`] extras use the typed
@@ -64,7 +64,6 @@ mod split;
 mod tc;
 mod tensor_index;
 mod tq;
-mod uq;
 mod validate;
 mod writer;
 
@@ -179,10 +178,6 @@ pub use tq::{
     decode_tq_super, encode_tq_tensor, encode_tq_tensor_calibrated, encode_tq_tensor_stacked,
     encode_tq_tensor_stacked_from_slices, encode_tq_tensor_weighted, is_tq_dtype, tq_dtype,
     tq_group, tq_name, tq_payload_layout_for,
-};
-pub use uq::{
-    UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,
-    uq_dtype_for_bits, uq_payload_layout_for,
 };
 pub use validate::{
     expected_tensor_size, validate_quant_index, validate_split_tensor_store, validate_tensor_range,

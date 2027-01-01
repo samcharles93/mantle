@@ -25,24 +25,16 @@ impl DType {
     pub const I64: Self = Self(0x000B);
     pub const U64: Self = Self(0x000C);
 
-    pub const INT8: Self = Self(0x0010);
-    pub const INT4: Self = Self(0x0011);
-
     pub const Q8: Self = Self(0x0020);
     pub const Q4: Self = Self(0x0021);
 
     pub const K6: Self = Self(0x0030);
     pub const K4: Self = Self(0x0031);
-    pub const K3: Self = Self(0x0032);
-    pub const K2: Self = Self(0x0033);
 
-    pub const UQ2: Self = Self(0x0040);
-    pub const UQ3: Self = Self(0x0041);
-    pub const UQ4: Self = Self(0x0042);
-    pub const UQ5: Self = Self(0x0043);
-    pub const UQ6: Self = Self(0x0044);
-    pub const UQ7: Self = Self(0x0045);
-    pub const UQ8: Self = Self(0x0046);
+    // Reserved/removed dtype codes (never reassigned; see ADR-034):
+    //   0x0010 int8, 0x0011 int4
+    //   0x0032 k3,   0x0033 k2
+    //   0x0040..=0x0046 uq2..=uq8
 
     /// Native NVFP4 expert payload (v1.3); compound regions.
     pub const NVFP4: Self = Self(0x0080);
@@ -51,8 +43,28 @@ impl DType {
     /// Native MXFP4 expert payload (v1.8); compound regions.
     pub const MXFP4: Self = Self(0x0082);
 
-    pub fn is_uq(self) -> bool {
-        crate::uq::is_uq_dtype(self)
+    /// Returns the legacy format name if `self` is a removed, permanently
+    /// reserved dtype code (`int8`, `int4`, `k2`, `k3`, `uq2`..`uq8`).
+    pub fn removed_name(self) -> Option<&'static str> {
+        match self.0 {
+            0x0010 => Some("int8"),
+            0x0011 => Some("int4"),
+            0x0032 => Some("k3"),
+            0x0033 => Some("k2"),
+            0x0040 => Some("uq2"),
+            0x0041 => Some("uq3"),
+            0x0042 => Some("uq4"),
+            0x0043 => Some("uq5"),
+            0x0044 => Some("uq6"),
+            0x0045 => Some("uq7"),
+            0x0046 => Some("uq8"),
+            _ => None,
+        }
+    }
+
+    /// Whether `self` is a removed, permanently reserved dtype code.
+    pub fn is_removed(self) -> bool {
+        self.removed_name().is_some()
     }
 
     pub fn is_gq(self) -> bool {
@@ -92,8 +104,6 @@ impl DType {
             3
         } else if self.is_gq() {
             2
-        } else if self.is_uq() {
-            1
         } else {
             0
         }
@@ -111,29 +121,12 @@ impl DType {
         }
     }
 
-    /// Whether a quantized payload of this dtype uses 64-byte internal
+    /// Whether a quantised payload of this dtype uses 64-byte internal
     /// sub-region alignment.
     pub fn requires_aligned64(self) -> bool {
         matches!(
             self,
-            Self::INT8
-                | Self::INT4
-                | Self::Q8
-                | Self::Q4
-                | Self::K6
-                | Self::K4
-                | Self::K3
-                | Self::K2
-                | Self::UQ2
-                | Self::UQ3
-                | Self::UQ4
-                | Self::UQ5
-                | Self::UQ6
-                | Self::UQ7
-                | Self::UQ8
-                | Self::NVFP4
-                | Self::MXFP8
-                | Self::MXFP4
+            Self::Q8 | Self::Q4 | Self::K6 | Self::K4 | Self::NVFP4 | Self::MXFP8 | Self::MXFP4
         ) || self.is_gq()
             || self.is_nq()
             || self.is_tq()
@@ -159,6 +152,9 @@ impl fmt::Display for DType {
         if let Some(name) = crate::aq::aq_name(*self) {
             return f.write_str(&name);
         }
+        if let Some(name) = self.removed_name() {
+            return write!(f, "{name} (removed)");
+        }
         match *self {
             Self::UNKNOWN => f.write_str("unknown"),
             Self::F32 => f.write_str("f32"),
@@ -173,21 +169,10 @@ impl fmt::Display for DType {
             Self::U32 => f.write_str("u32"),
             Self::I64 => f.write_str("i64"),
             Self::U64 => f.write_str("u64"),
-            Self::INT8 => f.write_str("int8"),
-            Self::INT4 => f.write_str("int4"),
             Self::Q8 => f.write_str("q8"),
             Self::Q4 => f.write_str("q4"),
             Self::K6 => f.write_str("k6"),
             Self::K4 => f.write_str("k4"),
-            Self::K3 => f.write_str("k3"),
-            Self::K2 => f.write_str("k2"),
-            Self::UQ2 => f.write_str("uq2"),
-            Self::UQ3 => f.write_str("uq3"),
-            Self::UQ4 => f.write_str("uq4"),
-            Self::UQ5 => f.write_str("uq5"),
-            Self::UQ6 => f.write_str("uq6"),
-            Self::UQ7 => f.write_str("uq7"),
-            Self::UQ8 => f.write_str("uq8"),
             Self::NVFP4 => f.write_str("nvfp4"),
             Self::MXFP8 => f.write_str("mxfp8"),
             Self::MXFP4 => f.write_str("mxfp4"),

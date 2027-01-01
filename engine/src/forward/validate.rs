@@ -1083,10 +1083,6 @@ pub(super) fn check_embedding(
     }
     match weight {
         Weight::Dense { .. } | Weight::DensePacked { .. } => validate_weight_payload(weight),
-        _ if mat.dtype.is_uq() => Err(unsupported(
-            weight.name(),
-            "UQ embedding lookup is not ported",
-        )),
         _ => quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
             .map(|_| ())
             .map_err(|message| shape_error(weight.name(), message)),

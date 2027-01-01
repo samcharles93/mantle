@@ -1189,15 +1189,19 @@ mod tests {
     }
 
     #[test]
-    fn dtype_and_section_names_cover_uq_and_multimodal_sections() {
+    fn dtype_and_section_names_cover_removed_and_multimodal_sections() {
         for (dt, want) in [
-            (DType::UQ2, "uq2"),
-            (DType::UQ3, "uq3"),
-            (DType::UQ4, "uq4"),
-            (DType::UQ5, "uq5"),
-            (DType::UQ6, "uq6"),
-            (DType::UQ7, "uq7"),
-            (DType::UQ8, "uq8"),
+            (DType(0x0010), "int8 (removed)"),
+            (DType(0x0011), "int4 (removed)"),
+            (DType(0x0032), "k3 (removed)"),
+            (DType(0x0033), "k2 (removed)"),
+            (DType(0x0040), "uq2 (removed)"),
+            (DType(0x0041), "uq3 (removed)"),
+            (DType(0x0042), "uq4 (removed)"),
+            (DType(0x0043), "uq5 (removed)"),
+            (DType(0x0044), "uq6 (removed)"),
+            (DType(0x0045), "uq7 (removed)"),
+            (DType(0x0046), "uq8 (removed)"),
             (DType::NVFP4, "nvfp4"),
             (DType::MXFP8, "mxfp8"),
             (DType::MXFP4, "mxfp4"),

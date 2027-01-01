@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use crate::dtype::DType;
+
 /// Errors produced by the MCF container code.
 #[derive(Debug)]
 pub enum McfError {
@@ -12,6 +14,9 @@ pub enum McfError {
     /// A file header or section payload minor version this reader does not
     /// implement.
     UnsupportedMinor(u32),
+    /// A retired, permanently reserved dtype code (`int8`, `int4`, `k2`, `k3`,
+    /// `uq2`..`uq8`) was encountered in a container or quantisation record.
+    RemovedDType(DType),
     /// Structurally invalid container or section payload.
     Corrupt(&'static str),
     /// A writer/encoder was given input it cannot encode.
@@ -44,6 +49,18 @@ impl fmt::Display for McfError {
             Self::UnsupportedMinor(version) => {
                 write!(f, "unsupported MCF minor version {version}")
             }
+            Self::RemovedDType(dtype) => match dtype.removed_name() {
+                Some(name) => write!(
+                    f,
+                    "removed MCF dtype {name} (0x{:04X}): this quantisation format is no longer supported",
+                    dtype.0
+                ),
+                None => write!(
+                    f,
+                    "removed MCF dtype 0x{:04X}: this quantisation format is no longer supported",
+                    dtype.0
+                ),
+            },
             Self::Corrupt(what) => write!(f, "corrupt MCF file: {what}"),
             Self::InvalidInput(what) => write!(f, "invalid MCF input: {what}"),
             Self::InvalidUtf8(err) => write!(f, "invalid UTF-8: {err}"),

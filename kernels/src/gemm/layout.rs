@@ -58,11 +58,8 @@ pub struct QuantLayout {
     pub data_bytes: usize,
 }
 
-/// Computes the region layout for a rank-2 quantized weight matrix and
+/// Computes the region layout for a rank-2 quantised weight matrix and
 /// validates `raw_len`.
-///
-/// Mirrors `QuantLayoutForMat`. UQ dtypes are rejected: the batched kernels do
-/// not support codebook payloads (`canBatchQuant` rejects them too).
 pub fn quant_layout(
     rows: usize,
     cols: usize,
@@ -72,11 +69,11 @@ pub fn quant_layout(
     if rows == 0 || cols == 0 {
         return Err("invalid quant mat shape".into());
     }
+    if dtype.is_removed() {
+        return Err(format!("removed quant dtype {dtype}"));
+    }
     if !dtype.requires_aligned64() {
         return Err("dtype is not quantized".into());
-    }
-    if dtype.is_uq() {
-        return Err("unsupported quant dtype".into());
     }
     let to_usize = |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
     if dtype.is_aq() {
@@ -178,8 +175,6 @@ pub fn quant_layout(
         DType::Q4 => (4, Family::Q),
         DType::K6 => (6, Family::K),
         DType::K4 => (4, Family::K),
-        DType::K3 => (3, Family::K),
-        DType::K2 => (2, Family::K),
         _ => return Err("unsupported quant dtype".into()),
     };
 
@@ -502,5 +497,16 @@ mod tests {
         decode_packed4_row(&layout, &raw, 0, &mut out);
         assert_eq!(out[0], -8);
         assert_eq!(out[1], -1);
+    }
+
+    #[test]
+    fn removed_dtypes_rejected_by_quant_layout() {
+        for code in [
+            0x0010u16, 0x0011, 0x0032, 0x0033, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045,
+            0x0046,
+        ] {
+            let err = quant_layout(4, 64, DType(code), 256).expect_err("removed dtype rejected");
+            assert!(err.contains("removed"), "0x{code:04X}: {err}");
+        }
     }
 }

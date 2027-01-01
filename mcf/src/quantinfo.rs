@@ -194,6 +194,9 @@ enum RecordCheck {
 fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
     let method = DType(u16::from(record.method));
     let weights = QuantDomain::Weights as u8;
+    if method.is_removed() {
+        return Err(McfError::RemovedDType(method));
+    }
     if method == DType::UNKNOWN || method.element_size().is_some() {
         return Err(McfError::Corrupt("non-quantized dtype in quant record"));
     }
@@ -206,34 +209,12 @@ fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
                 return Err(McfError::Corrupt("invalid q* quant record"));
             }
         }
-        DType::K6 | DType::K4 | DType::K3 | DType::K2 => {
+        DType::K6 | DType::K4 => {
             if record.domain != weights
                 || record.block_size != QUANT_BLOCK_SIZE as u16
                 || record.super_size != QUANT_SUPER_SIZE as u16
             {
                 return Err(McfError::Corrupt("invalid k* quant record"));
-            }
-        }
-        DType::UQ2
-        | DType::UQ3
-        | DType::UQ4
-        | DType::UQ5
-        | DType::UQ6
-        | DType::UQ7
-        | DType::UQ8 => {
-            if record.domain != weights
-                || record.block_size != QUANT_BLOCK_SIZE as u16
-                || record.super_size != QUANT_SUPER_SIZE as u16
-            {
-                return Err(McfError::Corrupt("invalid uq* quant record"));
-            }
-        }
-        DType::INT8 | DType::INT4 => {
-            if QuantDomain::from_u8(record.domain).is_none()
-                || record.block_size != 0
-                || record.super_size != 0
-            {
-                return Err(McfError::Corrupt("invalid int* quant record"));
             }
         }
         DType::NVFP4 => {
@@ -357,13 +338,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_quant_record_distinguishes_known_non_quant_and_future_methods() {
+    fn check_quant_record_distinguishes_known_removed_non_quant_and_future_methods() {
         let mut rec = QuantRecord {
             tensor_index: 0,
-            method: DType::INT8.0 as u8,
-            domain: QuantDomain::Activations as u8,
-            block_size: 0,
-            super_size: 0,
+            method: DType::K4.0 as u8,
+            domain: QuantDomain::Weights as u8,
+            block_size: 32,
+            super_size: 256,
             min_clip: -1.0,
             max_clip: 1.0,
         };
@@ -378,6 +359,20 @@ mod tests {
 
         rec.method = DType::UNKNOWN.0 as u8;
         assert!(check_quant_record(&rec).is_err());
+
+        for removed in [
+            0x10u8, 0x11, 0x32, 0x33, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
+        ] {
+            rec.method = removed;
+            assert!(matches!(
+                check_quant_record(&rec),
+                Err(McfError::RemovedDType(dt)) if dt.0 == u16::from(removed)
+            ));
+            assert!(matches!(
+                validate_quant_record(&rec),
+                Err(McfError::RemovedDType(dt)) if dt.0 == u16::from(removed)
+            ));
+        }
 
         rec.method = 0xE0;
         rec.block_size = 64;

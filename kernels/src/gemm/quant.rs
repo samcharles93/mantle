@@ -66,9 +66,6 @@ fn cache_valid(w: &QuantMat<'_>, cache: &QuantCacheRef<'_>) -> bool {
     if cache.blocks_per_row == 0 || w.rows == 0 {
         return false;
     }
-    if w.dtype.is_uq() {
-        return false;
-    }
     let blocks_per_row = w.cols.div_ceil(32);
     if blocks_per_row != cache.blocks_per_row {
         return false;
@@ -353,8 +350,7 @@ fn int8_weights<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
 }
 
 /// An int8 cache rebuilt from a raw payload, mirroring `BuildQuantCache` for
-/// the signed q*/k*/gq* families. UQ codebook payloads have no int8 cache and
-/// are rejected, exactly as `canBatchQuant` rejects them.
+/// the signed q*/k*/gq* families.
 #[derive(Clone, Debug)]
 pub struct BuiltQuantCache {
     pub q: Vec<i8>,
@@ -713,7 +709,6 @@ pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
     if !(f.avx2 || f.neon)
         || w.raw.is_empty()
         || !w.dtype.requires_aligned64()
-        || w.dtype.is_uq()
         || !w.cols.is_multiple_of(32)
     {
         return false;

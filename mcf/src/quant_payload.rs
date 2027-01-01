@@ -6,7 +6,6 @@ use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::gptq::HessianFactor;
 use crate::parallel;
-use crate::quantinfo::QuantDomain;
 use rayon::prelude::*;
 
 /// Whether `dtype` is a quantized dtype accepted for rank-3 stacked expert
@@ -220,56 +219,16 @@ pub(crate) fn quant_rows_cols(shape: &[u64]) -> Result<(u64, u64)> {
     }
 }
 
-/// Exact payload size for a raw `DType::INT8` or `DType::INT4` tensor in the
-/// given [`QuantDomain`].
-///
-/// Layout per spec:
-/// - `DomainWeights`: `[Scale: f32] -> align64 (64) -> [Data]`
-/// - `DomainActivations`: `[Scale: f32] -> align64 (64) -> [Zero: f32] -> align64 (128) -> [Data]`
-///
-/// Because `int*` is unblocked (`BlockSize = 0`), `Data` stores `elements`
-/// bytes for `INT8` and `ceil(elements / 2)` bytes for `INT4`.
-pub(crate) fn int_payload_size(shape: &[u64], dtype: DType, domain: QuantDomain) -> Result<u64> {
-    let mut elements = 1u64;
-    for &dim in shape {
-        if dim == 0 {
-            return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));
-        }
-        elements = checked_mul(elements, dim)
-            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
-    }
-    let data_bytes = match dtype {
-        DType::INT8 => elements,
-        DType::INT4 => elements.div_ceil(2),
-        _ => return Err(McfError::InvalidInput("mcf: dtype is not an int* payload")),
-    };
-    let after_scale = align64(4).ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
-    let data_off = match domain {
-        QuantDomain::Weights => after_scale,
-        QuantDomain::Activations => checked_add(after_scale, 4)
-            .and_then(align64)
-            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
-    };
-    checked_add(data_off, data_bytes).ok_or(McfError::InvalidInput("mcf: quant tensor too large"))
-}
-
-/// Exact quantized payload size for a tensor. Includes internal 64-byte padding
+/// Exact quantised payload size for a tensor. Includes internal 64-byte padding
 /// between sub-regions, but does not pad the final payload.
-///
-/// For `DType::INT8` and `DType::INT4`, returns the `DomainWeights` layout size
-/// (`Scale -> align64 -> Data`); `DomainActivations` adds 64 bytes for the
-/// aligned `Zero` region.
 pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
+    if dtype.is_removed() {
+        return Err(McfError::RemovedDType(dtype));
+    }
     if !dtype.requires_aligned64() {
         return Err(McfError::InvalidInput(
             "mcf: dtype is not a quantized payload",
         ));
-    }
-    if matches!(dtype, DType::INT8 | DType::INT4) {
-        return int_payload_size(shape, dtype, QuantDomain::Weights);
-    }
-    if dtype.is_uq() {
-        return Ok(crate::uq::uq_payload_layout_for(shape, dtype)?.total_bytes);
     }
     if dtype.is_gq() {
         return Ok(crate::gq::gq_payload_layout_for(shape, dtype)?.total_bytes);
@@ -304,8 +263,6 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
         DType::Q4 => (4, 'q'),
         DType::K6 => (6, 'k'),
         DType::K4 => (4, 'k'),
-        DType::K3 => (3, 'k'),
-        DType::K2 => (2, 'k'),
         _ => return Err(McfError::InvalidInput("mcf: unsupported quant dtype")),
     };
 

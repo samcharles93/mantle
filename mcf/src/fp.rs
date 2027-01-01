@@ -1,4 +1,4 @@
-//! bfloat16 and IEEE binary16 conversion helpers used by the gq*/uq* codecs.
+//! bfloat16 and IEEE binary16 conversion helpers used by the quantisation codecs.
 
 /// Rounds an `f32` to bfloat16 bits (round-to-nearest-even on the truncated
 /// 16 bits).

@@ -917,6 +917,49 @@ Consequences: release binaries are self-contained for self-updates on Linux and
 Windows; all library and device crates remain free of HTTP, TLS, and archive
 dependencies.
 
+## ADR-034: Remove unused and superseded quantisation formats (`uq*`, `k2`, `k3`, `int4`, `int8`)
+
+Status: accepted (2027-01-01), owner-approved.
+
+Context: Five early MCF quantisation formats carried registry codes and
+metadata or codec surface without working end-to-end support:
+
+- `int8` (`0x0010`) and `int4` (`0x0011`) were placeholder activation dtypes
+  from the original Go prototype with no encoder, importer, or execution kernel
+  (pre-quantised INT4 checkpoints such as Muse Glimmer 1.5 import losslessly as
+  `aq4-256`, `aq4m-32`, and `q8`).
+- `uq2`..`uq8` (`0x0040`..`0x0046`) had no CUDA or Vulkan kernels, were
+  rejected by the CPU quant cache, batched GEMM, and embedding lookup, and had
+  already been retired from `mantle quantize`.
+- `k2` (`0x0033`) and `k3` (`0x0032`) had no GPU kernels, had already been
+  retired from `mantle quantize`, and are superseded by calibrated `tc2-*`,
+  `tc3-*`, and `tq-*`.
+
+Keeping these dtypes alive adds validation complexity, dead codecs, and user
+confusion without serving any active container.
+
+Decision:
+
+1. Remove `DType::INT8`, `DType::INT4`, `DType::K3`, `DType::K2`,
+   `DType::UQ2`..`DType::UQ8`, `mcf/src/uq.rs`, and their encoder, payload, and
+   rejection branches across `mcf`, `kernels`, `engine`, and `app`.
+2. Permanently reserve dtype codes `0x0010`, `0x0011`, `0x0032`, `0x0033`, and
+   `0x0040`..=`0x0046`. They MUST never be reassigned.
+3. Return a dedicated `McfError::RemovedDType(DType)` whenever a container
+   validation path (`validate_tensor_store`, `validate_split_tensor_store`,
+   `validate_quant_index`, `QuantInfo::parse`, `quant_payload_size`, or
+   `expected_tensor_size`) encounters one of those reserved codes, rather than
+   panicking, misparsing, or silently treating it as an unknown future method.
+   `TensorIndex::parse` and `mantle inspect` keep reading header/index metadata
+   and label removed dtypes explicitly (`<name> (removed)`).
+4. Leave all active formats (`q8`, `q4`, `k6`, `k4`, `gq*`, `nq4-*`, `tq-*`,
+   `tc*-*`, `aq4*`, `nvfp4`, `mxfp8`, `mxfp4`, and unquantised dtypes)
+   byte-for-byte unchanged.
+
+Consequences: Active containers load identically. Any legacy container carrying
+a removed dtype fails fast with an explicit message naming the format and hex
+code. `q4` remains readable for now and is evaluated separately.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.
