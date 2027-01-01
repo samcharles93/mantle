@@ -284,6 +284,11 @@ check-arch:
 check-quants *args:
     {{ python }} scripts/check_quant_support.py {{ args }}
 
+# Quantise a BF16 MCF model across active Tier 1 formats and print a speed/KL matrix
+[group('bench')]
+quant-matrix *args:
+    {{ python }} scripts/quant_matrix.py {{ args }}
+
 [private]
 check-cards:
     {{ python }} scripts/model_cards.py check
