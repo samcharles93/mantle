@@ -1,5 +1,4 @@
-//! Symmetric scalar encoders for the q* and k* families, plus the shared
-//! scale-search helpers used by gq*.
+//! Symmetric scalar encoders for the q* and k* families.
 //!
 //! Each 32-element block gets the scale that minimises its reconstruction
 //! error weighted by x^2. Codes span the full two's-complement range of the bit
@@ -7,7 +6,7 @@
 
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
-use crate::fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
+use crate::fp::{float32_to_fp16, fp16_to_f32};
 use crate::le;
 use crate::parallel;
 use crate::quant_payload::{align64, to_usize};
@@ -179,32 +178,6 @@ pub(crate) fn quantize_with_scale(x: &[f32], q: &mut [i8], s: f32, lo: i32, hi: 
         error += v * v * delta * delta;
     }
     error
-}
-
-/// Rounds `s` to bf16, also trying the bf16 values either side of it, and
-/// keeps whichever gives the lowest weighted error for `x`, leaving its codes
-/// in `q`.
-pub(crate) fn nearest_bf16_scale(x: &[f32], q: &mut [i8], s: f32, lo: i32, hi: i32) -> u16 {
-    let h = bf16_from_f32(s);
-    if s == 0.0 {
-        quantize_with_scale(x, q, 0.0, lo, hi);
-        return h;
-    }
-    let mut tmp = vec![0i8; x.len()];
-    let mut best = h;
-    let mut best_error = f64::INFINITY;
-    for candidate in [h.wrapping_sub(1), h, h.wrapping_add(1)] {
-        if candidate & 0x7F80 == 0x7F80 || (candidate ^ h) & 0x8000 != 0 {
-            continue;
-        }
-        let error = quantize_with_scale(x, &mut tmp, bf16_to_f32(candidate), lo, hi);
-        if error < best_error {
-            best = candidate;
-            best_error = error;
-            q.copy_from_slice(&tmp);
-        }
-    }
-    best
 }
 
 /// Writes 32 signed codes as `bits`-wide two's-complement fields, LSB first.

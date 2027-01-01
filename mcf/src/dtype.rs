@@ -31,10 +31,13 @@ impl DType {
     pub const K6: Self = Self(0x0030);
     pub const K4: Self = Self(0x0031);
 
-    // Reserved/removed dtype codes (never reassigned; see ADR-034):
+    // Reserved/removed dtype codes (never reassigned; see ADR-034, ADR-035):
     //   0x0010 int8, 0x0011 int4
     //   0x0032 k3,   0x0033 k2
     //   0x0040..=0x0046 uq2..=uq8
+    //   0x0050..=0x0056 gq2-32..=gq8-32
+    //   0x0060..=0x0066 gq2-64..=gq8-64
+    //   0x0070..=0x0076 gq2-128..=gq8-128
 
     /// Native NVFP4 expert payload (v1.3); compound regions.
     pub const NVFP4: Self = Self(0x0080);
@@ -44,7 +47,7 @@ impl DType {
     pub const MXFP4: Self = Self(0x0082);
 
     /// Returns the legacy format name if `self` is a removed, permanently
-    /// reserved dtype code (`int8`, `int4`, `k2`, `k3`, `uq2`..`uq8`).
+    /// reserved dtype code (`int8`, `int4`, `k2`, `k3`, `uq2`..`uq8`, `gq*`).
     pub fn removed_name(self) -> Option<&'static str> {
         match self.0 {
             0x0010 => Some("int8"),
@@ -58,6 +61,27 @@ impl DType {
             0x0044 => Some("uq6"),
             0x0045 => Some("uq7"),
             0x0046 => Some("uq8"),
+            0x0050 => Some("gq2-32"),
+            0x0051 => Some("gq3-32"),
+            0x0052 => Some("gq4-32"),
+            0x0053 => Some("gq5-32"),
+            0x0054 => Some("gq6-32"),
+            0x0055 => Some("gq7-32"),
+            0x0056 => Some("gq8-32"),
+            0x0060 => Some("gq2-64"),
+            0x0061 => Some("gq3-64"),
+            0x0062 => Some("gq4-64"),
+            0x0063 => Some("gq5-64"),
+            0x0064 => Some("gq6-64"),
+            0x0065 => Some("gq7-64"),
+            0x0066 => Some("gq8-64"),
+            0x0070 => Some("gq2-128"),
+            0x0071 => Some("gq3-128"),
+            0x0072 => Some("gq4-128"),
+            0x0073 => Some("gq5-128"),
+            0x0074 => Some("gq6-128"),
+            0x0075 => Some("gq7-128"),
+            0x0076 => Some("gq8-128"),
             _ => None,
         }
     }
@@ -65,10 +89,6 @@ impl DType {
     /// Whether `self` is a removed, permanently reserved dtype code.
     pub fn is_removed(self) -> bool {
         self.removed_name().is_some()
-    }
-
-    pub fn is_gq(self) -> bool {
-        crate::gq::is_gq_dtype(self)
     }
 
     pub fn is_nq(self) -> bool {
@@ -102,8 +122,6 @@ impl DType {
             4
         } else if matches!(self, Self::NVFP4 | Self::MXFP8) {
             3
-        } else if self.is_gq() {
-            2
         } else {
             0
         }
@@ -127,8 +145,7 @@ impl DType {
         matches!(
             self,
             Self::Q8 | Self::Q4 | Self::K6 | Self::K4 | Self::NVFP4 | Self::MXFP8 | Self::MXFP4
-        ) || self.is_gq()
-            || self.is_nq()
+        ) || self.is_nq()
             || self.is_tq()
             || self.is_tc()
             || self.is_aq()
@@ -137,9 +154,6 @@ impl DType {
 
 impl fmt::Display for DType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some((bits, group)) = crate::gq::gq_params(*self) {
-            return write!(f, "gq{bits}-{group}");
-        }
         if let Some(group) = crate::nq::nq_group(*self) {
             return write!(f, "nq4-{group}");
         }

@@ -960,6 +960,37 @@ Consequences: Active containers load identically. Any legacy container carrying
 a removed dtype fails fast with an explicit message naming the format and hex
 code. `q4` remains readable for now and is evaluated separately.
 
+## ADR-035: Remove `gq*` and transcode `compressed-tensors` into GPU-native `aq4`/`q8`
+
+Status: accepted (2027-01-01), owner-approved.
+
+Context: `gq*` (`0x0050`–`0x0056`, `0x0060`–`0x0066`, `0x0070`–`0x0076`) had no
+CUDA or Vulkan kernels and no stacked-MoE support. Because `mantle pack`
+auto-transcoded Hugging Face `compressed-tensors` `pack-quantized` checkpoints
+into `gq*`, packing a `compressed-tensors` model silently produced a CPU-only
+container that triggered massive `Packed4x8` repacking and poor decode speed.
+
+Decision:
+
+1. Remove `mcf/src/gq.rs`, `DType::is_gq`, `Family::G`, and `mantle quantize
+   --method gq*`. Move `nq4`'s payload layout struct (`NQPayloadLayout`) into
+   `mcf/src/nq.rs`.
+2. Permanently reserve all 21 `gq*` dtype codes (`0x0050`..=`0x0056`,
+   `0x0060`..=`0x0066`, `0x0070`..=`0x0076`) under `McfError::RemovedDType`.
+3. Update `mcf::transcode_compressed_tensors` and `mantle pack` to transcode
+   4-bit `compressed-tensors` weights directly into GPU-native `aq4-256` (when
+   the source group is a multiple of 256) or `aq4m-32` (when it is a multiple
+   of 32), and 8-bit weights into `q8`, with zero re-quantisation. All target
+   formats run natively on CPU (without `Packed4x8` repacking), CUDA, and
+   Vulkan, and are readable as `mantle quantize` inputs.
+4. Add `--dequant-compressed-tensors` to `mantle pack` to unpack any supported
+   `compressed-tensors` bit width (2..=8) to `BF16` when a full-precision
+   container is wanted. Normal non-`compressed-tensors` `mantle pack` flows
+   (BF16/F16/F32, Glimmer, NVFP4, MXFP8, MXFP4) are unchanged.
+
+Consequences: Every quantisation format `mantle pack` and `mantle quantize`
+produce runs on GPU as well as CPU.
+
 ## Notes
 
 - **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.

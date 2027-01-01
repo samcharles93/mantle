@@ -144,9 +144,8 @@ mantle pack /path/to/model /work/models/mcf/MyModel.mcf
 | `tc3-64` / `tc3-128` | ~3.25 / 3.13 bpw | Yes | Yes | Packed 3-bit FWHT trellis (`RawTable`) |
 | `tc2-64` / `tc2-128` | ~2.25 / 2.13 bpw | Yes | Yes | Packed 2-bit FWHT trellis (`RawTable`) |
 | `tq-64` / `tq-128` / `tq-256` | ~1.88 / 1.75 / 1.69 bpw | Yes | Yes | Packed ternary (`RawTable`) |
-| `gqN-G` | ~2..8 bpw | No | No | CPU-only (also produced when importing compressed-tensors checkpoints) |
 
-Only `nq4`, `tq`, and `tc` consume `--calibration` and `--importance`. Legacy `q4` containers still load, though producing new ones is retired in favour of `k4` and `nq4-*`. Early `k2`, `k3`, `uq*`, `int4`, and `int8` formats have been removed (their dtype codes remain reserved; see [DECISIONS.md](DECISIONS.md) ADR-034).
+Only `nq4`, `tq`, and `tc` consume `--calibration` and `--importance`. Legacy `q4` containers still load, though producing new ones is retired in favour of `k4` and `nq4-*`. Early `k2`, `k3`, `uq*`, `gq*`, `int4`, and `int8` formats have been removed (their dtype codes remain reserved; see [DECISIONS.md](DECISIONS.md) ADR-034 and ADR-035). Importing `compressed-tensors` `pack-quantized` checkpoints via `mantle pack` transcodes 4-bit weights to GPU-native `aq4m-32`/`aq4-256` and 8-bit weights to `q8` (pass `--dequant-compressed-tensors` to unpack to `BF16`).
 
 ### Single-command mixed-precision quantisation
 

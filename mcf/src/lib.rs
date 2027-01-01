@@ -20,12 +20,11 @@
 //! - Arithmetic on table offsets, name ranges, and payload geometry is checked
 //!   against overflow.
 //! - `QuantInfo` records are decoded explicitly from bytes.
-//! - The q*/k*/gq* encoders split independent rows into contiguous chunks
-//!   across rayon's global pool. Rows write disjoint regions, so the payload is
+//! - The q*/k* encoders split independent rows into contiguous chunks across
+//!   rayon's global pool. Rows write disjoint regions, so the payload is
 //!   byte-identical at any worker count.
-//! - [`gq_name`] returns `Option`, and [`ModelInfo`] extras use the typed
-//!   [`ExtrasValue`] enum; callers range-check values before converting to
-//!   `U32`/`F32`.
+//! - [`ModelInfo`] extras use the typed [`ExtrasValue`] enum; callers
+//!   range-check values before converting to `U32`/`F32`.
 //! - [`File::section_data`] returns `Result` on an out-of-range section.
 
 // Hot paths reinterpret raw payload bytes in place, so a big-endian target is
@@ -45,7 +44,6 @@ mod experts;
 mod fp;
 mod fp8;
 mod gptq;
-mod gq;
 mod header;
 mod integrity;
 mod le;
@@ -85,7 +83,8 @@ pub use aux_data::{
 pub use compressed_tensors::{
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
     CompressedTensorsScheme, CompressedTensorsTensor, compressed_tensors_module,
-    parse_compressed_tensors_scheme, transcode_compressed_tensors,
+    dequantize_compressed_tensors_to_bf16, parse_compressed_tensors_scheme,
+    transcode_compressed_tensors,
 };
 pub use dtype::DType;
 pub use error::{McfError, Result};
@@ -98,10 +97,6 @@ pub use fp8::{
     dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16, e4m3_to_f32, e8m0_to_f32,
 };
 pub use gptq::{DEFAULT_DAMP, HessianFactor, SECOND_MOMENT_BATCH, SecondMoment};
-pub use gq::{
-    GQPayloadLayout, decode_gq_row, encode_gq_payload, encode_gq_tensor, gq_dtype, gq_name,
-    gq_params, gq_payload_layout_for, is_gq_dtype,
-};
 pub use header::{
     CURRENT_MAJOR, CURRENT_MINOR, FLAG_TENSOR_DATA_ALIGNED64, HEADER_SIZE, Header, MAGIC,
 };
@@ -126,9 +121,9 @@ pub use native_experts::{
     layout_for_shape as native_experts_layout_for_shape,
 };
 pub use nq::{
-    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, encode_nq_tensor_calibrated,
-    encode_nq_tensor_stacked, encode_nq_tensor_stacked_from_slices, encode_nq_tensor_weighted,
-    is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
+    NQ4_LEVELS, NQPayloadLayout, decode_nq_block, decode_nq_row, encode_nq_tensor,
+    encode_nq_tensor_calibrated, encode_nq_tensor_stacked, encode_nq_tensor_stacked_from_slices,
+    encode_nq_tensor_weighted, is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, pack_q8_packed, q_dtype_for_bits,

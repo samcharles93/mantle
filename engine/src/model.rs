@@ -659,14 +659,9 @@ impl RowByteLayout {
                     count: 3,
                 })
             }
-            Family::G | Family::N => {
+            Family::N => {
                 let scale_len = layout.groups_per_row.checked_mul(2)?;
-                let block_bytes = if layout.family == Family::N {
-                    16
-                } else {
-                    layout.block_data_bytes
-                };
-                let data_len = bpr.checked_mul(block_bytes)?;
+                let data_len = bpr.checked_mul(16)?;
                 Some(Self {
                     planes: [
                         RowPlane {

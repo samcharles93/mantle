@@ -11,12 +11,12 @@ use clap::Args;
 use mcf::{
     ContainerSet, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
     QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
-    TensorIndex, TensorIndexRecord, Writer, decode_model_info, encode_gq_tensor, encode_k_tensor,
-    encode_model_info, encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    TensorIndex, TensorIndexRecord, Writer, decode_model_info, encode_k_tensor, encode_model_info,
+    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
     encode_tq_tensor_calibrated, encode_tq_tensor_weighted, expected_tensor_size,
-    extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
-    tc_dtype, tc_name, tq_dtype, tq_name, validate_split_tensor_store, validate_tensor_range,
+    extract_chat_template_sha256, nq_dtype, nq_name, read_integrity_metadata, tc_dtype, tc_name,
+    tq_dtype, tq_name, validate_split_tensor_store, validate_tensor_range,
 };
 #[cfg(test)]
 use mcf::{
@@ -154,12 +154,12 @@ pub struct QuantizeArgs {
     #[arg(long = "output", alias = "out", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method (k4, k6, q8, nq4-32/64/128, tq-G, tc{2,3}-G, gqN-G, keep)
+    /// Quantisation method (k4, k6, q8, nq4-32/64/128, tq-G, tc{2,3}-G, keep)
     ///
     /// GPU-native (CPU & CUDA): keep, q8 (~8.5 bpw), k6 (~6.5 bpw), k4 (~4.3 bpw),
     /// nq4-{32,64,128} (~4.1..4.5 bpw, calibrated), tc3-{64,128} (~3.1..3.25 bpw,
     /// calibrated), tc2-{64,128} (~2.1..2.25 bpw, calibrated), tq-{64,128,256}
-    /// (~1.7..1.9 bpw, calibrated). CPU-only: gqN-{32,64,128}.
+    /// (~1.7..1.9 bpw, calibrated).
     /// Only nq4, tq and tc consume --calibration / --importance.
     #[arg(long, default_value = "k4", help_heading = "Precision")]
     pub method: String,
@@ -1015,15 +1015,6 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     } else {
         method
     };
-    if effective_method.family == 'g'
-        || assignments.as_ref().is_some_and(|a| {
-            a.default_method.family == 'g' || a.globs.iter().any(|g| g.method.family == 'g')
-        })
-    {
-        eprintln!(
-            "quantize: note: gq* is CPU-only (not supported on CUDA/Vulkan); use nq4-*, tc*-*, tq-*, k4, k6 or q8 for GPU targets"
-        );
-    }
 
     let mut _spool_dir_guard: Option<ScratchDir> = None;
     let (importance, calibration) = if args.calibrate
@@ -1267,7 +1258,9 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     }
 
     if trimmed.starts_with("gq") {
-        return parse_gq_method(trimmed);
+        return Err(QuantizeError::invalid(format!(
+            "method {value:?} was removed: gq* was CPU-only; use nq4-32, tc2-64, tc3-64, k4, k6 or q8"
+        )));
     }
     if trimmed.starts_with("nq") || trimmed.starts_with("tq") || trimmed.starts_with("tc") {
         return parse_table_method(trimmed);
@@ -1283,44 +1276,6 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     Err(QuantizeError::invalid(format!(
         "unsupported method {value:?}"
     )))
-}
-
-/// Parses `gqN` (group 128) or `gqN-G`. `name` is already lowercased and trimmed.
-fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
-    let mut spec = name.strip_prefix("gq").unwrap_or(name);
-    let mut group: i32 = 128;
-    if let Some((bits_part, group_part)) = spec.split_once('-') {
-        let parsed: i32 = group_part
-            .parse()
-            .map_err(|_| QuantizeError::invalid(format!("unsupported method {name:?}")))?;
-        spec = bits_part;
-        group = parsed;
-    }
-    let bits: i32 = spec
-        .parse()
-        .map_err(|_| QuantizeError::invalid(format!("unsupported method {name:?}")))?;
-    if !(2..=8).contains(&bits) {
-        return Err(QuantizeError::invalid(format!(
-            "mcf: gq* bit width {bits} outside [2, 8]"
-        )));
-    }
-    if !matches!(group, 32 | 64 | 128) {
-        return Err(QuantizeError::invalid(format!(
-            "mcf: gq* group size {group} unsupported (use 32, 64 or 128)"
-        )));
-    }
-    let dtype = gq_dtype(bits as u32, group as u32)?;
-    let name = gq_name(dtype)
-        .ok_or_else(|| QuantizeError::invalid(format!("unsupported method {name:?}")))?;
-    Ok(QuantMethod {
-        keep: false,
-        name,
-        dtype,
-        bits: bits as u32,
-        block_size: group as u32,
-        super_size: 0,
-        family: 'g',
-    })
 }
 
 /// Parses the fixed-table families: `nq4-G` (G 32, 64 or 128), `tq-G`
@@ -1397,7 +1352,6 @@ fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
         'x' => return None,
         'k' | 'n' | 't' | 'c' if base.bits < 6 => "k6".to_string(),
-        'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
     };
     parse_quant_method(&name).ok()
@@ -2595,18 +2549,6 @@ pub(crate) fn quantize_tensor_with_tc_cuda<'a>(
                 .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
             Ok((payload, min_clip, max_clip))
         }
-        'g' => {
-            let (dtype, payload) =
-                encode_gq_tensor(source, rows, cols, method.bits, method.block_size)
-                    .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
-            if dtype != method.dtype {
-                return Err(QuantizeError::invalid(format!(
-                    "gq dtype mismatch: method {}, encoded {}",
-                    method.name, dtype.0
-                )));
-            }
-            Ok((payload, min_clip, max_clip))
-        }
         'n' | 't' | 'c' => {
             let group = method.block_size;
             let encoded = match (method.family, factor) {
@@ -3126,13 +3068,6 @@ mod tests {
         assert_eq!(method.name, "k4");
         assert_eq!(method.family, 'k');
 
-        let method = parse_quant_method("gq4").expect("gq4");
-        assert_eq!(method.name, "gq4-128");
-        assert_eq!(method.block_size, 128);
-
-        let method = parse_quant_method("GQ2-32").expect("gq2-32");
-        assert_eq!(method.name, "gq2-32");
-
         let q4_err = parse_quant_method("q4")
             .expect_err("q4 must be retired")
             .to_string();
@@ -3141,7 +3076,8 @@ mod tests {
             "q4 error should say retired: {q4_err}"
         );
         for removed in [
-            "k2", "k3", "int4", "int8", "uq2", "uq3", "uq4", "uq5", "uq6", "uq7", "uq8",
+            "k2", "k3", "int4", "int8", "uq2", "uq3", "uq4", "uq5", "uq6", "uq7", "uq8", "gq4",
+            "gq2-32", "gq4-128",
         ] {
             let err = parse_quant_method(removed)
                 .expect_err("method must be removed")
@@ -3331,11 +3267,10 @@ mod tests {
     }
 
     #[test]
-    fn upgraded_method_keeps_group() {
-        let base = parse_quant_method("gq3-64").expect("gq3-64");
+    fn upgraded_method_maps_low_bits_to_k6() {
+        let base = parse_quant_method("k4").expect("k4");
         let upgraded = upgraded_method(&base).expect("upgrade");
-        assert_eq!(upgraded.name, "gq6-64");
-        assert!(upgraded_method(&parse_quant_method("gq6-128").expect("gq6")).is_none());
+        assert_eq!(upgraded.name, "k6");
         assert!(upgraded_method(&parse_quant_method("k6").expect("k6")).is_none());
     }
 
@@ -4917,7 +4852,7 @@ mod tests {
             }
         }
 
-        for (base_name, want_upgrade) in [("k4", "k6"), ("nq4-32", "k6"), ("gq4-64", "gq6-64")] {
+        for (base_name, want_upgrade) in [("k4", "k6"), ("nq4-32", "k6")] {
             let base = parse_quant_method(base_name).expect("base");
             let plan = plan_mixed_recipe(instruct_names.iter().map(String::as_str), &base);
             assert_eq!(

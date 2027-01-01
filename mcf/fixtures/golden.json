@@ -5,57 +5,57 @@
   "minor": 2,
   "header_size": 40,
   "section_count": 7,
-  "section_dir_offset": 3936,
-  "file_size": 4104,
+  "section_dir_offset": 3240,
+  "file_size": 3408,
   "flags": 1,
   "sections": [
     {
       "type": 1,
       "name": "ModelInfo",
       "version": 1,
-      "offset": 3464,
+      "offset": 2768,
       "size": 312
     },
     {
       "type": 2,
       "name": "QuantInfo",
       "version": 1,
-      "offset": 3336,
-      "size": 128
+      "offset": 2688,
+      "size": 80
     },
     {
       "type": 3,
       "name": "TensorIndex",
       "version": 1,
-      "offset": 2880,
-      "size": 453
+      "offset": 2368,
+      "size": 317
     },
     {
       "type": 4,
       "name": "TensorData",
       "version": 1,
       "offset": 40,
-      "size": 2840
+      "size": 2328
     },
     {
       "type": 256,
       "name": "HFConfigJSON",
       "version": 1,
-      "offset": 3776,
+      "offset": 3080,
       "size": 63
     },
     {
       "type": 263,
       "name": "AudioTokenizer",
       "version": 1,
-      "offset": 3840,
+      "offset": 3144,
       "size": 75
     },
     {
       "type": 512,
       "name": "0x0200",
       "version": 1,
-      "offset": 3920,
+      "offset": 3224,
       "size": 14
     }
   ],
@@ -74,27 +74,6 @@
       "quant": null
     },
     {
-      "name": "b_gq4.weight",
-      "dtype": 82,
-      "dtype_hex": "0x0052",
-      "shape": [
-        4,
-        64
-      ],
-      "data_off": 1088,
-      "data_size": 192,
-      "payload_hex": "243c343c453c553c653c763c833c8b3c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000098badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe1032547698badcfe10325476",
-      "quant": {
-        "tensor_index": 1,
-        "method": 82,
-        "domain": 0,
-        "block_size": 32,
-        "super_size": 0,
-        "min_clip": -1,
-        "max_clip": 1
-      }
-    },
-    {
       "name": "c_k4.weight",
       "dtype": 49,
       "dtype_hex": "0x0031",
@@ -102,11 +81,11 @@
         8,
         64
       ],
-      "data_off": 1280,
+      "data_off": 1088,
       "data_size": 384,
       "payload_hex": "113a5037453a8135de389e3a3c32193a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f0b143f3f313f1b1b3f3f21373f233f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f8100f100f110ff10ff100f110f1500f62ea730b841d952eb63fc740d957ea72b63fc740ea51fb620c941da52eb63ac710fe20fe210f210fe10fe2108210fe10f100f110f110ff100f100f110f9100f110f110fe100f100f210fe10ff700f110310fd21fe21fe310fd20fd210e370ed21da52ec63fd740ea51fb62ec931da42e31fd420ec21ed31fd320e4208c31fd410fe10ff10ff110f210fe1008110f210f100f100f100ff10ff100f100f7100f10fe210e210fe10fe210f270fe20fe210e2fd630ea41fb52fc630db47ec42fc530eb31ec41fc520db31ec428d42fd530eb0fe210f210fe20fe210e2108e10fe21ff110f1100f100f100f810ff100f110f1",
       "quant": {
-        "tensor_index": 2,
+        "tensor_index": 1,
         "method": 49,
         "domain": 0,
         "block_size": 32,
@@ -123,35 +102,14 @@
         8,
         64
       ],
-      "data_off": 1664,
+      "data_off": 1472,
       "data_size": 320,
       "payload_hex": "f93d8134beb4333b2c3e30bcd6b8b5b42e38cb3c83befeb9cdb423369c3a003e0000000000000000000000000000000000000000000000000000000000000000f8100f100f110ff10ff100f110f1500f51fb620c941da52eb63fc740d956ea624ad139c026bf15ae047df36ce25bd64a10fe20fe210f210fe10fe2108210fe10f100f110f110ff100f100f110f9100f1f01ef012f012e001ef012f0128f01ef0df023ef12ef12de013e013df02d8023ef35be24ad139c026bf15ae247df36ce231fd420ec21ed31fe320e4208d31fd310fe10ff10ff110f210fe1008110f210ff001f001f0011f011f001f0019f001f012ef02df012ef12ef12e8013e012ef02d14ac036bf25ae149d036c825be14ad0eb31ec41fc520db31ec428d42fd530eb0fe210f210fe20fe210e2108e10fe21ff110f1100f100f100f810ff100f110f1",
       "quant": {
-        "tensor_index": 3,
+        "tensor_index": 2,
         "method": 33,
         "domain": 0,
         "block_size": 32,
-        "super_size": 0,
-        "min_clip": -1,
-        "max_clip": 1
-      }
-    },
-    {
-      "name": "f_gqt.weight",
-      "dtype": 98,
-      "dtype_hex": "0x0062",
-      "shape": [
-        8,
-        64
-      ],
-      "data_off": 1984,
-      "data_size": 320,
-      "payload_hex": "bf3f663faf3f1bbfb03fb7bfc53edb3f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f8100f100f110ff10ff100f110f1500f100f100ff10ff100f110f110ff110f10f210f210fe200e210fe10fe11fe21ef210fe20fe210f210fe10fe2108210fe10f100f110f110ff100f100f110f810ff110f110ff100f100f110ff10ff600f110df023ef12ef12de013e013df02d8023e013ef12df02de013ef12df123e013ef1100f110ff10ff100f110f110df100f110ff10ff100f110f110ff1009100f110ff001f001f0011f011f001ff018f011f001f001ff011f001f001fc011f001f0012fd530eb41fc42fd520db36ec42fd530eb31ec41fc520db31ec428d42fd530eb00f100f110ff100f100f100cf100f100f110f1100f100f100f910ff100f100f1",
-      "quant": {
-        "tensor_index": 4,
-        "method": 98,
-        "domain": 0,
-        "block_size": 64,
         "super_size": 0,
         "min_clip": -1,
         "max_clip": 1
@@ -165,11 +123,11 @@
         8,
         64
       ],
-      "data_off": 2304,
+      "data_off": 1792,
       "data_size": 576,
       "payload_hex": "0d2e072428247e2b102e3c2cd62809244428e02c662e322ae1244e26ed2a592e000000000000000000000000000000000000000000000000000000000000000081f6020eeefa0511f1fd0814f4000cecf8030feffb0612f2fe0a15f5014cedf9195fa1e72c72b4fa4081c70d5394da2066a7ed3379ba004687cd72599ae0266c69b0f4377bc2064a91d5195ca4e72b6fb6fa3e85c90c5097db1f63aa913175bc0013e0f20518e5f70a1deafd0f22ef0215e1f4071ae6f90c1f85fe11def103160eeefa0511f1fd0814f4000cecf8030feffb0612f2fe0a15f5010d8ef90410f0fa0b1beefe0fe2f20314e6f70818ebfb0c1def0011e3f4057fe8f8091aecfd0e1835e60320d0ed0b28d8f51330e0fd1acbe80522d3f00d2adbf87f32e3001dcecd13599ae0266caef3397fc1064c8ed4195fa1e72c72b4da3f81c70d5294da200f30d6f71839df0021c7e8092ad0f11233d9fa1b3ce20324ca820c2dd3f41536f0ff0de6f40311eaf80715eefc0b19f2000ee7f5041282f90816effd0c1af301010ceef9040ff1fc0712f4ff0aecf7020deffa0510f2fd0872f5000bedf8030edff60c23e5fc1329eb0219dbf2081fe1f80e25e7fe7cd7ed041bddf40a21e3faf02a64c6003a9cd61049ace61f59bcf62f69cc053fa2db7e4fb1eb255ec1fb34afdb0835bbe81441c7f4204dd3002db3e00c39bf861845cbf82551d70431b7e4f3071ce4f90d21eafe12dbef0418e1f5091ee6fa0f23860014ddf1061ae2f70b11f3fe0914f6010ceef9040ff1fc0712f4ff0a87f7020deffa0510f2fd0813f5",
       "quant": {
-        "tensor_index": 5,
+        "tensor_index": 3,
         "method": 32,
         "domain": 0,
         "block_size": 32,
@@ -182,15 +140,6 @@
   "quant_records": [
     {
       "tensor_index": 1,
-      "method": 82,
-      "domain": 0,
-      "block_size": 32,
-      "super_size": 0,
-      "min_clip": -1,
-      "max_clip": 1
-    },
-    {
-      "tensor_index": 2,
       "method": 49,
       "domain": 0,
       "block_size": 32,
@@ -199,7 +148,7 @@
       "max_clip": 1
     },
     {
-      "tensor_index": 3,
+      "tensor_index": 2,
       "method": 33,
       "domain": 0,
       "block_size": 32,
@@ -208,16 +157,7 @@
       "max_clip": 1
     },
     {
-      "tensor_index": 4,
-      "method": 98,
-      "domain": 0,
-      "block_size": 64,
-      "super_size": 0,
-      "min_clip": -1,
-      "max_clip": 1
-    },
-    {
-      "tensor_index": 5,
+      "tensor_index": 3,
       "method": 32,
       "domain": 0,
       "block_size": 32,

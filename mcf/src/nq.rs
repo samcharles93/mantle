@@ -11,14 +11,30 @@ use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::{bf16_from_f32, bf16_to_f32};
 use crate::gptq::HessianFactor;
-use crate::gq::{GQPayloadLayout, group_layout};
 use crate::le;
 use crate::quant_encode::{check_encode_shape, pack_codes};
 use crate::quant_payload::{
-    SliceCalibration, encode_stacked_chunks, encode_stacked_chunks_from_slices, to_usize,
+    QUANT_BLOCK_SIZE, SliceCalibration, align64, checked_add, checked_mul, encode_stacked_chunks,
+    encode_stacked_chunks_from_slices, to_usize,
 };
 
 const NQ_BASE: u16 = 0x0090;
+
+/// Region offsets of an `nq4` payload: per-group `bf16` scales followed by
+/// 64-byte-aligned 4-bit index blocks (16 bytes per 32-element block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NQPayloadLayout {
+    pub bits: u32,
+    pub group: u32,
+    pub groups_per_row: u64,
+    pub blocks_per_row: u64,
+    pub block_data_bytes: u64,
+    pub scale_off: u64,
+    pub scale_bytes: u64,
+    pub data_off: u64,
+    pub data_bytes: u64,
+    pub total_bytes: u64,
+}
 
 /// The 16 int8 levels an nq4 index selects, ascending. The table is
 /// llama.cpp's IQ4_NL table (`kvalues_iq4nl`), fitted there to the
@@ -60,10 +76,42 @@ pub fn nq_name(dtype: DType) -> Option<String> {
     nq_group(dtype).map(|group| format!("nq4-{group}"))
 }
 
-/// Region layout of an nq4 payload: gq4's, with indices in place of codes.
-pub fn nq_payload_layout_for(shape: &[u64], dtype: DType) -> Result<GQPayloadLayout> {
+/// Region layout of an nq4 payload.
+pub fn nq_payload_layout_for(shape: &[u64], dtype: DType) -> Result<NQPayloadLayout> {
     let group = nq_group(dtype).ok_or(McfError::InvalidInput("mcf: dtype is not nq4"))?;
-    group_layout(shape, 4, group)
+    let (rows, cols) = crate::quant_payload::quant_rows_cols(shape)?;
+    if rows == 0 || cols == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));
+    }
+    let bits = 4u32;
+    let groups_per_row = cols.div_ceil(u64::from(group));
+    let blocks_per_row = cols.div_ceil(QUANT_BLOCK_SIZE);
+    let scale_count = checked_mul(rows, groups_per_row)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let scale_bytes =
+        checked_mul(scale_count, 2).ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let total_blocks = checked_mul(rows, blocks_per_row)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let block_bytes = QUANT_BLOCK_SIZE * u64::from(bits) / 8;
+    let data_bytes = checked_mul(total_blocks, block_bytes)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let data_off =
+        align64(scale_bytes).ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let total_bytes = checked_add(data_off, data_bytes)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+
+    Ok(NQPayloadLayout {
+        bits,
+        group,
+        groups_per_row,
+        blocks_per_row,
+        block_data_bytes: block_bytes,
+        scale_off: 0,
+        scale_bytes,
+        data_off,
+        data_bytes,
+        total_bytes,
+    })
 }
 
 /// Writes the 32 int8 levels of one 16-byte block of indices.
@@ -82,7 +130,7 @@ pub fn decode_nq_block(dst: &mut [i8; 32], src: &[u8]) {
 /// Decodes one row of an nq4 payload using `w = group_scale * level[index]`.
 pub fn decode_nq_row(
     payload: &[u8],
-    layout: &GQPayloadLayout,
+    layout: &NQPayloadLayout,
     row: usize,
     cols: usize,
     dst: &mut [f32],
@@ -583,9 +631,9 @@ mod tests {
     }
 
     #[test]
-    fn beats_uniform_gq4_at_the_same_group() {
-        // The point of the table: lower weighted error than the uniform grid
-        // at equal bytes, on a heavy-tailed sample.
+    fn beats_uniform_4bit_at_the_same_group() {
+        // The point of the table: lower weighted error than a uniform 4-bit
+        // grid at equal bytes, on a heavy-tailed sample.
         let (rows, cols) = (32, 512);
         let src = sample(rows, cols);
         let weighted = |out: &[f32]| -> f64 {
@@ -607,23 +655,27 @@ mod tests {
             )
             .unwrap();
         }
-        let (gdtype, gpayload) = crate::gq::encode_gq_tensor(&src, rows, cols, 4, 32).unwrap();
-        let glayout =
-            crate::gq::gq_payload_layout_for(&[rows as u64, cols as u64], gdtype).unwrap();
-        assert_eq!(glayout.total_bytes, layout.total_bytes);
-        let mut gq = vec![0f32; rows * cols];
-        for r in 0..rows {
-            crate::gq::decode_gq_row(
-                &gpayload,
-                &glayout,
-                r,
-                cols,
-                &mut gq[r * cols..(r + 1) * cols],
-            )
-            .unwrap();
+        let mut uniform = vec![0f32; rows * cols];
+        for (src_grp, dst_grp) in src
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(uniform.as_chunks_mut::<32>().0)
+        {
+            let amax = src_grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale = bf16_to_f32(bf16_from_f32(amax / 7.5));
+            if scale != 0.0 {
+                for (d, &v) in dst_grp.iter_mut().zip(src_grp) {
+                    let q = (v / scale).round().clamp(-8.0, 7.0);
+                    *d = q * scale;
+                }
+            }
         }
-        let (e_nq, e_gq) = (weighted(&nq), weighted(&gq));
-        assert!(e_nq < e_gq, "nq4 {e_nq:e} not below gq4 {e_gq:e}");
+        let (e_nq, e_unif) = (weighted(&nq), weighted(&uniform));
+        assert!(
+            e_nq < e_unif,
+            "nq4 {e_nq:e} not below uniform 4-bit {e_unif:e}"
+        );
     }
 
     #[test]

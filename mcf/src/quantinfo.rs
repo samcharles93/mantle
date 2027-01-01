@@ -264,15 +264,7 @@ fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
             }
         }
         _ => {
-            let Some((_, group)) = crate::gq::gq_params(method) else {
-                return Ok(RecordCheck::UnknownMethod);
-            };
-            if record.domain != weights
-                || record.block_size != group as u16
-                || record.super_size != 0
-            {
-                return Err(McfError::Corrupt("invalid gq* quant record"));
-            }
+            return Ok(RecordCheck::UnknownMethod);
         }
     }
     Ok(RecordCheck::Valid)

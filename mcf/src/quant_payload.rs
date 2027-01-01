@@ -230,9 +230,6 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
             "mcf: dtype is not a quantized payload",
         ));
     }
-    if dtype.is_gq() {
-        return Ok(crate::gq::gq_payload_layout_for(shape, dtype)?.total_bytes);
-    }
     if dtype.is_nq() {
         return Ok(crate::nq::nq_payload_layout_for(shape, dtype)?.total_bytes);
     }

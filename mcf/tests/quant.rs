@@ -1,14 +1,13 @@
 //! Quantization payload, codec and metadata tests.
 
 use mcf::{
-    AqForm, DType, FLAG_TENSOR_DATA_ALIGNED64, File, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE,
+    AqForm, DType, FLAG_TENSOR_DATA_ALIGNED64, File, McfError, QUANT_BLOCK_SIZE,
     QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantInfo, QuantRecord, SectionType,
     TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32,
-    bf16_to_f32, decode_gq_row, encode_aq_tensor, encode_gq_payload, encode_gq_tensor,
-    encode_k_tensor, encode_nq_tensor, encode_q_tensor, encode_quant_info_section,
-    encode_tc_tensor, encode_tensor_index_section, encode_tq_tensor, expected_tensor_size,
-    gq_dtype, gq_name, gq_params, gq_payload_layout_for, is_gq_dtype, nq_dtype, quant_payload_size,
-    tc_dtype, tq_dtype, validate_quant_index, validate_quant_record, validate_tensor_store,
+    bf16_to_f32, encode_aq_tensor, encode_k_tensor, encode_nq_tensor, encode_q_tensor,
+    encode_quant_info_section, encode_tc_tensor, encode_tensor_index_section, encode_tq_tensor,
+    expected_tensor_size, nq_dtype, quant_payload_size, tc_dtype, tq_dtype, validate_quant_index,
+    validate_quant_record, validate_tensor_store,
 };
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -39,27 +38,6 @@ fn synthetic_weights(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
     out
 }
 
-fn absmax_error_bf16(x: &[f32], hi: i32) -> f64 {
-    let mut amax = 0f32;
-    for &value in x {
-        amax = amax.max(value.abs());
-    }
-    let s = bf16_to_f32(bf16_from_f32(amax / hi as f32));
-    let mut error = 0f64;
-    for &value in x {
-        let q = if s != 0.0 {
-            (f64::from(value) / f64::from(s))
-                .round()
-                .clamp(f64::from(-hi), f64::from(hi))
-        } else {
-            0.0
-        };
-        let delta = f64::from(value) - f64::from(s) * q;
-        error += f64::from(value) * f64::from(value) * delta * delta;
-    }
-    error
-}
-
 fn unpack_codes(src: &[u8], bits: u32) -> [i8; 32] {
     let mut out = [0i8; 32];
     let mut bit_pos = 0usize;
@@ -79,167 +57,6 @@ fn unpack_codes(src: &[u8], bits: u32) -> [i8; 32] {
 
 fn align64(value: u64) -> u64 {
     (value + 63) & !63
-}
-
-// ---------------------------------------------------------------- gq*
-
-#[test]
-fn gq_dtype_registry() {
-    let mut seen = Vec::new();
-    for group in [32u32, 64, 128] {
-        for bits in 2u32..=8 {
-            let dtype = gq_dtype(bits, group).expect("dtype");
-            assert!(dtype.0 <= 0xFF, "dtype does not fit QuantRecord.Method");
-            assert!(!seen.contains(&dtype), "dtype assigned twice");
-            seen.push(dtype);
-            assert_eq!(gq_params(dtype), Some((bits, group)));
-            assert!(dtype.requires_aligned64());
-            assert!(!dtype.is_removed());
-            assert_eq!(gq_name(dtype), Some(format!("gq{bits}-{group}")));
-        }
-    }
-    for (bits, group) in [(1, 128), (9, 128), (4, 16), (4, 256)] {
-        assert!(gq_dtype(bits, group).is_err());
-    }
-    for dtype in [
-        DType::Q4,
-        DType::K4,
-        DType(0x0042),
-        DType(0x0057),
-        DType(0x004F),
-        DType(0x0077),
-    ] {
-        assert!(!is_gq_dtype(dtype));
-    }
-}
-
-#[test]
-fn gq_payload_layout_and_size() {
-    let dtype = gq_dtype(3, 128).expect("dtype");
-    let layout = gq_payload_layout_for(&[5, 300], dtype).expect("layout");
-    let expected = GQPayloadLayout {
-        bits: 3,
-        group: 128,
-        groups_per_row: 3,
-        blocks_per_row: 10,
-        block_data_bytes: 12,
-        scale_off: 0,
-        scale_bytes: 30,
-        data_off: 64,
-        data_bytes: 600,
-        total_bytes: 664,
-    };
-    assert_eq!(layout, expected);
-    assert_eq!(
-        quant_payload_size(&[5, 300], dtype).expect("size"),
-        expected.total_bytes
-    );
-}
-
-#[test]
-fn encode_gq_payload_is_exact() {
-    let mut state = 7u64;
-    const ROWS: usize = 6;
-    const COLS: usize = 200;
-    for group in [32u32, 64, 128] {
-        for bits in 2u32..=8 {
-            let dtype = gq_dtype(bits, group).expect("dtype");
-            let layout = gq_payload_layout_for(&[ROWS as u64, COLS as u64], dtype).expect("layout");
-            let mut scales = vec![0u16; ROWS * layout.groups_per_row as usize];
-            for scale in &mut scales {
-                *scale = bf16_from_f32(((unit(&mut state) * 2.0 - 1.0) * 0.01) as f32);
-            }
-            let lo = -(1i32 << (bits - 1));
-            let hi = (1i32 << (bits - 1)) - 1;
-            let mut codes = vec![0i8; ROWS * COLS];
-            for code in &mut codes {
-                *code = (lo + (splitmix(&mut state) % (hi - lo + 1) as u64) as i32) as i8;
-            }
-            codes[0] = lo as i8;
-            codes[1] = hi as i8;
-            let payload = encode_gq_payload(&[ROWS as u64, COLS as u64], dtype, &scales, &codes)
-                .expect("encode");
-            let mut row = vec![0f32; COLS];
-            for r in 0..ROWS {
-                decode_gq_row(&payload, &layout, r, COLS, &mut row).expect("decode");
-                for (c, value) in row.iter().enumerate() {
-                    let want = bf16_to_f32(
-                        scales[r * layout.groups_per_row as usize + c / group as usize],
-                    ) * codes[r * COLS + c] as f32;
-                    assert_eq!(*value, want, "bits={bits} group={group} r={r} c={c}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn encode_gq_payload_rejects_bad_input() {
-    let dtype = gq_dtype(2, 32).expect("dtype");
-    let shape = [1u64, 32];
-    let mut codes = vec![0i8; 32];
-    codes[3] = 2;
-    assert!(encode_gq_payload(&shape, dtype, &[0x3F80], &codes).is_err());
-    assert!(encode_gq_payload(&shape, dtype, &[], &[0i8; 32]).is_err());
-    assert!(encode_gq_payload(&shape, DType::Q4, &[0], &[0i8; 32]).is_err());
-}
-
-#[test]
-fn encode_gq_tensor_beats_absmax() {
-    const ROWS: usize = 16;
-    const COLS: usize = 384;
-    let src = synthetic_weights(ROWS, COLS, 9);
-    for group in [32usize, 128] {
-        for bits in [2u32, 3, 4, 8] {
-            let (dtype, payload) =
-                encode_gq_tensor(&src, ROWS, COLS, bits, group as u32).expect("encode");
-            let layout = gq_payload_layout_for(&[ROWS as u64, COLS as u64], dtype).expect("layout");
-            assert_eq!(payload.len() as u64, layout.total_bytes);
-            let mut row = vec![0f32; COLS];
-            let mut err_sq = 0f64;
-            let mut base_sq = 0f64;
-            for r in 0..ROWS {
-                decode_gq_row(&payload, &layout, r, COLS, &mut row).expect("decode");
-                for g in (0..COLS).step_by(group) {
-                    let x = &src[r * COLS + g..r * COLS + g + group];
-                    for (i, value) in row[g..g + group].iter().enumerate() {
-                        let delta = f64::from(*value) - f64::from(x[i]);
-                        err_sq += f64::from(x[i]) * f64::from(x[i]) * delta * delta;
-                    }
-                    base_sq += absmax_error_bf16(x, (1 << (bits - 1)) - 1);
-                }
-            }
-            assert!(
-                err_sq < base_sq,
-                "bits={bits} group={group}: weighted error {err_sq} not below absmax {base_sq}"
-            );
-        }
-    }
-}
-
-#[test]
-fn quant_info_validates_gq() {
-    let dtype = gq_dtype(4, 64).expect("dtype");
-    let good = QuantRecord {
-        tensor_index: 0,
-        method: dtype.0 as u8,
-        domain: QuantDomain::Weights as u8,
-        block_size: 64,
-        super_size: 0,
-        min_clip: 0.0,
-        max_clip: 0.0,
-    };
-    validate_quant_record(&good).expect("valid gq record");
-    for mut bad in [good; 3] {
-        bad.block_size = 32;
-        assert!(validate_quant_record(&bad).is_err());
-        bad = good;
-        bad.super_size = 256;
-        assert!(validate_quant_record(&bad).is_err());
-        bad = good;
-        bad.domain = QuantDomain::Activations as u8;
-        assert!(validate_quant_record(&bad).is_err());
-    }
 }
 
 #[test]
@@ -264,6 +81,27 @@ const REMOVED_DTYPES: &[(u16, &str)] = &[
     (0x0044, "uq6"),
     (0x0045, "uq7"),
     (0x0046, "uq8"),
+    (0x0050, "gq2-32"),
+    (0x0051, "gq3-32"),
+    (0x0052, "gq4-32"),
+    (0x0053, "gq5-32"),
+    (0x0054, "gq6-32"),
+    (0x0055, "gq7-32"),
+    (0x0056, "gq8-32"),
+    (0x0060, "gq2-64"),
+    (0x0061, "gq3-64"),
+    (0x0062, "gq4-64"),
+    (0x0063, "gq5-64"),
+    (0x0064, "gq6-64"),
+    (0x0065, "gq7-64"),
+    (0x0066, "gq8-64"),
+    (0x0070, "gq2-128"),
+    (0x0071, "gq3-128"),
+    (0x0072, "gq4-128"),
+    (0x0073, "gq5-128"),
+    (0x0074, "gq6-128"),
+    (0x0075, "gq7-128"),
+    (0x0076, "gq8-128"),
 ];
 
 #[test]
@@ -408,13 +246,6 @@ fn active_quant_formats_round_trip_and_validate_unchanged() {
             32,
             256,
             encode_k_tensor(&src, ROWS, COLS, 4).expect("k4"),
-        ),
-        (
-            "e_gq4.weight",
-            gq_dtype(4, 64).expect("gq4"),
-            64,
-            0,
-            encode_gq_tensor(&src, ROWS, COLS, 4, 64).expect("gq4").1,
         ),
         (
             "f_nq4.weight",
@@ -615,7 +446,7 @@ fn quant_payload_sizes() {
     assert_eq!(quant_payload_size(&[2, 64], DType::Q4).expect("q4"), 128);
     assert_eq!(quant_payload_size(&[2, 64], DType::K4).expect("k4"), 192);
     assert_eq!(
-        quant_payload_size(&[1, 64], DType(0x0052)).expect("gq4"),
+        quant_payload_size(&[1, 64], nq_dtype(32).expect("nq4")).expect("nq4"),
         96
     );
     assert!(quant_payload_size(&[1, 64], DType::F32).is_err());

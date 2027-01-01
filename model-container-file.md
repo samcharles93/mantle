@@ -192,7 +192,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantised tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeMXFP4, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeNVFP4, DTypeMXFP8, DTypeMXFP4, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a header major or
@@ -218,30 +218,25 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x31 | DTypeK4 | Super | 4-bit, block 32, super 256 | Workhorse weights. |
 | 0x32-0x33 | Reserved (removed `DTypeK3`, `DTypeK2`) | Removed | Permanently reserved; never reassigned | Removed in favour of `tc3-*`, `tc2-*` and `tq-*`; readers reject with a removed-dtype error. |
 | 0x40-0x46 | Reserved (removed `DTypeUQ2`..`DTypeUQ8`) | Removed (v1.1) | Permanently reserved; never reassigned | Removed in favour of `tc2-*`, `tc3-*` and `nq4-*`; readers reject with a removed-dtype error. |
-| 0x50-0x56 | DTypeGQ (b=2..8, G=32) | Group (v1.2) | b-bit codes, bf16 scale per 32 columns | Symmetric group weights (GSQ, compressed-tensors). |
+| 0x50-0x56 | Reserved (removed `DTypeGQ` G=32) | Removed (v1.2) | Permanently reserved; never reassigned | Removed (CPU-only); readers reject with a removed-dtype error. |
+| 0x60-0x66 | Reserved (removed `DTypeGQ` G=64) | Removed (v1.2) | Permanently reserved; never reassigned | Removed (CPU-only); readers reject with a removed-dtype error. |
+| 0x70-0x76 | Reserved (removed `DTypeGQ` G=128) | Removed (v1.2) | Permanently reserved; never reassigned | Removed (CPU-only); readers reject with a removed-dtype error. |
 | 0x80 | DTypeNVFP4 | Native block (v1.3) | E2M1 codes, E4M3 scale per 16, per-expert f32 factor, rank 3 | Published NVFP4 expert weights (Inkling-2-Mini). |
 | 0x81 | DTypeMXFP8 | Native block (v1.3) | E4M3 values, E8M0 scale per 32, rank 3 | Published MXFP8 expert weights. |
 | 0x82 | DTypeMXFP4 | Native block (v1.8) | E2M1 codes, E8M0 scale per 32, rank 3 | Published MXFP4 expert weights (Mistral 5 / NemoChonk). |
-| 0x60-0x66 | DTypeGQ (b=2..8, G=64) | Group (v1.2) | b-bit codes, bf16 scale per 64 columns | Symmetric group weights. |
-| 0x70-0x76 | DTypeGQ (b=2..8, G=128) | Group (v1.2) | b-bit codes, bf16 scale per 128 columns | Symmetric group weights. |
 | 0x90-0x92 | DTypeNQ4 (G=32, 64, 128) | Table (v1.4) | 4-bit indices into a fixed 16-level int8 table, bf16 scale per G columns | Non-uniform 4-bit weights without a stored codebook. |
 | 0xA0-0xA2 | DTypeTQ (G=64, 128, 256) | Ternary (v1.4) | codes in {-1, 0, 1}, five per byte, bf16 scale per G columns | Sub-2-bit weights (1.6875 to 1.875 bits per weight). |
 | 0xB0-0xB3 | DTypeTC (`tc2-64`, `tc2-128`, `tc3-64`, `tc3-128`) | Trellis (v1.5) | cyclic 10-bit shift-register trellis (2 or 3 bpw) over block-64 FWHT coordinates + fixed 2 KiB i8 pair LUT, bf16 scale per G columns | 2–3 bpw weights (2.125 to 3.25 bits per weight). |
-| 0xC0 | DTypeAQ4 (`aq4-256`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 fractional offset per 256 columns, `w = (q + offset) * scale` | Asymmetric group-256 INT4 weights (Muse Glimmer 1.5 `fractional_q4`). |
-| 0xC1 | DTypeAQ4M (`aq4m-32`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 minimum per 32 columns, `w = q * scale + min` | Affine 4-bit weights, bit-exact with GGUF Q4_1 (Muse Glimmer 1.5 vision `int4_affine`). |
-
-Within each gq* range the ID is `base + (b - 2)`, so 0x52 is 4-bit codes with group 32 and 0x72 is 4-bit codes with
-group 128. Method names are `gq<b>-<G>`.
+| 0xC0 | DTypeAQ4 (`aq4-256`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 fractional offset per 256 columns, `w = (q + offset) * scale` | Asymmetric group-256 INT4 weights (Muse Glimmer 1.5 `fractional_q4`, compressed-tensors G=256). |
+| 0xC1 | DTypeAQ4M (`aq4m-32`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 minimum per 32 columns, `w = q * scale + min` | Affine 4-bit weights, bit-exact with GGUF Q4_1 (Muse Glimmer 1.5 vision `int4_affine`, compressed-tensors 4-bit). |
 
 Excluded methods: q2, q3, q6, k8.
 
-Removed methods (permanently reserved codes, see ADR-034): `int8` (`0x10`), `int4` (`0x11`), `k3` (`0x32`),
-`k2` (`0x33`), and `uq2`..`uq8` (`0x40`–`0x46`, originally v1.1). These codes are never reassigned. Readers reject any
+Removed methods (permanently reserved codes, see ADR-034 and ADR-035): `int8` (`0x10`), `int4` (`0x11`), `k3` (`0x32`),
+`k2` (`0x33`), `uq2`..`uq8` (`0x40`–`0x46`, originally v1.1), and `gq2`..`gq8` across groups 32/64/128
+(`0x50`–`0x56`, `0x60`–`0x66`, `0x70`–`0x76`, originally v1.2). These codes are never reassigned. Readers reject any
 container or `QuantInfo` record carrying a removed dtype with a removed-dtype error rather than treating it as an
 unknown future method or misparsing its payload. Containers using only active dtypes are unaffected.
-
-The `gq*` family is introduced in **v1.2** (header minor version 2). Readers that support only earlier minors
-reject files using it at the header; no earlier file changes meaning.
 
 The `nvfp4` and `mxfp8` dtypes (0x80, 0x81) are introduced in **v1.3** (header minor version 3). Both are rank-3
 `[experts, rows, cols]` compound payloads carrying a checkpoint's published expert bytes unchanged; each region is
@@ -312,7 +307,7 @@ QuantInfo records carry a domain flag that selects reconstruction logic:
 
 Constraints:
 
-- All active quantisation families (`q*`, `k*`, `gq*`, `nq4`, `tq`, `tc*`, `aq*`, `nvfp4`, `mxfp8`, `mxfp4`) are
+- All active quantisation families (`q*`, `k*`, `nq4`, `tq`, `tc*`, `aq*`, `nvfp4`, `mxfp8`, `mxfp4`) are
   restricted to DomainWeights.
 
 ### 3) QuantInfo Section Payload (v1)
@@ -353,7 +348,7 @@ Forward compatibility: readers MUST validate the header (`Version == 1`, no trai
 (reserved bytes `10..16` zero, unique `TensorIndex`, `Domain` in `{0, 1}`, finite `MinClip`/`MaxClip`, `TensorIndex` in
 range, and `TensorIndexEntry.DType == QuantRecord.Method`), and full method geometry (`Domain`, `BlockSize`, `SuperSize`)
 for every known quantisation method. Readers MUST reject known non-quantised dtypes (`0x00`–`0x0C`) and removed dtype
-codes (`0x10`–`0x11`, `0x32`–`0x33`, `0x40`–`0x46`) in `Method`. Within a supported header minor, readers MUST NOT reject
+codes (`0x10`–`0x11`, `0x32`–`0x33`, `0x40`–`0x46`, `0x50`–`0x56`, `0x60`–`0x66`, `0x70`–`0x76`) in `Method`. Within a supported header minor, readers MUST NOT reject
 `QuantInfo` for an unrecognised future `Method` ID; they validate all structural fields and defer rejection until a
 tensor with that unknown `TensorDType` must be materialised. Writers MUST bump the header minor for a new method and
 only emit known quantisation methods with valid geometry.
@@ -402,38 +397,16 @@ Hierarchical quantisation: super-block 256 containing sub-blocks of 32 (`k4` and
 k* is restricted to DomainWeights, so it has no minimum term. (Earlier revisions listed a SuperMins region for the
 activations domain, which k* cannot use; no writer ever produced it.)
 
-#### Family gq* (Group, v1.2)
-
-Symmetric scalar quantization with one scale per group of G columns (G = 32, 64 or 128) and b-bit codes
-(b = 2..8). It stores GSQ output and compressed-tensors "pack-quantized" symmetric checkpoints without
-re-quantizing.
-
-Let groupsPerRow = ceil(cols / G).
-
-```
-[ Region 1: GroupScales ] (bfloat16 array, Count = rows * groupsPerRow)
--> align64
-[ Region 2: QuantData ] (packed; per row, blocksPerRow blocks of 32 codes, 4*b bytes each)
-```
-
-Codes are b-bit two's complement over the full range [-2^(b-1), 2^(b-1)-1], packed LSB first within each block of
-32 (same packing as k*). Codes past cols in a row's final block are zero.
-
-Reconstruction: `w = GroupScale[row, col / G] * code`.
-
-The QuantRecord for a gq* tensor has BlockSize = G and SuperSize = 0. Files containing `DTypeGQ*` MUST set
-`FlagTensorDataAligned64`.
-
 #### Family nq4 (Table, v1.4)
 
-Non-uniform 4-bit quantization: each weight is an unsigned 4-bit index into the fixed table `NQ4Levels`, times one
+Non-uniform 4-bit quantisation: each weight is an unsigned 4-bit index into the fixed table `NQ4Levels`, times one
 bf16 scale per group of G columns (G = 32, 64 or 128). The table is part of the format and never stored:
 
 ```
 NQ4Levels = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 ```
 
-These are the levels of llama.cpp's IQ4_NL type. The region layout is gq4's:
+These are the levels of llama.cpp's IQ4_NL type. Let `groupsPerRow = ceil(cols / G)`. The region layout is:
 
 ```
 [ Region 1: GroupScales ] (bfloat16 array, Count = rows * groupsPerRow)
@@ -479,16 +452,13 @@ General rules:
 
 Packing by bit width:
 
-- 2-bit (`gq2`): 4 items per byte.
-  - [ item3 (bits 6-7) | item2 (4-5) | item1 (2-3) | item0 (0-1) ]
-- 3-bit (`gq3`): tight stream, 32 items in 12 bytes. Pack contiguous 3-bit chunks.
-- 4-bit (`k4`, `q4`, `gq4`): 2 items per byte.
+- 4-bit (`k4`, `q4`): 2 items per byte.
   - item0 = low nibble (bits 0-3), item1 = high nibble (bits 4-7)
-- 6-bit (`k6`, `gq6`): tight stream, 4 items in 3 bytes (24 bits total).
+- 6-bit (`k6`): tight stream, 4 items in 3 bytes (24 bits total).
 - nq4 (4-bit): 2 unsigned indices per byte, item0 = low nibble.
 - tq (ternary): five base-3 digits per byte inside 52-byte super-blocks, as defined in the tq family above.
 
-For symmetric weights (q*, k* and gq*), quantised values are two's-complement signed integers within the bit width, and
+For symmetric weights (q* and k*), quantised values are two's-complement signed integers within the bit width, and
 Z is always 0. Readers MUST decode the full range, including the most-negative code (for example, 4-bit codes span
 [-8, 7]). Writers may use the most-negative code for widths below 8 bits; 8-bit writers keep codes in [-127, 127]. Block
 scales in q* may be negative. Files written before this clarification never used the most-negative code, so they decode
@@ -508,8 +478,6 @@ For k*:
 S_block = S_super * (u6_subscale / 32.0)
 w = S_block * q_val
 ```
-
-For gq* (v1.2): `w = S_group * q_val`, where `S_group` is the bf16 scale of the element's group of G columns.
 
 For nq4 (v1.4): `w = S_group * NQ4Levels[idx]`, with `idx` the unsigned 4-bit index.
 

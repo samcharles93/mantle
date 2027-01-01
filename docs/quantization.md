@@ -11,7 +11,7 @@ Mantle supports uniform quantisation, single-command `--budget` mixed-precision 
 | Direct calibrated | `mantle quantize <SRC> <DST> --method tc2-64\|tc3-128 --calibration <CAL> --importance <IMP> --pin ... --keep ...` | Large MoE models when you already know the target stack format and want to skip `probe` and `allocate` |
 | Explicit 3-step pipeline | `mantle probe` -> `mantle allocate` -> `mantle quantize --assignments` | Budget-optimised mixed precision, reusable captures, `--score kl`, or Stage-2 refinement |
 
-The encoders for `nq4-*`, `tq-*`, and `tc*-*` consume `--calibration` and `--importance`. Other methods, including `q8`, `k4`, `k6`, and `gqN-G`, ignore them.
+The encoders for `nq4-*`, `tq-*`, and `tc*-*` consume `--calibration` and `--importance`. Other methods, including `q8`, `k4`, and `k6`, ignore them.
 
 ## Standalone calibration capture
 

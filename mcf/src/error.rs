@@ -15,7 +15,7 @@ pub enum McfError {
     /// implement.
     UnsupportedMinor(u32),
     /// A retired, permanently reserved dtype code (`int8`, `int4`, `k2`, `k3`,
-    /// `uq2`..`uq8`) was encountered in a container or quantisation record.
+    /// `uq2`..`uq8`, `gq*`) was encountered in a container or quantisation record.
     RemovedDType(DType),
     /// Structurally invalid container or section payload.
     Corrupt(&'static str),

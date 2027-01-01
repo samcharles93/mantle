@@ -1,14 +1,13 @@
-//! Quantized payload layout and packed 4-bit decoders.
+//! Quantised payload layout and packed 4-bit decoders.
 //!
-//! The `mcf` crate exposes payload sizes and the gq* region offsets; the q*
-//! and k* offsets are reproduced here because that crate does not publish
-//! them.
+//! The `mcf` crate exposes payload sizes and region offsets; the q* and k*
+//! offsets are reproduced here because that crate does not publish them.
 
 use mcf::{
     AQ4_BLOCK_BYTES, AQ4_BLOCK_SIZE, DType, TC_BLOCK_SIZE, TQ_SUPER_BYTES, TQ_SUPER_SIZE,
     aq_payload_layout_for, bf16_to_f32, decode_aq4_block, decode_tc_block_codes, decode_tq_super,
-    fp16_to_f32, gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tc_block_bytes,
-    tc_payload_layout_for, tq_payload_layout_for,
+    fp16_to_f32, nq_payload_layout_for, quant_payload_size, tc_block_bytes, tc_payload_layout_for,
+    tq_payload_layout_for,
 };
 
 /// Elements per quantization block.
@@ -20,8 +19,6 @@ pub enum Family {
     Q,
     /// Per-super-block f16 scale and per-block 6-bit sub-scale (`k*`).
     K,
-    /// Per-group bf16 scale (`gq*`).
-    G,
     /// Per-group bf16 scale and 4-bit indices into [`mcf::NQ4_LEVELS`] (`nq4-*`).
     N,
     /// Per-group bf16 scale and ternary codes in 52-byte super-blocks of 256
@@ -50,9 +47,9 @@ pub struct QuantLayout {
     pub sub_scale_count: usize,
     /// aq4*: offset of the per-group f16 bias/min region (`0` for other families).
     pub bias_off: usize,
-    /// gq*, nq4, tq, tc*, aq4*: columns per group.
+    /// nq4, tq, tc*, aq4*: columns per group.
     pub group: usize,
-    /// gq*, nq4 and tq: groups per row.
+    /// nq4 and tq: groups per row.
     pub groups_per_row: usize,
     pub data_off: usize,
     pub data_bytes: usize,
@@ -142,19 +139,14 @@ pub fn quant_layout(
             data_bytes: to_usize(layout.data_bytes)?,
         });
     }
-    if dtype.is_gq() || dtype.is_nq() {
+    if dtype.is_nq() {
         let shape = [rows as u64, cols as u64];
-        let (layout, family) = if dtype.is_nq() {
-            (nq_payload_layout_for(&shape, dtype), Family::N)
-        } else {
-            (gq_payload_layout_for(&shape, dtype), Family::G)
-        };
-        let layout = layout.map_err(|e| e.to_string())?;
+        let layout = nq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
         if layout.total_bytes != raw_len as u64 {
             return Err("quant payload size mismatch".into());
         }
         return Ok(QuantLayout {
-            family,
+            family: Family::N,
             bits: layout.bits as usize,
             blocks_per_row: to_usize(layout.blocks_per_row)?,
             block_data_bytes: to_usize(layout.block_data_bytes)?,
@@ -240,12 +232,9 @@ fn align64(value: usize) -> Result<usize, String> {
         .ok_or_else(|| "quant payload too large".to_string())
 }
 
-/// Whether `dtype` uses the packed 4-bit block layout (`q4`, `k4`, `gq*4`).
+/// Whether `dtype` uses the packed 4-bit block layout (`q4`, `k4`).
 pub fn is_packed4_dtype(dtype: DType) -> bool {
-    if dtype == DType::Q4 || dtype == DType::K4 {
-        return true;
-    }
-    matches!(mcf::gq_params(dtype), Some((bits, _)) if bits == 4)
+    dtype == DType::Q4 || dtype == DType::K4
 }
 
 fn raw_u16(raw: &[u8], off: usize) -> u16 {
@@ -289,7 +278,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 sb += 1;
             }
         }
-        Family::G | Family::N | Family::T | Family::C | Family::A => {
+        Family::N | Family::T | Family::C | Family::A => {
             let gpr = layout.groups_per_row;
             let blocks_per_group = layout.group / 32;
             if blocks_per_group == 0 {
@@ -503,7 +492,7 @@ mod tests {
     fn removed_dtypes_rejected_by_quant_layout() {
         for code in [
             0x0010u16, 0x0011, 0x0032, 0x0033, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045,
-            0x0046,
+            0x0046, 0x0050, 0x0052, 0x0062, 0x0072, 0x0076,
         ] {
             let err = quant_layout(4, 64, DType(code), 256).expect_err("removed dtype rejected");
             assert!(err.contains("removed"), "0x{code:04X}: {err}");

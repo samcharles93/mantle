@@ -30,7 +30,7 @@ use crate::quant::{
     decode_k6_row, decode_nq4_row, decode_tc_row_q8, decode_tq_row, rht64_forward_into,
 };
 use crate::{cpu, parallel};
-use mcf::{DType, TQ_SUPER_BYTES, bf16_to_f32, fp16_to_f32};
+use mcf::{DType, TQ_SUPER_BYTES, fp16_to_f32};
 use rayon::prelude::*;
 
 /// Load-time int8 cache, mirroring `core.QuantCache` (`Q`, `Scales`,
@@ -350,7 +350,7 @@ fn int8_weights<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
 }
 
 /// An int8 cache rebuilt from a raw payload, mirroring `BuildQuantCache` for
-/// the signed q*/k*/gq* families.
+/// the signed q*/k* families.
 #[derive(Clone, Debug)]
 pub struct BuiltQuantCache {
     pub q: Vec<i8>,
@@ -441,22 +441,6 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
         }
         crate::gemm::layout::Family::A => {
             return Err("quant cache: aq4* decodes on the fly".into());
-        }
-        crate::gemm::layout::Family::G => {
-            for r in 0..w.rows {
-                for b in 0..layout.blocks_per_row {
-                    let block = r * layout.blocks_per_row + b;
-                    let group = b * 32 / layout.group;
-                    let scale = bf16_to_f32(u16_at(scales_raw, r * layout.groups_per_row + group));
-                    scales[block] = scale;
-                    if scale == 0.0 {
-                        continue;
-                    }
-                    let src = &data
-                        [block * layout.block_data_bytes..(block + 1) * layout.block_data_bytes];
-                    decode_block(&mut q[block * BLOCK..(block + 1) * BLOCK], src, layout.bits);
-                }
-            }
         }
     }
     Ok(BuiltQuantCache {
@@ -2781,7 +2765,7 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
         .zip(data.chunks_exact(width))
         .zip(scales)
     {
-        if scale == 0.0 && layout.family != Family::G {
+        if scale == 0.0 {
             out.fill(0.0);
         } else {
             decode_block(&mut codes, bytes, layout.bits);
@@ -7609,17 +7593,16 @@ mod tests {
             );
         }
 
-        // Discrimination: the nq4 payload read as uniform gq4 codes, the
+        // Discrimination: the nq4 payload read as uniform q4 codes, the
         // mistake a family mix-up would make, is far from the true decode.
         let (_, raw, want) = &cases[0];
-        let gq4 = mcf::gq_dtype(4, 32).expect("gq4");
         let mut misread = vec![0f32; cols];
         dequantize_row(
             &mut misread,
             &QuantMat {
                 rows,
                 cols,
-                dtype: gq4,
+                dtype: DType::Q4,
                 raw,
                 cache: None,
                 packed4x8: None,
@@ -7633,7 +7616,7 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .sum::<f32>()
             / want[..cols].iter().map(|v| v.abs()).sum::<f32>();
-        assert!(off > 0.5, "misreading nq4 as gq4 only moves the row {off}");
+        assert!(off > 0.5, "misreading nq4 as q4 only moves the row {off}");
     }
 
     #[test]

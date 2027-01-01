@@ -16,12 +16,12 @@ use mcf::{
     ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP4_BLOCK_SIZE, MXFP8_BLOCK_SIZE,
     ModelInfo, ModelRole, NVFP4_BLOCK_SIZE, Provenance, QuantDomain, QuantRecord, SafetensorsModel,
     SectionType, SectionWriter, TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32,
-    compressed_tensors_module, dequantize_experts_to_bf16, dequantize_mxfp4_2d_to_bf16,
-    dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16, e4m3_to_f32,
-    encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
-    encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params,
-    native_experts_layout_for_shape, pack_aq_packed, pack_q8_packed,
-    parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
+    compressed_tensors_module, dequantize_compressed_tensors_to_bf16, dequantize_experts_to_bf16,
+    dequantize_mxfp4_2d_to_bf16, dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16,
+    e4m3_to_f32, encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
+    encode_quant_info_section, float32_to_fp16, fp16_to_f32, native_experts_layout_for_shape,
+    pack_aq_packed, pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex,
+    transcode_compressed_tensors,
 };
 
 use crate::split_out::SplitTracker;
@@ -89,6 +89,11 @@ pub struct PackArgs {
     /// debugging only.
     #[arg(long = "dequant-experts")]
     pub dequant_experts: bool,
+
+    /// Unpack compressed-tensors `pack-quantized` weights to bf16 instead of
+    /// transcoding directly to GPU-native aq4/q8.
+    #[arg(long = "dequant-compressed-tensors")]
+    pub dequant_compressed_tensors: bool,
 
     /// Log progress every N tensors; 0 means 50
     #[arg(long = "progress-every", default_value_t = 50)]
@@ -213,6 +218,7 @@ pub struct PackOptions {
     pub cast: Cast,
     pub include_resources: bool,
     pub dequant_experts: bool,
+    pub dequant_compressed_tensors: bool,
     /// `(prefix, path)` for each extra weights file.
     pub extra_weights: Vec<(String, PathBuf)>,
     pub progress_every: usize,
@@ -281,6 +287,7 @@ impl PackOptions {
             cast,
             include_resources: !args.no_resources,
             dequant_experts: args.dequant_experts,
+            dequant_compressed_tensors: args.dequant_compressed_tensors,
             extra_weights: args.extra_weights.clone(),
             progress_every: if args.progress_every == 0 {
                 50
@@ -448,7 +455,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         Some(bytes) => parse_compressed_tensors_scheme(bytes)?,
         None => None,
     };
-    if scheme.is_some() && !align64_ok {
+    if scheme.is_some() && !opts.dequant_compressed_tensors && !align64_ok {
         return fail("mcf: pack: compressed-tensors import needs 64-byte tensor alignment");
     }
     if scheme.is_none()
@@ -472,10 +479,17 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         return fail("mcf: pack: native NVFP4/MXFP8/MXFP4 experts need 64-byte tensor alignment");
     }
     if let Some(scheme) = &scheme {
-        eprintln!(
-            "pack: compressed-tensors checkpoint, importing pack-quantized weights as gq* (bits {:?})",
-            scheme.bits
-        );
+        if opts.dequant_compressed_tensors {
+            eprintln!(
+                "pack: compressed-tensors checkpoint, dequantising pack-quantized weights to bf16 (bits {:?})",
+                scheme.bits
+            );
+        } else {
+            eprintln!(
+                "pack: compressed-tensors checkpoint, transcoding pack-quantized weights to GPU-native aq4/q8 (bits {:?})",
+                scheme.bits
+            );
+        }
     }
     if align64_ok {
         w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
@@ -606,9 +620,14 @@ fn write_tensors(
             if st.tensor(&out_name).is_some() {
                 return fail(format!("mcf: pack: {out_name} exists alongside {name}"));
             }
-            let (dtype, payload, rows, cols) = transcode_module(st, module, scheme)
-                .map_err(|e| PackError(format!("mcf: pack: {module}: {e}")))?;
-            let align = opts.align.max(64);
+            let (dtype, block_size, payload, rows, cols) =
+                transcode_module(st, module, scheme, opts.dequant_compressed_tensors)
+                    .map_err(|e| PackError(format!("mcf: pack: {module}: {e}")))?;
+            let align = if dtype.requires_aligned64() {
+                opts.align.max(64)
+            } else {
+                opts.align
+            };
             if tracker.needs_roll(td.current_abs_offset()?, align, payload.len() as u64) {
                 td.end()?;
                 w = tracker.advance_shard(w)?;
@@ -617,7 +636,9 @@ fn write_tensors(
                     dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
                 }
             }
-            td.align(align)?;
+            if align > 0 {
+                td.align(align)?;
+            }
             let offset = td.current_abs_offset()?;
             td.write_all(&payload)?;
             tracker.record_tensor(dtype);
@@ -629,19 +650,20 @@ fn write_tensors(
                 data_off: offset,
                 data_size: payload.len() as u64,
             });
-            let group = gq_params(dtype).map_or(0, |(_, g)| g);
-            quant.insert(
-                out_name,
-                QuantRecord {
-                    tensor_index: 0,
-                    method: dtype.0 as u8,
-                    domain: QuantDomain::Weights as u8,
-                    block_size: group as u16,
-                    super_size: 0,
-                    min_clip: 0.0,
-                    max_clip: 0.0,
-                },
-            );
+            if dtype.requires_aligned64() {
+                quant.insert(
+                    out_name,
+                    QuantRecord {
+                        tensor_index: 0,
+                        method: dtype.0 as u8,
+                        domain: QuantDomain::Weights as u8,
+                        block_size,
+                        super_size: 0,
+                        min_clip: 0.0,
+                        max_clip: 0.0,
+                    },
+                );
+            }
             continue;
         }
 
@@ -1035,12 +1057,14 @@ fn write_tensors(
     Ok((w, records, quant))
 }
 
-/// Reads one module's pack-quantized parts and transcodes them to gq*.
+/// Reads one module's pack-quantized parts and either transcodes them to
+/// GPU-native `aq4`/`q8` or dequantises them to `BF16`.
 fn transcode_module(
     st: &SafetensorsModel,
     module: &str,
     scheme: &CompressedTensorsScheme,
-) -> Result<(DType, Vec<u8>, usize, usize), String> {
+    dequant_to_bf16: bool,
+) -> Result<(DType, u16, Vec<u8>, usize, usize), String> {
     let get = |suffix: &str| {
         let name = format!("{module}{suffix}");
         st.tensor(&name)
@@ -1095,20 +1119,23 @@ fn transcode_module(
         ));
     }
     let (rows, cols) = (rows as usize, cols as usize);
-    let (dtype, payload) = transcode_compressed_tensors(
-        &CompressedTensorsTensor {
-            packed: &packed,
-            packed_cols: pinfo.shape[1] as usize,
-            scale: &scale,
-            scale_dtype: &sinfo.dtype,
-            scale_cols: sinfo.shape[1] as usize,
-            rows,
-            cols,
-        },
-        scheme,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok((dtype, payload, rows, cols))
+    let tensor = CompressedTensorsTensor {
+        packed: &packed,
+        packed_cols: pinfo.shape[1] as usize,
+        scale: &scale,
+        scale_dtype: &sinfo.dtype,
+        scale_cols: sinfo.shape[1] as usize,
+        rows,
+        cols,
+    };
+    if dequant_to_bf16 {
+        let payload =
+            dequantize_compressed_tensors_to_bf16(&tensor, scheme).map_err(|e| e.to_string())?;
+        return Ok((DType::BF16, 0, payload, rows, cols));
+    }
+    let (dtype, block_size, payload) =
+        transcode_compressed_tensors(&tensor, scheme).map_err(|e| e.to_string())?;
+    Ok((dtype, block_size, payload, rows, cols))
 }
 
 fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, PackError> {
@@ -2694,6 +2721,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: true,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -2778,6 +2806,7 @@ mod tests {
                 cast: Cast::Keep,
                 include_resources: true,
                 dequant_experts: false,
+                dequant_compressed_tensors: false,
                 extra_weights: Vec::new(),
                 progress_every: 50,
                 resources: Resources::default(),
@@ -2827,6 +2856,7 @@ mod tests {
             cast: Cast::F16,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             // Relative to `input_dir`.
             extra_weights: vec![("mtp".into(), PathBuf::from("extra.safetensors"))],
             progress_every: 50,
@@ -2916,6 +2946,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3170,6 +3201,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: false,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3239,6 +3271,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3307,6 +3340,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3448,6 +3482,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3585,6 +3620,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3782,6 +3818,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -3879,6 +3916,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            dequant_compressed_tensors: false,
             extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
@@ -5316,6 +5354,7 @@ mod nemochonk_tests {
                 no_resources: false,
                 extra_weights: Vec::new(),
                 dequant_experts: false,
+                dequant_compressed_tensors: false,
                 progress_every: 50,
                 config_json: None,
                 generation_config_json: None,
@@ -5368,6 +5407,190 @@ mod nemochonk_tests {
         let ids = tok.encode("[INST]1234").unwrap();
         assert!(!ids.is_empty());
         assert_eq!(inst.layers.len(), 2);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compressed_tensors_pack_transcodes_to_aq4m_32_and_dequants_to_bf16() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-ct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = r#"{
+            "model_type": "qwen2",
+            "architectures": ["Qwen2ForCausalLM"],
+            "hidden_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 16,
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "config_groups": {
+                    "g0": {
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "int",
+                            "symmetric": true,
+                            "strategy": "group",
+                            "group_size": 128,
+                            "dynamic": false,
+                            "actorder": null
+                        }
+                    }
+                }
+            }
+        }"#;
+        fs::write(dir.join("config.json"), cfg).unwrap();
+
+        let (rows, cols) = (2usize, 128usize);
+        let codes: Vec<i32> = (0..rows * cols).map(|i| (i as i32 * 7 % 16) - 8).collect();
+        let packed_cols = (cols * 4).div_ceil(32);
+        let mut packed = vec![0u8; rows * packed_cols * 4];
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = (codes[r * cols + c] + 8) as u32;
+                for i in 0..4 {
+                    let p = c * 4 + i;
+                    packed[r * packed_cols * 4 + (p >> 3)] |= (((u >> i) & 1) as u8) << (p & 7);
+                }
+            }
+        }
+        let scale_vals = [0.25f32, 0.5f32];
+        let scale_bytes: Vec<u8> = scale_vals
+            .iter()
+            .flat_map(|&v| bf16_from_f32(v).to_le_bytes())
+            .collect();
+        let shape_bytes: Vec<u8> = [rows as i64, cols as i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let norm_bytes: Vec<u8> = (0..cols)
+            .flat_map(|_| bf16_from_f32(1.0).to_le_bytes())
+            .collect();
+
+        crate::pack::tests::write_st(
+            &dir.join("model.safetensors"),
+            &[
+                (
+                    "model.layers.0.self_attn.q_proj.weight_packed",
+                    "I32",
+                    vec![rows as u64, packed_cols as u64],
+                    packed,
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight_scale",
+                    "BF16",
+                    vec![rows as u64, 1],
+                    scale_bytes,
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight_shape",
+                    "I64",
+                    vec![2],
+                    shape_bytes,
+                ),
+                ("model.norm.weight", "BF16", vec![cols as u64], norm_bytes),
+            ],
+        );
+
+        // 1. Default pack transcodes 4-bit group-128 to GPU-native aq4m-32
+        //    while leaving regular BF16 tensors untouched.
+        let out_aq = dir.join("out-aq4m.mcf");
+        pack(&PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.clone(),
+            output: out_aq.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            dequant_compressed_tensors: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: false,
+            source_repo: None,
+            source_rev: None,
+            model_name: Some("ct-test".to_string()),
+            split_size: None,
+        })
+        .expect("default compressed-tensors pack");
+
+        let file = mcf::File::open(&out_aq).unwrap();
+        assert!(file.header().minor >= 6);
+        let idx_bytes = file
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .unwrap()
+            .unwrap();
+        let idx = mcf::TensorIndex::parse(&idx_bytes).unwrap();
+        mcf::validate_tensor_store(&file, &idx).expect("aq4m container validates");
+        let q_idx = idx
+            .find("model.layers.0.self_attn.q_proj.weight")
+            .expect("q_proj");
+        let q_entry = idx.entry(q_idx).unwrap();
+        assert_eq!(q_entry.dtype, aq_dtype(AqForm::Min));
+        let raw = idx.read_tensor_data(&file, q_idx).unwrap();
+        let layout =
+            mcf::aq_payload_layout_for(&[rows as u64, cols as u64], q_entry.dtype).unwrap();
+        let mut decoded = vec![0f32; cols];
+        for r in 0..rows {
+            mcf::decode_aq_row(&raw, &layout, r, &mut decoded).unwrap();
+            for c in 0..cols {
+                assert_eq!(decoded[c], codes[r * cols + c] as f32 * scale_vals[r]);
+            }
+        }
+        let norm_idx = idx.find("model.norm.weight").expect("norm");
+        assert_eq!(idx.entry(norm_idx).unwrap().dtype, DType::BF16);
+
+        // 2. --dequant-compressed-tensors unpacks to BF16 without QuantInfo.
+        let out_bf16 = dir.join("out-bf16.mcf");
+        pack(&PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.clone(),
+            output: out_bf16.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            dequant_compressed_tensors: true,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: false,
+            source_repo: None,
+            source_rev: None,
+            model_name: Some("ct-test-bf16".to_string()),
+            split_size: None,
+        })
+        .expect("dequant compressed-tensors pack");
+
+        let file = mcf::File::open(&out_bf16).unwrap();
+        assert!(file.section(SectionType::QUANT_INFO).is_none());
+        let idx_bytes = file
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .unwrap()
+            .unwrap();
+        let idx = mcf::TensorIndex::parse(&idx_bytes).unwrap();
+        mcf::validate_tensor_store(&file, &idx).expect("bf16 container validates");
+        let q_idx = idx
+            .find("model.layers.0.self_attn.q_proj.weight")
+            .expect("q_proj");
+        assert_eq!(idx.entry(q_idx).unwrap().dtype, DType::BF16);
+        let raw = idx.read_tensor_data(&file, q_idx).unwrap();
+        for r in 0..rows {
+            for c in 0..cols {
+                let off = (r * cols + c) * 2;
+                let got = bf16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+                let want = bf16_to_f32(bf16_from_f32(codes[r * cols + c] as f32 * scale_vals[r]));
+                assert_eq!(got, want);
+            }
+        }
 
         fs::remove_dir_all(&dir).ok();
     }

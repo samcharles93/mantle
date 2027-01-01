@@ -230,8 +230,8 @@ enum Commands {
     Benchmark(benchmark::BenchmarkArgs),
     /// Convert a safetensors model directory to an .mcf file
     ///
-    /// Imports compressed-tensors `pack-quantized` checkpoints as gq* without
-    /// re-quantizing.
+    /// Imports compressed-tensors `pack-quantized` checkpoints as GPU-native
+    /// `aq4` / `q8` (or `BF16` with `--dequant-compressed-tensors`).
     Pack(pack::PackArgs),
     /// Make a smaller, quantised copy of an .mcf
     #[command(aliases = ["quant", "quantise", "q"])]

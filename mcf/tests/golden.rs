@@ -5,11 +5,9 @@ use std::io::Cursor;
 
 use mcf::{
     Arch, DType, ExtrasValue, File, ModelInfo, QuantDomain, QuantRecord, RopeType, SectionType,
-    TensorIndex, TensorIndexRecord, WriteTarget, Writer, bf16_from_f32,
-    decode_audio_tokenizer_section, encode_audio_tokenizer_section, encode_gq_payload,
-    encode_gq_tensor, encode_k_tensor, encode_model_info, encode_q_tensor,
-    encode_quant_info_section, encode_tensor_index_section, gq_dtype, gq_payload_layout_for,
-    validate_tensor_store,
+    TensorIndex, TensorIndexRecord, WriteTarget, Writer, decode_audio_tokenizer_section,
+    encode_audio_tokenizer_section, encode_k_tensor, encode_model_info, encode_q_tensor,
+    encode_quant_info_section, encode_tensor_index_section, validate_tensor_store,
 };
 use serde::Deserialize;
 
@@ -334,25 +332,8 @@ fn golden_payload_encoders_match_fixture() {
         let src = det_weights(rows, cols);
         let generated = match tensor.name.as_str() {
             "a_f32.weight" => src.iter().flat_map(|value| value.to_le_bytes()).collect(),
-            "b_gq4.weight" => {
-                let dtype = gq_dtype(4, 32).expect("dtype");
-                let layout = gq_payload_layout_for(&tensor.shape, dtype).expect("layout");
-                let scales: Vec<u16> = (0..layout.scale_bytes / 2)
-                    .map(|i| bf16_from_f32(0.01 + 0.001 * i as f32))
-                    .collect();
-                let codes: Vec<i8> = (0..rows * cols)
-                    .map(|i| ((i % 16) as i32 - 8) as i8)
-                    .collect();
-                encode_gq_payload(&tensor.shape, dtype, &scales, &codes).expect("gq payload")
-            }
             "c_k4.weight" => encode_k_tensor(&src, rows, cols, 4).expect("k4"),
             "d_q4.weight" => encode_q_tensor(&src, rows, cols, 4).expect("q4"),
-            "f_gqt.weight" => {
-                let (dtype, payload) =
-                    encode_gq_tensor(&src, rows, cols, 4, 64).expect("gq tensor");
-                assert_eq!(dtype.0, tensor.dtype);
-                payload
-            }
             "h_q8.weight" => encode_q_tensor(&src, rows, cols, 8).expect("q8"),
             other => panic!("unexpected tensor {other}"),
         };
