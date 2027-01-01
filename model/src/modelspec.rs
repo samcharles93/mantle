@@ -729,6 +729,15 @@ pub fn qwen4_moe_spec() -> ArchSpec {
     qwen4_spec("model.language_model.", true)
 }
 
+/// Agnes-MoE hybrid (`agnes_moe`): Qwen4 hybrid architecture (`qwen4_moe`)
+/// with `agnes_delta_attention` / `agnes_global_attention` layer-type
+/// spellings and the same `model.language_model.` / `mtp.` tensor layout.
+pub fn agnes_moe_spec() -> ArchSpec {
+    let mut spec = qwen4_moe_spec();
+    spec.name = "agnes_moe".to_string();
+    spec
+}
+
 /// Qwen4's prediction block (`mtp.`): one full-attention QSA block sharing the
 /// target's token tables, with no n-gram embedding of its own.
 ///

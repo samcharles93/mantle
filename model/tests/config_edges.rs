@@ -901,3 +901,136 @@ fn full_attention_lookup_uses_the_normalized_layer_type() {
     assert!(cfg.is_full_attention_layer(1));
     assert!(!cfg.is_full_attention_layer(2));
 }
+
+#[test]
+fn agnes_moe_detection_layer_types_and_inventory() {
+    let raw = br#"{
+        "architectures": ["AgnesMoeForConditionalGeneration"],
+        "model_type": "agnes_moe",
+        "tie_word_embeddings": false,
+        "text_config": {
+            "model_type": "agnes_moe_text",
+            "hidden_size": 2048,
+            "vocab_size": 248320,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "output_gate_type": "sigmoid",
+            "eos_token_id": 248044,
+            "ple_layer_ids": [2],
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "split_ngram_parts": 128,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "layer_types": [
+                "agnes_delta_attention",
+                "agnes_delta_attention",
+                "agnes_delta_attention",
+                "agnes_global_attention",
+                "agnes_delta_attention",
+                "agnes_delta_attention",
+                "agnes_delta_attention",
+                "agnes_global_attention"
+            ],
+            "mtp_num_hidden_layers": 1,
+            "mtp_use_dedicated_embeddings": false,
+            "mtp": {
+                "hybrid": true,
+                "layer_types": ["agnes_global_attention"],
+                "num_hidden_layers": 1,
+                "rope_theta": 10000000
+            }
+        }
+    }"#;
+    let mut cfg = load_hf_config_bytes(raw).expect("load agnes_moe config");
+    assert!(cfg.attn_output_gate, "Agnes-MoE attention is always gated");
+    assert!(cfg.norm_topk_prob, "absent norm_topk_prob defaults to true");
+    assert_eq!(
+        cfg.ple_embed_dim, 2048,
+        "omitted ple_embed_dim defaults to hidden_size"
+    );
+    assert_eq!(cfg.num_mtp_layers, 1);
+    assert_eq!(cfg.indexer_head_dim, 128);
+    assert!(!cfg.is_full_attention_layer(0));
+    assert!(cfg.is_full_attention_layer(3));
+    assert!(!cfg.is_full_attention_layer(6));
+    assert!(cfg.is_full_attention_layer(7));
+    assert_eq!(
+        cfg.mtp.as_ref().expect("mtp").layer_types,
+        vec!["full_attention".to_string()]
+    );
+
+    let spec = detect_arch(&mut cfg).expect("detect agnes_moe");
+    assert_eq!(spec.name, "agnes_moe");
+    assert!(spec.prediction.is_some(), "inherits MTP prediction spec");
+    let inventory = spec.inventory.as_ref().expect("inventory");
+    inventory
+        .validate_config(&cfg)
+        .expect("inventory validates");
+    // 5 root/head-mixer + 8*15 mixers/MoE + 6*9 DeltaNet + 2*9 attn/indexer + 9 PLE + 128 shards
+    assert_eq!(
+        inventory.tensor_names(&cfg).len(),
+        5 + 8 * 15 + 6 * 9 + 2 * 9 + 9 + 128
+    );
+
+    // Every spelling (`agnes_moe_text`, `AgnesMoeForCausalLM`) routes to agnes_moe.
+    for (model_type, arch) in [
+        ("agnes_moe_text", "AgnesMoeForCausalLM"),
+        ("agnes_moe", "AgnesMoeForConditionalGeneration"),
+        ("", "AgnesMoeForCausalLM"),
+    ] {
+        let mut alt = mantle_model::HFConfig {
+            model_type: model_type.to_string(),
+            architectures: vec![arch.to_string()],
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            ..mantle_model::HFConfig::default()
+        };
+        let detected = detect_arch(&mut alt).expect("detect alt spelling");
+        assert_eq!(detected.name, "agnes_moe");
+    }
+
+    // Flat `mtp_layer_types` also normalises Agnes layer-type spellings.
+    let flat_mtp = br#"{
+        "model_type": "agnes_moe_text",
+        "num_mtp_layers": 1,
+        "mtp_layer_types": ["agnes_global_attention"],
+        "layer_types": ["agnes_delta_attention", "agnes_global_attention"]
+    }"#;
+    let cfg = load_hf_config_bytes(flat_mtp).expect("flat mtp");
+    assert_eq!(cfg.layer_types, vec!["linear_attention", "full_attention"]);
+    assert_eq!(
+        cfg.mtp.as_ref().expect("synthesised mtp").layer_types,
+        vec!["full_attention"]
+    );
+
+    // An unknown layer type in an Agnes-MoE config is refused loudly.
+    let bad = br#"{
+        "model_type": "agnes_moe",
+        "layer_types": ["agnes_unknown_attention"]
+    }"#;
+    let err = load_hf_config_bytes(bad).expect_err("reject unknown layer type");
+    assert!(
+        matches!(err, ModelError::UnsupportedLayerType { layer: 0, .. }),
+        "unexpected error: {err:?}"
+    );
+}

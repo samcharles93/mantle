@@ -646,6 +646,28 @@ mod tests {
     }
 
     #[test]
+    fn agnes_moe_roles_match_qwen4_classifications() {
+        let raw = r#"{"model_type":"agnes_moe","architectures":["AgnesMoeForConditionalGeneration"],"hidden_size":64,"num_hidden_layers":2,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":128}"#;
+        let router = role_for(
+            raw,
+            "model.language_model.layers.0.mlp.gate.weight",
+            &[8, 64],
+        );
+        assert_eq!(router.role, TensorRole::Router);
+        assert_eq!(router.default_action, RoleAction::DefaultKeep);
+        let mtp = role_for(raw, "mtp.layers.0.mlp.experts.gate_up_proj", &[8, 32, 64]);
+        assert_eq!(mtp.role, TensorRole::PredictionHead);
+        assert_eq!(mtp.default_action, RoleAction::DefaultKeep);
+        let expert = role_for(
+            raw,
+            "model.language_model.layers.0.mlp.experts.gate_up_proj",
+            &[4, 256, 64],
+        );
+        assert_eq!(expert.role, TensorRole::RoutedExpert);
+        assert_eq!(expert.default_action, RoleAction::Quantizable);
+    }
+
+    #[test]
     fn towers_and_prediction_heads_are_default_kept() {
         let vision = classify_tensor_role_shape(
             None,
