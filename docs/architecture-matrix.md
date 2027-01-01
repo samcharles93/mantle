@@ -12,6 +12,7 @@
 | `qwen35_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` |
 | `qwen35_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported) |
 | `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported) |
+| `agnes_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `qwen4_moe` layout with `agnes_*` layer types (`delta_net` + `qsa_indexer` + `ngram_embed`) |
 | `qwen4_mtp_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [x] | Prediction block (not a standalone decoder) |
 | `falcon_h1_spec` | [ ] | [ ] | [x] | [x] | [x] | [x] | [ ] | Parallel Mamba-2 + attention (CPU token prefill) |
 | `minicpm5_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Attention + routed MoE |

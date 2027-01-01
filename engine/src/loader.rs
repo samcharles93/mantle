@@ -1646,6 +1646,8 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
             || tag.contains("qwen3_5")
             || tag.contains("qwen4_moe")
             || tag.contains("qwen4_exp")
+            || tag.contains("agnes_moe")
+            || tag.contains("agnesmoe")
         {
             one_centered = true;
         }
@@ -1758,6 +1760,7 @@ fn ensure_supported_arch(spec: &ArchSpec, cfg: &HFConfig) -> Result<(), LoadErro
         | "minicpm5_moe"
         | "muse_glimmer"
         | "qwen4_moe"
+        | "agnes_moe"
         | "nemotron_labs_sigma"
         | "zaya"
         | "dory2"
@@ -7425,5 +7428,24 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agnes_moe_uses_one_centered_rms_norm() {
+        for (model_type, arch) in [
+            ("agnes_moe", "AgnesMoeForConditionalGeneration"),
+            ("agnes_moe_text", "AgnesMoeForCausalLM"),
+            ("", "AgnesMoeForConditionalGeneration"),
+        ] {
+            let cfg = HFConfig {
+                model_type: model_type.to_string(),
+                architectures: vec![arch.to_string()],
+                ..HFConfig::default()
+            };
+            assert!(
+                needs_one_centered_rms_norm(&cfg),
+                "expected one-centred RMSNorm for model_type={model_type:?} arch={arch:?}"
+            );
+        }
     }
 }

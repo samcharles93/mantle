@@ -21,7 +21,7 @@ use mantle_engine::runtime::{
     PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer, Weight,
 };
 use mantle_model::modelspec::{
-    ArchSpec, BlockSource, afmoe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
+    ArchSpec, BlockSource, afmoe_spec, agnes_moe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
     gemma3_conditional_spec, gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec,
     granite_spec, inkling2_spec, lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec,
     llama_spec, minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
@@ -105,6 +105,12 @@ fn entries() -> Vec<Entry> {
             spec: qwen4_moe_spec,
             profile: Profile::QsaDeltaNet,
             notes: "`delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported)",
+        },
+        Entry {
+            spec_fn: "agnes_moe_spec",
+            spec: agnes_moe_spec,
+            profile: Profile::QsaDeltaNet,
+            notes: "`qwen4_moe` layout with `agnes_*` layer types (`delta_net` + `qsa_indexer` + `ngram_embed`)",
         },
         Entry {
             spec_fn: "qwen4_mtp_spec",
@@ -784,6 +790,17 @@ fn generated_arch_matrix_matches_docs_and_oracle_fixtures() {
     )
     .expect("dense qwen4");
     assert!(ContinuousBatcher::supports(&qwen4));
+
+    let agnes = DenseModel::new(
+        load_model(
+            manifest.join("../oracle/agnes_moe/tiny-model/tiny.mcf"),
+            64,
+            &LoadOptions::default(),
+        )
+        .expect("load agnes_moe"),
+    )
+    .expect("dense agnes_moe");
+    assert!(ContinuousBatcher::supports(&agnes));
 
     let qwen35_moe = DenseModel::new(
         load_model(
