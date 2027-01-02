@@ -41,13 +41,22 @@ pub fn stop_tokens_for_resolved(
     } else {
         TemplateEngine::Auto
     };
-    let Some(marker) = turn_end_marker(tokenizer, &resolved.template, arch, engine) else {
-        return stops;
-    };
-    if let Ok(ids) = tokenizer.encode_raw(&marker)
+    if let Some(marker) = turn_end_marker(tokenizer, &resolved.template, arch, engine)
+        && let Ok(ids) = tokenizer.encode_raw(&marker)
         && ids.len() == 1
     {
         let id = ids[0] as i32;
+        if !stops.contains(&id) {
+            stops.push(id);
+        }
+    }
+    // MiniCPM-o terminates speech-style turns with a control token that the
+    // generation config does not list under eos_token_id.
+    if arch.trim().eq_ignore_ascii_case("minicpmo")
+        && let Ok(ids) = tokenizer.encode_raw("<|tts_eos|>")
+        && let [id] = ids.as_slice()
+    {
+        let id = *id as i32;
         if !stops.contains(&id) {
             stops.push(id);
         }

@@ -14,12 +14,14 @@ pub use mantle_model::sidecar::{
     DFlash2Config, DSpine2Config, GdnReaderMode, SidecarArch, SidecarConfig, parse_sidecar_config,
 };
 pub use mantle_model::{
-    ArchSpec, HFConfig, RoleAction, TensorClassification, TensorRole, classify_tensor_role_shape,
-    detect_arch, load_hf_config_bytes, parse_role,
+    ArchSpec, HFConfig, MiniCpmoTokenNames, RoleAction, TensorClassification, TensorRole,
+    classify_tensor_role_shape, detect_arch, load_hf_config_bytes, minicpmo_token_names,
+    parse_role,
 };
 
 pub mod audio;
 pub mod batch_decode;
+pub mod canvas;
 pub mod d1;
 pub mod dflash2;
 pub mod diffusion;

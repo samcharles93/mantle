@@ -1,0 +1,60 @@
+{
+  "image_processor_type": "MiniCPMVImageProcessor",
+  "processor_class": "MiniCPMOProcessor",
+  "max_slice_nums": 2,
+  "scale_resolution": 20,
+  "patch_size": 4,
+  "use_image_id": true,
+  "image_feature_size": 2,
+  "im_start": "<image>",
+  "im_end": "</image>",
+  "im_start_token": "<image>",
+  "im_end_token": "</image>",
+  "slice_start": "<slice>",
+  "slice_end": "</slice>",
+  "slice_start_token": "<slice>",
+  "slice_end_token": "</slice>",
+  "unk": "<unk>",
+  "unk_token": "<unk>",
+  "im_id_start": "<image_id>",
+  "im_id_end": "</image_id>",
+  "slice_mode": true,
+  "downsample_mode": "16x",
+  "norm_mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "norm_std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "version": 5.0,
+  "feature_extractor_type": "MiniCPMAAudioProcessor",
+  "audio_pool_step": 5,
+  "feature_size": 8,
+  "sampling_rate": 16000,
+  "n_fft": 400,
+  "hop_length": 160,
+  "chunk_length": 30,
+  "n_samples": 480000,
+  "nb_max_frames": 3000,
+  "dither": 0.0,
+  "padding_value": 0.0,
+  "padding_side": "right",
+  "return_attention_mask": false,
+  "dynamic_log_norm": true,
+  "dynamic_range_db": 8.0,
+  "log_floor_db": -10.0
+}

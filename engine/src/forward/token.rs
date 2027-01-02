@@ -1,11 +1,11 @@
 //! Per-token forward entry points, embedding lookup, output head and decoder layer.
 
 use super::{
-    ForwardError, Model, ResidualTarget, STREAMS_REFUSED, Scratch, Sublayer, add_residual,
-    apply_post_residual, attention, delta_net, embed_row, exact_gelu_tanh_f64, exact_silu_f64, ffn,
-    finish_logits, gdp_layer, mamba, matvec, matvec_group, moe, residual_scale, round_bf16,
-    round_bf16_in_place, scale_embeddings, shape_error, short_conv, streams, unsupported,
-    validate_prompt_embeds, zaya_moe_layer,
+    ForwardError, Model, ResidualTarget, RopeDecode, STREAMS_REFUSED, Scratch, Sublayer,
+    add_residual, apply_post_residual, attention, delta_net, embed_row, exact_gelu_tanh_f64,
+    exact_silu_f64, ffn, finish_logits, gdp_layer, mamba, matvec, matvec_group, moe,
+    residual_scale, round_bf16, round_bf16_in_place, scale_embeddings, shape_error, short_conv,
+    streams, unsupported, validate_prompt_embeds, zaya_moe_layer,
 };
 
 use mantle_ops::cca::{affine_residual_mix, affine_scale_bias};
@@ -47,7 +47,8 @@ impl Model {
         input: Option<&[f32]>,
         prefetch_engram: bool,
     ) -> Result<(), ForwardError> {
-        self.forward_token_no_logits_with_rope(tok, input, prefetch_engram, self.rope_delta, None)
+        let rope = self.rope_decode();
+        self.forward_token_no_logits_with_rope(tok, input, prefetch_engram, rope, None)
     }
 
     /// One autoregressive step with optional pre-prefetched engram lookahead,
@@ -58,7 +59,7 @@ impl Model {
         tok: i32,
         input: Option<&[f32]>,
         prefetch_engram: bool,
-        rope_delta: isize,
+        rope: RopeDecode,
         pos_3d: Option<[usize; 3]>,
     ) -> Result<Vec<f32>, ForwardError> {
         let _token = profile::scope(Phase::Token);
@@ -68,7 +69,7 @@ impl Model {
             input,
             true,
             prefetch_engram,
-            rope_delta,
+            rope,
             pos_3d,
         )?;
         Ok(self.copy_logits())
@@ -79,7 +80,7 @@ impl Model {
         tok: i32,
         input: Option<&[f32]>,
         prefetch_engram: bool,
-        rope_delta: isize,
+        rope: RopeDecode,
         pos_3d: Option<[usize; 3]>,
     ) -> Result<(), ForwardError> {
         let _token = profile::scope(Phase::Token);
@@ -89,7 +90,7 @@ impl Model {
             input,
             false,
             prefetch_engram,
-            rope_delta,
+            rope,
             pos_3d,
         )
     }
@@ -128,7 +129,8 @@ impl Model {
     }
 
     /// Prefill a pre-expanded multimodal prompt, applying 3D MRoPE positions
-    /// when present and recording `rope_delta` for subsequent 1D decode steps.
+    /// when present and recording `rope_delta`/`decode_axis_delta` for
+    /// subsequent decode steps.
     pub fn prefill_multimodal(
         &mut self,
         prompt: &crate::multimodal::ExpandedPrompt,
@@ -140,21 +142,23 @@ impl Model {
                 "bidirectional image attention is not supported by this decoder",
             ));
         }
-        if let Some(pos3d) = &prompt.positions_3d {
-            if pos3d.len() != prompt.tokens.len() {
-                return Err(shape_error(
-                    "prompt positions_3d",
-                    format!(
-                        "{} position(s) for {} token(s)",
-                        pos3d.len(),
-                        prompt.tokens.len()
-                    ),
-                ));
-            }
+        if let Some(pos3d) = &prompt.positions_3d
+            && pos3d.len() != prompt.tokens.len()
+        {
+            return Err(shape_error(
+                "prompt positions_3d",
+                format!(
+                    "{} position(s) for {} token(s)",
+                    pos3d.len(),
+                    prompt.tokens.len()
+                ),
+            ));
+        }
+        if prompt.positions_3d.is_some() || prompt.decode_axis_delta.is_some() {
             if self.instance.mrope.is_none() {
                 return Err(unsupported(
                     "prefill_multimodal",
-                    "prompt carries 3D MRoPE positions, but the loaded model has no mrope_section",
+                    "prompt carries MRoPE positions or decode axis deltas, but the loaded model has no mrope_section",
                 ));
             }
             if self.pos != 0 {
@@ -165,8 +169,12 @@ impl Model {
             }
         }
         let logits = crate::prefill::prefill_multimodal(self, prompt)?;
-        if prompt.positions_3d.is_some() || prompt.rope_delta != 0 {
+        if prompt.positions_3d.is_some()
+            || prompt.rope_delta != 0
+            || prompt.decode_axis_delta.is_some()
+        {
             self.rope_delta = prompt.rope_delta;
+            self.decode_axis_delta = prompt.decode_axis_delta;
             self.multimodal_prefill_end = self.pos;
         }
         Ok(logits)
@@ -244,7 +252,8 @@ impl Model {
         tok: i32,
     ) -> Result<&mut Vec<f32>, ForwardError> {
         let _token = profile::scope(Phase::Token);
-        self.run_token_inner::<dyn TraceSink>(tok, None, None, true, true, self.rope_delta, None)?;
+        let rope = self.rope_decode();
+        self.run_token_inner::<dyn TraceSink>(tok, None, None, true, true, rope, None)?;
         Ok(&mut self.scratch.logits)
     }
 
@@ -257,7 +266,8 @@ impl Model {
         input: Option<&[f32]>,
     ) -> Result<Vec<f32>, ForwardError> {
         let _token = profile::scope(Phase::Token);
-        self.run_token_inner(tok, trace, input, true, true, self.rope_delta, None)?;
+        let rope = self.rope_decode();
+        self.run_token_inner(tok, trace, input, true, true, rope, None)?;
         Ok(self.copy_logits())
     }
 
@@ -272,7 +282,7 @@ impl Model {
         input: Option<&[f32]>,
         want_logits: bool,
         prefetch_engram: bool,
-        rope_delta: isize,
+        rope: RopeDecode,
         pos_3d: Option<[usize; 3]>,
     ) -> Result<(), ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
@@ -324,15 +334,7 @@ impl Model {
         } else {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
-                self.decoder_layer(
-                    index,
-                    tok,
-                    pos,
-                    rope_delta,
-                    pos_3d,
-                    eps,
-                    trace.as_deref_mut(),
-                )?;
+                self.decoder_layer(index, tok, pos, rope, pos_3d, eps, trace.as_deref_mut())?;
                 self.store_tap(index as i32);
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.hidden_state(index as i32, self.residual_view());
@@ -539,7 +541,7 @@ impl Model {
         index: usize,
         tok: i32,
         pos: usize,
-        rope_delta: isize,
+        rope: RopeDecode,
         pos_3d: Option<[usize; 3]>,
         eps: f32,
         mut trace: Option<&mut T>,
@@ -611,7 +613,7 @@ impl Model {
                 self.specache.as_mut(),
                 index,
                 pos,
-                rope_delta,
+                rope,
                 pos_3d,
                 trace.as_deref_mut(),
             )?;

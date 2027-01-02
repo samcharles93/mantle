@@ -19,7 +19,10 @@ use mantle_engine::generate::{Model as GenModel, Stats};
 use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::lookup::PromptLookup;
-use mantle_engine::multimodal::{ExpandedPrompt, MediaInput, expand_prompt};
+use mantle_engine::minicpmo_token_names;
+use mantle_engine::multimodal::{
+    ExpandedPrompt, MediaInput, MiniCpmoSyntax, expand_minicpmo_prompt, expand_prompt,
+};
 use mantle_engine::nextn_mtp::NextnMtpModel;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::Instance;
@@ -59,6 +62,18 @@ pub(crate) trait Backend: GenModel {
             .ok_or("this backend cannot take images, video or audio")?;
         expand_prompt(instance, media, tokens, encode).map_err(|e| e.to_string())
     }
+    /// Expands media with a tokenizer-derived MiniCPM-o syntax. Backends that
+    /// keep their own expansion ignore the syntax and use [`Self::expand_media`].
+    fn expand_media_syntax(
+        &self,
+        media: &MediaInput,
+        _prompt: &str,
+        tokens: &[i32],
+        _syntax: &MiniCpmoSyntax,
+        encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    ) -> Result<ExpandedPrompt, String> {
+        self.expand_media(media, tokens, encode)
+    }
     /// The underlying driver when this backend supports continuous batching.
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
@@ -74,6 +89,22 @@ impl Backend for Runner {
 
     fn media_instance(&self) -> Option<&Instance> {
         Some(self.instance())
+    }
+
+    fn expand_media_syntax(
+        &self,
+        media: &MediaInput,
+        prompt: &str,
+        tokens: &[i32],
+        syntax: &MiniCpmoSyntax,
+        encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    ) -> Result<ExpandedPrompt, String> {
+        if self.instance().config.arch == "minicpmo" {
+            expand_minicpmo_prompt(self.instance(), media, prompt, syntax, encode)
+                .map_err(|err| err.to_string())
+        } else {
+            self.expand_media(media, tokens, encode)
+        }
     }
 
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
@@ -159,6 +190,47 @@ impl Backend for mantle_vulkan::VulkanModel {
             guard.clear();
         }
     }
+}
+
+/// Resolves one MiniCPM-o placeholder token name to its single token id.
+fn minicpmo_token_id(tokenizer: &Tokenizer, name: &str) -> Result<i32, String> {
+    let ids = tokenizer.encode_raw(name).map_err(|err| err.to_string())?;
+    let [id] = ids.as_slice() else {
+        return Err(format!(
+            "MiniCPM-o token {name:?} encoded to {} ids, want exactly one",
+            ids.len()
+        ));
+    };
+    i32::try_from(*id).map_err(|_| format!("MiniCPM-o token {name:?} id {id} is out of range"))
+}
+
+/// Builds the MiniCPM-o placeholder syntax from tokenizer names and the vision
+/// tower's image options.
+fn minicpmo_syntax(tokenizer: &Tokenizer, instance: &Instance) -> Result<MiniCpmoSyntax, String> {
+    let names = minicpmo_token_names();
+    let (use_image_id, slice_mode) = instance
+        .vision
+        .as_ref()
+        .map(|tower| {
+            let config = tower.config();
+            (config.use_image_id, config.slice_mode)
+        })
+        .unwrap_or((true, true));
+    Ok(MiniCpmoSyntax {
+        image: minicpmo_token_id(tokenizer, names.image)?,
+        image_end: minicpmo_token_id(tokenizer, names.image_end)?,
+        slice: minicpmo_token_id(tokenizer, names.slice)?,
+        slice_end: minicpmo_token_id(tokenizer, names.slice_end)?,
+        image_id_start: minicpmo_token_id(tokenizer, names.image_id_start)?,
+        image_id_end: minicpmo_token_id(tokenizer, names.image_id_end)?,
+        audio_start: minicpmo_token_id(tokenizer, names.audio_start)?,
+        audio_end: minicpmo_token_id(tokenizer, names.audio_end)?,
+        unk: minicpmo_token_id(tokenizer, names.unk)?,
+        listen: minicpmo_token_id(tokenizer, names.listen).ok(),
+        newline: minicpmo_token_id(tokenizer, "\n").ok(),
+        use_image_id,
+        slice_mode,
+    })
 }
 
 /// Why a reply ended.
@@ -518,10 +590,18 @@ impl<M: Backend> Turns for Live<M> {
         };
         let ids = encode(prompt)?;
         let mut encode_text = encode;
-        let expanded = self
-            .session
-            .model()
-            .expand_media(media, &ids, &mut encode_text)?;
+        let model = self.session.model();
+        let syntax = model
+            .media_instance()
+            .filter(|instance| instance.config.arch == "minicpmo")
+            .map(|instance| minicpmo_syntax(&self.tokenizer, instance))
+            .transpose()?;
+        let expanded = match syntax {
+            Some(syntax) => {
+                model.expand_media_syntax(media, prompt, &ids, &syntax, &mut encode_text)?
+            }
+            None => model.expand_media(media, &ids, &mut encode_text)?,
+        };
         input(&expanded.tokens);
         let prompt_len = expanded.tokens.len();
         let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
@@ -1978,5 +2058,21 @@ pub(crate) mod tests {
         assert_eq!(prefill_cached_prefix(&[1, 2, 3], &[1, 2, 3]), 2);
         assert_eq!(prefill_cached_prefix(&[1, 2, 3, 4], &[1, 2, 3]), 2);
         assert_eq!(prefill_cached_prefix(&[1], &[1]), 0);
+    }
+
+    #[test]
+    fn minicpmo_token_id_requires_a_single_id() {
+        let tok_json = br#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<image>": 3, "<unk>": 4}, "merges": []},
+            "added_tokens": [
+                {"id": 3, "content": "<image>", "special": true},
+                {"id": 4, "content": "<unk>", "special": true}
+            ]
+        }"#;
+        let tok = Tokenizer::from_slices(tok_json, br#"{}"#).expect("tokenizer");
+        assert_eq!(minicpmo_token_id(&tok, "<image>"), Ok(3));
+        assert_eq!(minicpmo_token_id(&tok, "<unk>"), Ok(4));
+        let err = minicpmo_token_id(&tok, "ab").expect_err("two ids must be rejected");
+        assert!(err.contains("want exactly one"), "{err}");
     }
 }

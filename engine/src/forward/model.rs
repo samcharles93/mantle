@@ -2,7 +2,8 @@
 
 use super::{
     BlockWithStreams, CpuCheckpoint, Dims, ForwardConfig, ForwardError, LatentLoopState,
-    MAX_CPU_CHECKPOINTS, Scratch, attn_params, restore_layers, shape_error, streams, validate,
+    MAX_CPU_CHECKPOINTS, RopeDecode, Scratch, attn_params, restore_layers, shape_error, streams,
+    validate,
 };
 use rayon::prelude::*;
 
@@ -19,6 +20,10 @@ pub struct Model {
     /// Signed offset `next_rope_pos - kv_pos` applied to 1D decode RoPE after a
     /// 3D MRoPE prefill.
     pub(crate) rope_delta: isize,
+    /// Per-axis `[t, h, w]` offsets `next_axis_pos - kv_pos` applied to decode
+    /// MRoPE after a canvas multimodal prefill; `None` keeps the scalar
+    /// `rope_delta` for every axis.
+    pub(crate) decode_axis_delta: Option<[isize; 3]>,
     /// Exclusive KV end position of the most recent multimodal MRoPE prefill.
     pub(crate) multimodal_prefill_end: usize,
     checkpoints: Vec<CpuCheckpoint>,
@@ -106,6 +111,7 @@ impl Model {
             scratch,
             pos: 0,
             rope_delta: 0,
+            decode_axis_delta: None,
             multimodal_prefill_end: 0,
             checkpoints: Vec::new(),
             batch,
@@ -219,9 +225,21 @@ impl Model {
         self.pos = pos;
     }
 
+    /// Decode RoPE offsets currently carried by the model.
+    pub(crate) fn rope_decode(&self) -> RopeDecode {
+        RopeDecode {
+            delta: self.rope_delta,
+            axis: self.decode_axis_delta,
+        }
+    }
+
+    fn has_mrope_decode_offset(&self) -> bool {
+        self.rope_delta != 0 || self.decode_axis_delta.is_some()
+    }
+
     /// True when mid-history KV excision is supported on this model's caches.
     pub fn can_excise_kv(&self) -> bool {
-        !self.needs_checkpoint() && self.specache.is_none() && self.rope_delta == 0
+        !self.needs_checkpoint() && self.specache.is_none() && !self.has_mrope_decode_offset()
     }
 
     /// Excise KV rows `[cut_start, cut_end)` from every KV-owning attention layer
@@ -232,10 +250,12 @@ impl Model {
     /// across layers in parallel. Refuses recurrent, QSA, or sliding-window
     /// ring caches so callers fall back to checkpoint rewind and re-prefill.
     pub fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> Result<usize, ForwardError> {
-        if self.rope_delta != 0 {
+        if self.has_mrope_decode_offset() {
             return Err(ForwardError::Unsupported {
                 tensor: "excise_kv".to_string(),
-                message: "KV excision is not supported with non-zero MRoPE rope_delta".to_string(),
+                message:
+                    "KV excision is not supported with non-zero MRoPE rope_delta or axis delta"
+                        .to_string(),
             });
         }
         if !self.can_excise_kv() {
@@ -404,7 +424,8 @@ impl Model {
         self.pos = pos;
         self.scratch.streams.state[..width].copy_from_slice(state);
         let eps = self.instance.rms_epsilon;
-        self.decoder_layer::<dyn TraceSink>(0, 0, pos, 0, None, eps, None)?;
+        let rope = self.rope_decode();
+        self.decoder_layer::<dyn TraceSink>(0, 0, pos, rope, None, eps, None)?;
         if !want_logits {
             self.pos = pos + 1;
             return Ok(Vec::new());
@@ -506,6 +527,7 @@ impl Model {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.rope_delta = 0;
+        self.decode_axis_delta = None;
         self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
         self.pending_block = None;
@@ -641,6 +663,7 @@ impl Model {
         CpuCheckpoint {
             pos: self.pos,
             rope_delta: self.rope_delta,
+            decode_axis_delta: self.decode_axis_delta,
             multimodal_prefill_end: self.multimodal_prefill_end,
             short_conv,
             delta_net,
@@ -660,6 +683,7 @@ impl Model {
             &mut self.latent_loop,
             &mut self.pos,
             &mut self.rope_delta,
+            &mut self.decode_axis_delta,
             &mut self.multimodal_prefill_end,
             &self.checkpoints[idx],
         );
@@ -681,6 +705,7 @@ impl Model {
         self.pos = pos;
         if pos == 0 {
             self.rope_delta = 0;
+            self.decode_axis_delta = None;
             self.multimodal_prefill_end = 0;
         }
         self.pending_block = None;
@@ -697,7 +722,7 @@ impl Model {
             return None;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
-            if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+            if pos > 0 && self.has_mrope_decode_offset() && pos < self.multimodal_prefill_end {
                 return None;
             }
             self.rewind_kv_only(pos);
@@ -705,7 +730,9 @@ impl Model {
         }
         let idx = self.checkpoints.iter().rposition(|c| {
             c.pos <= pos
-                && (c.pos == 0 || self.rope_delta == 0 || c.pos >= self.multimodal_prefill_end)
+                && (c.pos == 0
+                    || !self.has_mrope_decode_offset()
+                    || c.pos >= self.multimodal_prefill_end)
         })?;
         Some(self.restore_checkpoint(idx))
     }
@@ -717,7 +744,7 @@ impl Model {
         if pos > self.pos {
             return false;
         }
-        if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+        if pos > 0 && self.has_mrope_decode_offset() && pos < self.multimodal_prefill_end {
             return false;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
@@ -728,6 +755,7 @@ impl Model {
             self.restore_checkpoint(idx);
             if pos == 0 {
                 self.rope_delta = 0;
+                self.decode_axis_delta = None;
                 self.multimodal_prefill_end = 0;
             }
             return true;
@@ -780,6 +808,7 @@ impl Model {
                     &mut self.latent_loop,
                     &mut self.pos,
                     &mut self.rope_delta,
+                    &mut self.decode_axis_delta,
                     &mut self.multimodal_prefill_end,
                     before,
                 );
@@ -799,6 +828,7 @@ fn restore_state(
     latent_loop: &mut Option<LatentLoopState>,
     pos: &mut usize,
     rope_delta: &mut isize,
+    decode_axis_delta: &mut Option<[isize; 3]>,
     multimodal_prefill_end: &mut usize,
     ckpt: &CpuCheckpoint,
 ) {
@@ -808,6 +838,7 @@ fn restore_state(
     }
     *pos = restored;
     *rope_delta = ckpt.rope_delta;
+    *decode_axis_delta = ckpt.decode_axis_delta;
     *multimodal_prefill_end = ckpt.multimodal_prefill_end;
 }
 

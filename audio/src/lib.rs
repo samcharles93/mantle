@@ -1,8 +1,9 @@
-//! LFM3-Omni-2B audio front end.
+//! Audio front ends: LFM3-Omni-2B and MiniCPM-o 5.5.
 //!
 //! This is the input speech path only: a RIFF/WAVE reader, a mixed-radix FFT
-//! with `torch.stft(center=false)` semantics, the Slaney mel filterbank, and
-//! the log-mel front end of `Lfm3OmniFeatureExtractor`. Speech *output* (the
+//! with `torch.stft` semantics, the Slaney mel filterbank, the log-mel front
+//! end of `Lfm3OmniFeatureExtractor`, and the centred-reflect Whisper log-mel
+//! front end of MiniCPM-o (`WhisperFeatureExtractor`). Speech *output* (the
 //! LiquidCodec FSQ quantiser and `CodecConfig`) is not implemented here.
 //!
 //! Reference points (HuggingFace LiquidAI/LFM3-Omni-2B):
@@ -10,6 +11,11 @@
 //! - `processor_config.json` `feature_extractor` block (16 kHz, n_fft/win 400,
 //!   hop 160, 128 mel bins, log floor -12, (x+4)/4, encoder_stride 8)
 //! - `feature_extraction_lfm3_omni.py:65-95` (`_log_mel`)
+//!
+//! MiniCPM-o 5.5 (`preprocessor_config.json`): 80 mel bins, n_fft 400, hop
+//! 160, `n_samples=480000`, `nb_max_frames=3000`, dynamic log norm
+//! (`max - 8 dB`) or fixed `log_floor_db`, and a centred reflect STFT with
+//! the last frame dropped (`WhisperFeatureExtractor`).
 //!
 //! Fixtures live in `testdata/`: `logmel_fixtures.json`,
 //! `mel_filters_omni.json` and `mel_filters_small.json`. They were produced by
@@ -63,6 +69,7 @@ mod stft;
 #[cfg(test)]
 mod test_support;
 mod wav;
+mod whisper;
 
 pub use constants::{
     ENCODER_STRIDE, FeatureExtractorConfig, HOP_LENGTH, LOG_FLOOR, N_FFT, NORMALIZATION_DIVISOR,
@@ -74,3 +81,7 @@ pub use mel::{
 };
 pub use stft::{hann_window, stft};
 pub use wav::{WavError, decode_wav};
+pub use whisper::{
+    WhisperFeatureConfig, WhisperFeatureExtractor, whisper_conv_frames, whisper_feature_frames,
+    whisper_pooled_tokens, whisper_stft_centered,
+};

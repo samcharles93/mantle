@@ -353,15 +353,16 @@ fn load_opened_model(
     let declared_vision = cfg.vision_config.is_some();
     // Both towers read their preprocessing out of the packed processor config,
     // so it is parsed once here.
-    let processor = if declared_vision || cfg.audio_encoder_config.is_some() {
-        model
-            .section_bytes(SectionType::PROCESSOR_CONFIG_JSON)
-            .map(mantle_model::load_processor_config_bytes)
-            .transpose()?
-            .flatten()
-    } else {
-        None
-    };
+    let processor =
+        if declared_vision || cfg.audio_encoder_config.is_some() || cfg.audio_config.is_some() {
+            model
+                .section_bytes(SectionType::PROCESSOR_CONFIG_JSON)
+                .map(mantle_model::load_processor_config_bytes)
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
     let audio_config = audio::audio_config_from_hf_config(&cfg, processor.as_ref())?;
     let vision_config = vision::vision_config_from_hf_config(&cfg, processor.as_ref())?;
     let mut instance = load_model_with_spec(model, cfg, &spec, shared, max_context, opts)?;
@@ -1644,6 +1645,7 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
             || tag.contains("gemma2")
             || tag.contains("gemma3")
             || tag.contains("qwen3_5")
+            || tag.contains("minicpmo")
             || tag.contains("qwen4_moe")
             || tag.contains("qwen4_exp")
             || tag.contains("agnes_moe")
@@ -1753,6 +1755,7 @@ fn ensure_supported_arch(spec: &ArchSpec, cfg: &HFConfig) -> Result<(), LoadErro
         | "gemma4"
         | "qwen3_5"
         | "qwen3_5_moe"
+        | "minicpmo"
         | "granite"
         | "granitemoehybrid"
         | "falcon_h1"

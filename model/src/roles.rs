@@ -98,6 +98,10 @@ const VISION_PREFIXES: &[&str] = &[
     "multi_modal_projector.",
     "embed_vision.",
     "model.embed_vision.",
+    // MiniCPM-o: SigLIP tower, merger and resampler under the checkpoint names.
+    "vpm.",
+    "vit_merger.",
+    "resampler.",
 ];
 
 const AUDIO_PREFIXES: &[&str] = &[
@@ -109,6 +113,10 @@ const AUDIO_PREFIXES: &[&str] = &[
     "audio_tower.",
     "embed_audio.",
     "model.embed_audio.",
+    // MiniCPM-o: Whisper encoder, projector and TTS stack.
+    "apm.",
+    "audio_projection_layer.",
+    "tts.",
 ];
 
 fn classification(role: TensorRole, action: RoleAction) -> TensorClassification {
@@ -1472,6 +1480,57 @@ mod tests {
         ] {
             let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
             assert_eq!(c.calibratable, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn minicpmo_roles_protect_towers_and_keep_router_and_shared_gate() {
+        let raw = br#"{
+            "model_type": "minicpmo",
+            "architectures": ["MiniCPMO"],
+            "text_model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "vocab_size": 248168
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw).expect("config");
+        let spec = detect_arch(&mut cfg).expect("minicpmo spec");
+        for (name, role) in [
+            ("llm.model.layers.0.mlp.gate.weight", TensorRole::Router),
+            (
+                "llm.model.layers.0.mlp.shared_expert_gate.weight",
+                TensorRole::ControlGate,
+            ),
+            (
+                "llm.model.layers.0.mlp.experts.7.gate_proj.weight",
+                TensorRole::RoutedExpert,
+            ),
+            ("llm.lm_head.weight", TensorRole::Embedding),
+            (
+                "vpm.encoder.layers.0.mlp.fc1.weight",
+                TensorRole::VisionTower,
+            ),
+            ("resampler.mlp.0.linear_1.weight", TensorRole::VisionTower),
+            ("apm.layers.0.fc1.weight", TensorRole::AudioTower),
+            (
+                "tts.model.layers.0.mlp.up_proj.weight",
+                TensorRole::AudioTower,
+            ),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, &[512, 2048]);
+            assert_eq!(c.role, role, "{name}");
         }
     }
 }

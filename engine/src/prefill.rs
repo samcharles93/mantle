@@ -47,7 +47,7 @@ use crate::batch_decode::SequenceState;
 use crate::d1::{DecisionMask, SlotReadout, visible_key_ranges};
 use crate::forward::streams::{MixRows, Sublayer, mix_read_rows};
 use crate::forward::{
-    ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
+    ForwardConfig, ForwardError, Model, RopeDecode, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_mrope_checked, apply_rope_checked, build_attn_ctx, bytes_as_f32,
     effective_rope_pos, embed_row, finish_logits, head_norm, matvec, quant_mat_for_batch,
     residual_scale, scale_embeddings, shape_error, split_fused_q_gate,
@@ -770,8 +770,8 @@ pub(crate) fn prefill(
     tokens: &[i32],
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<f32>, ForwardError> {
-    let rope_delta = model.rope_delta;
-    let (logits, _) = prefill_inner(model, tokens, embeds, rope_delta, None, false)?;
+    let rope = model.rope_decode();
+    let (logits, _) = prefill_inner(model, tokens, embeds, rope, None, false)?;
     Ok(logits)
 }
 
@@ -779,8 +779,8 @@ pub(crate) fn prefill_capturing_streams(
     model: &mut Model,
     tokens: &[i32],
 ) -> Result<(Vec<f32>, Vec<f32>), ForwardError> {
-    let rope_delta = model.rope_delta;
-    let (logits, streams) = prefill_inner(model, tokens, None, rope_delta, None, true)?;
+    let rope = model.rope_decode();
+    let (logits, streams) = prefill_inner(model, tokens, None, rope, None, true)?;
     Ok((logits, streams.unwrap_or_default()))
 }
 
@@ -792,7 +792,7 @@ pub(crate) fn prefill_multimodal(
         model,
         &prompt.tokens,
         Some(&prompt.embeds),
-        prompt.rope_delta,
+        RopeDecode::scalar(prompt.rope_delta),
         prompt.positions_3d.as_deref(),
         false,
     )?;
@@ -814,7 +814,7 @@ fn prefill_inner(
     model: &mut Model,
     tokens: &[i32],
     embeds: Option<&[Option<Vec<f32>>]>,
-    rope_delta: isize,
+    rope: RopeDecode,
     positions_3d: Option<&[[usize; 3]]>,
     capture_streams: bool,
 ) -> Result<(Vec<f32>, Option<Vec<f32>>), ForwardError> {
@@ -872,7 +872,7 @@ fn prefill_inner(
                     tok,
                     row,
                     !window_prefetch,
-                    rope_delta,
+                    rope,
                     pos_3d,
                 )?;
                 if crate::taps::is_wanted(model.instance.output.name()) {
@@ -883,8 +883,7 @@ fn prefill_inner(
                 }
                 continue;
             }
-            last =
-                model.forward_token_for_prefill(tok, row, !window_prefetch, rope_delta, pos_3d)?;
+            last = model.forward_token_for_prefill(tok, row, !window_prefetch, rope, pos_3d)?;
             if let Some(buf) = &mut captured_streams {
                 buf.extend_from_slice(model.stream_state());
             }
@@ -917,7 +916,7 @@ fn prefill_inner(
             Input::Tokens { tokens, embeds },
             start_pos,
             0,
-            rope_delta,
+            rope,
             positions_3d,
             Emit::Last,
             false,
@@ -994,6 +993,7 @@ fn forward_tokens_inner(
     check_context(model, tokens.len())?;
     if can_batch(model, tokens.len()) {
         let start_pos = model.pos;
+        let rope = model.rope_decode();
         preflight_caches(&mut model.instance, start_pos, tokens.len());
         let result = {
             let Model {
@@ -1002,7 +1002,6 @@ fn forward_tokens_inner(
                 batch,
                 config,
                 hidden_taps,
-                rope_delta,
                 ..
             } = model;
             let batch = batch.as_mut().expect("gate accepted without scratch");
@@ -1018,7 +1017,7 @@ fn forward_tokens_inner(
                 },
                 start_pos,
                 0,
-                *rope_delta,
+                rope,
                 None,
                 Emit::All,
                 false,
@@ -1123,6 +1122,10 @@ pub(crate) fn decode_batch(
         });
     }
 
+    let rope = RopeDecode {
+        delta: model.rope_delta,
+        axis: model.decode_axis_delta,
+    };
     let rows = {
         let Model {
             instance,
@@ -1133,7 +1136,7 @@ pub(crate) fn decode_batch(
             ..
         } = model;
         let batch = batch.as_mut().expect("checked above");
-        let mut target = BatchTarget::Decode { seqs };
+        let mut target = BatchTarget::Decode { seqs, rope };
         chunk_forward(
             instance,
             scratch,
@@ -1242,7 +1245,7 @@ pub(crate) fn block_non_causal(
             },
             start_pos,
             0,
-            0,
+            RopeDecode::default(),
             None,
             Emit::All,
             true,
@@ -1419,7 +1422,7 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
             },
             start_pos,
             0,
-            0,
+            RopeDecode::default(),
             None,
             Emit::None,
             false,
@@ -1590,7 +1593,7 @@ fn block_rows_into(
             BatchTarget::Prefill {
                 start_pos,
                 position_offset,
-                rope_delta: 0,
+                rope: RopeDecode::default(),
                 positions_3d: None,
                 non_causal: true,
                 causal_prefix: 0,
@@ -1740,7 +1743,7 @@ fn block_commit_rows_into(
             BatchTarget::Prefill {
                 start_pos,
                 position_offset: 0,
-                rope_delta: 0,
+                rope: RopeDecode::default(),
                 positions_3d: None,
                 non_causal: true,
                 causal_prefix: c,
@@ -1859,7 +1862,7 @@ fn run_chunks(
     input: Input<'_>,
     start_pos: usize,
     position_offset: usize,
-    rope_delta: isize,
+    rope: RopeDecode,
     positions_3d: Option<&[[usize; 3]]>,
     emit: Emit,
     non_causal: bool,
@@ -1894,7 +1897,7 @@ fn run_chunks(
             BatchTarget::Prefill {
                 start_pos: start_pos + start,
                 position_offset,
-                rope_delta,
+                rope,
                 positions_3d: positions_3d.map(|p| &p[start..end]),
                 non_causal,
                 causal_prefix: 0,
@@ -1951,8 +1954,9 @@ enum BatchTarget<'a, 'b> {
         /// query scale): a prefix-free block stores at cache position 0 while
         /// keeping the absolute positions it stands in for.
         position_offset: usize,
-        /// Signed offset applied to 1D RoPE positions (after a 3D MRoPE prefill).
-        rope_delta: isize,
+        /// Signed offset applied to 1D RoPE positions (after a 3D MRoPE prefill),
+        /// plus optional per-axis decode MRoPE deltas.
+        rope: RopeDecode,
         /// Per-row `[t, h, w]` position IDs for this chunk during 3D MRoPE prefill.
         positions_3d: Option<&'a [[usize; 3]]>,
         non_causal: bool,
@@ -1969,6 +1973,7 @@ enum BatchTarget<'a, 'b> {
     },
     Decode {
         seqs: &'a mut [&'b mut SequenceState],
+        rope: RopeDecode,
     },
 }
 
@@ -1978,7 +1983,7 @@ impl<'b> BatchTarget<'_, 'b> {
             Self::Prefill {
                 start_pos,
                 position_offset,
-                rope_delta,
+                rope,
                 positions_3d,
                 non_causal,
                 causal_prefix,
@@ -1986,13 +1991,13 @@ impl<'b> BatchTarget<'_, 'b> {
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
                 position_offset: *position_offset,
-                rope_delta: *rope_delta,
+                rope: *rope,
                 positions_3d: *positions_3d,
                 non_causal: *non_causal,
                 causal_prefix: *causal_prefix,
                 isolated: isolated.as_deref_mut(),
             },
-            Self::Decode { seqs } => BatchTarget::Decode { seqs },
+            Self::Decode { seqs, rope } => BatchTarget::Decode { seqs, rope: *rope },
         }
     }
 
@@ -2014,7 +2019,7 @@ impl<'b> BatchTarget<'_, 'b> {
                 };
                 start_pos + position_offset + r
             }
-            Self::Decode { seqs } => seqs[r].pos,
+            Self::Decode { seqs, .. } => seqs[r].pos,
         }
     }
 
@@ -2064,7 +2069,7 @@ fn chunk_forward(
                     &mut scratch.streams,
                 );
             }
-            BatchTarget::Decode { seqs } => {
+            BatchTarget::Decode { seqs, .. } => {
                 crate::forward::streams::prefetch_engram_rows_for_sequences(
                     instance,
                     seqs,
@@ -2158,7 +2163,7 @@ fn chunk_forward(
                     // A decode row reads and advances its own sequence's
                     // history and conv state.
                     let mut seq_state = match &mut target {
-                        BatchTarget::Decode { seqs } => {
+                        BatchTarget::Decode { seqs, .. } => {
                             Some(seqs[r].recurrent.ngram_state_mut(index).ok_or_else(|| {
                                 shape_error(
                                     &format!("layer {index}"),
@@ -3087,7 +3092,7 @@ fn run_slots_layers(
                 let target = BatchTarget::Prefill {
                     start_pos: start,
                     position_offset: 0,
-                    rope_delta: 0,
+                    rope: RopeDecode::default(),
                     positions_3d: None,
                     non_causal: false,
                     causal_prefix: 0,
@@ -3141,7 +3146,7 @@ fn run_slots_layers(
                 let target = BatchTarget::Prefill {
                     start_pos: start,
                     position_offset: 0,
-                    rope_delta: 0,
+                    rope: RopeDecode::default(),
                     positions_3d: None,
                     non_causal: true,
                     causal_prefix: 0,
@@ -3493,19 +3498,24 @@ fn prepare_attention_qkv(
     if apply {
         let (inv_freq, rope_scale) = layer.rope(instance);
         if !inv_freq.is_empty() {
-            let (positions_3d, rope_delta) = match target {
+            let (positions_3d, rope) = match target {
                 BatchTarget::Prefill {
-                    positions_3d,
-                    rope_delta,
-                    ..
-                } => (*positions_3d, *rope_delta),
-                BatchTarget::Decode { .. } => (None, 0),
+                    positions_3d, rope, ..
+                } => (*positions_3d, *rope),
+                BatchTarget::Decode { rope, .. } => (None, *rope),
             };
+            let mrope = instance
+                .mrope
+                .as_ref()
+                .filter(|spec| inv_freq.len() == spec.axis_map.len());
             for r in 0..n {
-                if let (Some(pos3d), Some(spec)) = (positions_3d, instance.mrope.as_ref())
-                    && inv_freq.len() == spec.axis_map.len()
-                {
-                    let pos_thw = pos3d[r];
+                let row_pos = target.row_pos(r, n);
+                let pos_thw = match (positions_3d, mrope) {
+                    (Some(pos3d), Some(_)) => Some(pos3d[r]),
+                    (None, Some(_)) => rope.axis_positions(row_pos)?,
+                    _ => None,
+                };
+                if let (Some(pos_thw), Some(spec)) = (pos_thw, mrope) {
                     apply_mrope_checked(
                         &mut q[r * q_dim..(r + 1) * q_dim],
                         n_head,
@@ -3525,7 +3535,7 @@ fn prepare_attention_qkv(
                         rope_scale,
                     )?;
                 } else {
-                    let pos = effective_rope_pos(target.row_pos(r, n), rope_delta)?;
+                    let pos = effective_rope_pos(row_pos, rope.delta)?;
                     apply_rope_checked(
                         &mut q[r * q_dim..(r + 1) * q_dim],
                         n_head,
@@ -3656,7 +3666,7 @@ fn attention_block(
         softcap,
     };
     match target {
-        BatchTarget::Decode { seqs } if instance.layers[index].qsa_indexer.is_some() => {
+        BatchTarget::Decode { seqs, .. } if instance.layers[index].qsa_indexer.is_some() => {
             // Each sequence's indexer state goes into the layer for its row:
             // its tail through the checkpoint, its compressed blocks by swap.
             for (r, seq) in seqs.iter_mut().enumerate() {
@@ -3701,7 +3711,7 @@ fn attention_block(
                 result?;
             }
         }
-        BatchTarget::Decode { seqs } => {
+        BatchTarget::Decode { seqs, .. } => {
             let score_cap = scratch.scores.len();
             if n >= 2 {
                 let q_chunks = q[..n * q_dim].par_chunks_exact(q_dim);
@@ -3747,7 +3757,7 @@ fn attention_block(
         BatchTarget::Prefill {
             start_pos,
             position_offset,
-            rope_delta: _,
+            rope: _,
             positions_3d: _,
             non_causal,
             causal_prefix,
@@ -4454,7 +4464,7 @@ fn shortconv_block(
                     }
                 }
             }
-            BatchTarget::Decode { seqs } => {
+            BatchTarget::Decode { seqs, .. } => {
                 for (r, seq) in seqs.iter_mut().enumerate() {
                     let state = seq.recurrent.short_conv_state_mut(index).ok_or_else(|| {
                         shape_error(
@@ -4601,7 +4611,7 @@ fn deltanet_block(
             // A decode row runs against its own sequence's state, swapped into
             // the layer for the row and back out after it.
             let mut seq_state = match &mut target {
-                BatchTarget::Decode { seqs } => Some(
+                BatchTarget::Decode { seqs, .. } => Some(
                     seqs[r]
                         .recurrent
                         .delta_net_state_mut(index)
@@ -6032,6 +6042,25 @@ mod tests {
                 crate::forward::Model::new(instance).expect("forward runtime")
             },
             "qwen3.5-moe tiny",
+        );
+    }
+
+    #[test]
+    fn minicpmo_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/minicpmo/tiny-model/tiny.mcf");
+        assert_batch_matches_token_path(
+            || {
+                let instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+                assert!(instance.layers.iter().any(|l| l.delta_net.is_some()));
+                assert!(instance.layers.iter().all(|l| l.moe.is_some()));
+                crate::forward::Model::new(instance).expect("forward runtime")
+            },
+            "minicpmo tiny",
         );
     }
 
