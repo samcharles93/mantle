@@ -119,7 +119,9 @@ __device__ float aq_row_dot(const AqMatrix &m, int row, const int8_t *__restrict
     const int x_sum = aq_sum16(x_lo) + aq_sum16(x_hi);
     float a, b;
     aq_affine(m, row, aq_group_idx(blk, m.group, m.gshift), a, b);
-    sum = fmaf(__ldg(xs + blk), a * static_cast<float>(dot) + b * static_cast<float>(x_sum), sum);
+    // Explicit FMA keeps rounding identical across single-row, tiled, and multi-segment kernels.
+    sum = fmaf(__ldg(xs + blk), fmaf(a, static_cast<float>(dot), b * static_cast<float>(x_sum)),
+               sum);
   }
   // Partial final block: one column per lane.
   const int rem = m.cols - (full_blocks << 5);
@@ -197,7 +199,8 @@ __global__ void aq_matvec_tiled_kernel(const AqMatrix m, const int8_t *__restric
         const int dot = qd_dot16(w_lo, x_lo) + qd_dot16(w_hi, x_hi);
         const int x_sum = aq_sum16(x_lo) + aq_sum16(x_hi);
         const float xs_val = __ldg(xs + tok * m.blocks_per_row + blk);
-        sum[t] = fmaf(xs_val, a * static_cast<float>(dot) + b * static_cast<float>(x_sum), sum[t]);
+        sum[t] = fmaf(xs_val, fmaf(a, static_cast<float>(dot), b * static_cast<float>(x_sum)),
+                      sum[t]);
       }
     }
   }
@@ -293,7 +296,7 @@ __global__ void aq_matvec_multi_kernel(const AqDecodeSegArray sa,
         const float a = aq_f16(sv[r]);
         const float raw_b = aq_f16(bv[r]);
         const float b = (sa.form == AQ_FORM_OFFSET) ? raw_b * a : raw_b;
-        sum[r] = fmaf(xs_val, a * static_cast<float>(dot) + b * x_sum_f, sum[r]);
+        sum[r] = fmaf(xs_val, fmaf(a, static_cast<float>(dot), b * x_sum_f), sum[r]);
       }
     }
     if (rem > 0 && lane < rem) {
