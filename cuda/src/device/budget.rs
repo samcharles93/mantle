@@ -418,7 +418,10 @@ fn collect_planned_weights(
     let mut seen = WeightSeen::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
-    if resident_audio && let Some(tower) = &instance.audio {
+    if resident_audio
+        && let Some(tower) = &instance.audio
+        && tower.is_lfm3()
+    {
         audio::account(tower, &mut seen, &mut total)?;
     }
     if resident_vision && let Some(tower) = &instance.vision {

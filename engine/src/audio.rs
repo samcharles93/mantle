@@ -1115,6 +1115,11 @@ impl AudioTower {
         &self.cfg
     }
 
+    /// Whether this tower is the LFM3-Omni variant whose device kernels exist.
+    pub fn is_lfm3(&self) -> bool {
+        matches!(self.inner, AudioTowerInner::Lfm3 { .. })
+    }
+
     fn lfm3(&self) -> Lfm3TowerView<'_> {
         match &self.inner {
             AudioTowerInner::Lfm3 {

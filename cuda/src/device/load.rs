@@ -766,7 +766,7 @@ impl DeviceModel {
         // vector bytes to `exact`/`fp`, while `planned_aux_bytes_full` excludes
         // audio (just like vision).
         let (audio_extra_exact, audio_extra_fp) = match &instance.audio {
-            Some(_) if all_dense_ffn_on_device => {
+            Some(tower) if all_dense_ffn_on_device && tower.is_lfm3() => {
                 let (exact, fp) = planned_weight_bytes_and_footprint_with_audio(
                     &instance,
                     device_embedding,

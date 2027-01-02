@@ -66,9 +66,9 @@ packed container).
 ## What the tiny fixture cannot see
 
 - The compressed-tensors import: the tiny model is float32 separate experts.
-  `mantle pack`'s `compressed-tensors` `pack-quantized` transcode to `gq4-128`
-  and the loader's quantised per-expert path are gated by the pack tests and the
-  real checkpoint, not by this fixture.
+  `mantle pack`'s `compressed-tensors` `pack-quantized` transcode to
+  GPU-native `aq4m-32` and the loader's quantised per-expert path are gated by
+  the pack tests and the real checkpoint, not by this fixture.
 - Vision, audio and TTS towers: the text slice ignores `vpm`, `apm` and `tts`.
 - MRoPE with distinct temporal/height/width positions (images/video).
 - bfloat16 accumulation and the published 256-expert router width.
