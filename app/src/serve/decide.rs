@@ -359,10 +359,12 @@ pub(crate) async fn create_decision(
         )));
     }
 
-    let mut answers = Vec::with_capacity(req.questions.len());
-    for (question, result) in req.questions.iter().zip(&outcome.items) {
-        answers.push(score_question(question, &result.candidate_logits)?);
-    }
+    let answers = req
+        .questions
+        .iter()
+        .zip(&outcome.items)
+        .map(|(question, result)| score_question(question, &result.candidate_logits))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let payload = DecideResponse {
         model: outcome.model,
@@ -446,19 +448,22 @@ pub(crate) async fn create_system_one(
         ));
     }
 
-    let mut questions = Vec::with_capacity(req.questions.len());
-    for (name, raw_q) in &req.questions {
-        if name.trim().is_empty() {
-            return Err(ApiError::invalid_request(
-                "invalid_question",
-                "question name must not be empty",
-            ));
-        }
-        let parsed = mantle_engine::d1::prompt::parse_question(raw_q).map_err(|msg| {
-            ApiError::invalid_request("invalid_question", format!("question `{name}`: {msg}"))
-        })?;
-        questions.push((name.clone(), parsed));
-    }
+    let questions = req
+        .questions
+        .iter()
+        .map(|(name, raw_q)| {
+            if name.trim().is_empty() {
+                return Err(ApiError::invalid_request(
+                    "invalid_question",
+                    "question name must not be empty",
+                ));
+            }
+            let parsed = mantle_engine::d1::prompt::parse_question(raw_q).map_err(|msg| {
+                ApiError::invalid_request("invalid_question", format!("question `{name}`: {msg}"))
+            })?;
+            Ok((name.clone(), parsed))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let normalized_model = normalize_optional_model(req.model);
     let resolved_model_id = state
