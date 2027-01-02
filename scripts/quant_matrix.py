@@ -39,11 +39,16 @@ DEFAULT_METHODS = [
     "tq-256",
 ]
 
-CALIBRATED_PREFIXES = ("nq4-", "tc3-", "tc2-", "tq-")
+CALIBRATED_PREFIXES = ("k4", "k6", "nq4-", "tc3-", "tc2-", "tq-")
+GPTQ_PREFIXES = ("nq4-", "tc3-", "tc2-", "tq-")
 
 
 def needs_calibration(method: str) -> bool:
     return method.startswith(CALIBRATED_PREFIXES)
+
+
+def needs_gptq_hessian(method: str) -> bool:
+    return method.startswith(GPTQ_PREFIXES)
 
 
 def resolve_mantle_bin(explicit: str | None) -> str:
@@ -158,6 +163,7 @@ def quantise_formats(
     src: Path,
     models_dir: Path,
     methods: list[str],
+    recipes: list[str],
     cal_path: Path | None,
     imp_path: Path | None,
     calib_backend: str,
@@ -169,49 +175,70 @@ def quantise_formats(
     src_bytes = src.stat().st_size
     built: dict[str, dict[str, object]] = {}
     skipped: dict[str, str] = {}
+    multi_recipe = len(recipes) > 1
 
-    for method in methods:
-        dst = models_dir / f"{stem}.{method}.mcf"
-        if dst.exists():
-            print(f"Reusing existing {dst.name}", flush=True)
-            secs = 0.0
-        else:
-            cmd = [mantle, "quantize", str(src), str(dst), "--method", method]
-            if needs_calibration(method) and cal_path is not None and imp_path is not None:
-                cmd += [
-                    "--calibration",
-                    str(cal_path),
-                    "--importance",
-                    str(imp_path),
-                    "--backend",
-                    calib_backend,
-                ]
-            for pin in pins:
-                cmd += ["--pin", pin]
-            for keep in keeps:
-                cmd += ["--keep", keep]
-
-            rc, stdout, stderr, secs = run_logged(cmd, allow_fail=True)
-            if rc != 0:
-                reason = (stderr.strip() or stdout.strip()).splitlines()[-1] if (stderr or stdout) else f"exit {rc}"
-                print(f"  WARNING: skipping {method}: {reason}", file=sys.stderr, flush=True)
-                if dst.exists():
-                    dst.unlink()
-                skipped[method] = reason
+    for recipe in recipes:
+        for method in methods:
+            if recipe == "mixed" and method in ("q8", "k6"):
                 continue
+            label = f"{method}-mixed" if (recipe == "mixed" and multi_recipe) else method
+            suffix = f"{method}.mixed" if recipe == "mixed" else method
+            dst = models_dir / f"{stem}.{suffix}.mcf"
+            if dst.exists():
+                print(f"Reusing existing {dst.name}", flush=True)
+                secs = 0.0
+            else:
+                cmd = [
+                    mantle,
+                    "quantize",
+                    str(src),
+                    str(dst),
+                    "--method",
+                    method,
+                    "--recipe",
+                    recipe,
+                ]
+                if needs_calibration(method) and imp_path is not None:
+                    cmd += ["--importance", str(imp_path)]
+                if (needs_gptq_hessian(method) or recipe == "mixed") and cal_path is not None:
+                    cmd += [
+                        "--calibration",
+                        str(cal_path),
+                        "--backend",
+                        calib_backend,
+                    ]
+                if recipe == "uniform":
+                    for pin in pins:
+                        cmd += ["--pin", pin]
+                    for keep in keeps:
+                        cmd += ["--keep", keep]
 
-        size = dst.stat().st_size
-        built[method] = {
-            "path": str(dst),
-            "bytes": size,
-            "mib": round(size / (1024 * 1024), 2),
-            "ratio_vs_bf16": round(size / src_bytes, 4),
-            "quantize_secs": round(secs, 2),
-        }
-        print(
-            f"  -> {method:<8} {size / (1024 * 1024):8.2f} MiB  ({secs:.1f}s)",
-            flush=True,
-        )
+                rc, stdout, stderr, secs = run_logged(cmd, allow_fail=True)
+                if rc != 0:
+                    reason = (
+                        (stderr.strip() or stdout.strip()).splitlines()[-1]
+                        if (stderr or stdout)
+                        else f"exit {rc}"
+                    )
+                    print(f"  WARNING: skipping {label}: {reason}", file=sys.stderr, flush=True)
+                    if dst.exists():
+                        dst.unlink()
+                    skipped[label] = reason
+                    continue
+
+            size = dst.stat().st_size
+            built[label] = {
+                "path": str(dst),
+                "bytes": size,
+                "mib": round(size / (1024 * 1024), 2),
+                "ratio_vs_bf16": round(size / src_bytes, 4),
+                "quantize_secs": round(secs, 2),
+                "recipe": recipe,
+            }
+            print(
+                f"  -> {label:<14} {size / (1024 * 1024):8.2f} MiB  ({secs:.1f}s)",
+                flush=True,
+            )
 
     return built, skipped
 
@@ -307,8 +334,8 @@ def render_markdown_table(
     cols = ["Format", "Size (MiB)"]
     align = [":---", "---:"]
     if has_compare:
-        cols += ["BPW", "Mean KL", "Top-1", "PPL"]
-        align += ["---:", "---:", "---:", "---:"]
+        cols += ["BPW", "Mean KL", "Median KL", "P99 KL", "Top-1", "PPL"]
+        align += ["---:", "---:", "---:", "---:", "---:", "---:"]
     for b in backends:
         label = b.upper()
         cols += [f"{label} Gen (tok/s)", f"{label} PP (tok/s)"]
@@ -329,14 +356,23 @@ def render_markdown_table(
             if isinstance(cmp, dict):
                 bpw = float(cmp.get("bpw", 0.0))
                 kl = float(cmp.get("mean_kl", 0.0))
+                med_kl = float(cmp.get("median_kl", 0.0))
+                p99_kl = float(cmp.get("p99_kl", 0.0))
                 top1 = float(cmp.get("top1_agree", 0.0)) * 100.0
                 ppl = float(cmp.get("model_ppl", 0.0))
-                row += [f"{bpw:.2f}", f"{kl:.3f}", f"{top1:.1f}%", f"{ppl:.2f}"]
+                row += [
+                    f"{bpw:.2f}",
+                    f"{kl:.4f}",
+                    f"{med_kl:.4f}",
+                    f"{p99_kl:.4f}",
+                    f"{top1:.1f}%",
+                    f"{ppl:.2f}",
+                ]
             elif fmt == "bf16":
                 ppl_s = f"{ref_ppl:.2f}" if ref_ppl is not None else "-"
-                row += ["16.00", "0.000", "100.0%", ppl_s]
+                row += ["16.00", "0.0000", "0.0000", "0.0000", "100.0%", ppl_s]
             else:
-                row += ["-", "-", "-", "-"]
+                row += ["-", "-", "-", "-", "-", "-"]
         for b in backends:
             bstats = data.get(b)
             if isinstance(bstats, dict):
@@ -390,7 +426,13 @@ def main() -> int:
         default=",".join(DEFAULT_METHODS),
         help="Comma-separated quantisation methods (default: all 13 active Tier 1 formats)",
     )
-    parser.add_argument("--pin", action="append", default=[], help="Forward --pin PATTERN=METHOD to mantle quantize (repeatable)")
+    parser.add_argument(
+        "--recipe",
+        default="mixed",
+        choices=["uniform", "mixed", "both"],
+        help="Allocation recipe for sub-6-bit formats: mixed (default, protects control gates/routers/heads), uniform, or both",
+    )
+    parser.add_argument("--pin", action="append", default=[], help="Forward --pin PATTERN=METHOD to uniform mantle quantize runs (repeatable)")
     parser.add_argument("--keep", action="append", default=[], help="Forward --keep GLOB to mantle quantize (repeatable)")
     parser.add_argument("--calib-corpus", default="mixed", help="Calibration corpus preset (default: mixed)")
     parser.add_argument("--calib-tokens", type=int, default=1024, help="Calibration token count (default: 1024)")
@@ -464,21 +506,33 @@ def main() -> int:
     imp_path: Path | None = None
     skipped: dict[str, str] = {}
 
+    recipes = ["uniform", "mixed"] if args.recipe == "both" else [args.recipe]
     if args.skip_quantize:
         built: dict[str, dict[str, object]] = {}
-        for method in methods:
-            dst = models_dir / f"{src.stem}.{method}.mcf"
-            if dst.is_file():
-                size = dst.stat().st_size
-                built[method] = {
-                    "path": str(dst),
-                    "bytes": size,
-                    "mib": round(size / (1024 * 1024), 2),
-                    "ratio_vs_bf16": round(size / src.stat().st_size, 4),
-                    "quantize_secs": 0.0,
-                }
-            else:
-                skipped[method] = "missing (--skip-quantize)"
+        multi_recipe = len(recipes) > 1
+        for recipe in recipes:
+            for method in methods:
+                if recipe == "mixed" and method in ("q8", "k6"):
+                    continue
+                label = f"{method}-mixed" if (recipe == "mixed" and multi_recipe) else method
+                suffix = f"{method}.mixed" if recipe == "mixed" else method
+                dst = models_dir / f"{src.stem}.{suffix}.mcf"
+                if not dst.is_file() and recipe == "mixed":
+                    fallback = models_dir / f"{src.stem}.{method}.mcf"
+                    if fallback.is_file():
+                        dst = fallback
+                if dst.is_file():
+                    size = dst.stat().st_size
+                    built[label] = {
+                        "path": str(dst),
+                        "bytes": size,
+                        "mib": round(size / (1024 * 1024), 2),
+                        "ratio_vs_bf16": round(size / src.stat().st_size, 4),
+                        "quantize_secs": 0.0,
+                        "recipe": recipe,
+                    }
+                else:
+                    skipped[label] = "missing (--skip-quantize)"
     else:
         if any(needs_calibration(m) for m in methods):
             cal_path, imp_path, cal_secs = capture_calibration(
@@ -495,6 +549,7 @@ def main() -> int:
             src,
             models_dir,
             methods,
+            recipes,
             cal_path,
             imp_path,
             args.calib_backend,

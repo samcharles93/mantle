@@ -38,7 +38,7 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{ContainerSet, File, SectionType, TensorIndex};
 use rayon::prelude::*;
 
-use crate::corpus::{CorpusPreset, render_corpus_for_container};
+use crate::corpus::{CorpusPreset, probe_windows_for_container};
 use crate::importance::{Calibration, ImportanceTensor, column_mean_squares, normalised};
 use crate::quantize::{
     ContainerRoles, QuantMethod, TcCudaState, TensorInfo, is_quantizable_dtype, parse_quant_method,
@@ -1758,15 +1758,12 @@ pub(crate) fn load_probe_windows(
         return load_token_windows(text_files, tokenizer, total_tokens);
     }
     let preset = corpus.unwrap_or(CorpusPreset::Mixed);
-    let text = render_corpus_for_container(file, paths, tokenizer, preset)
+    let windows = probe_windows_for_container(file, paths, tokenizer, preset, total_tokens.max(1))
         .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
-    let tokens = encode(tokenizer, &text)
-        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
-    if tokens.len() < 2 {
+    if windows.is_empty() || windows.iter().all(|w| w.len() < 2) {
         return Err("probe: built-in corpus has fewer than two tokens".into());
     }
-    let quota = total_tokens.max(1);
-    Ok(vec![tokens[..tokens.len().min(quota + 1)].to_vec()])
+    Ok(windows)
 }
 
 /// Tokenises one or more calibration text files with equal per-file token

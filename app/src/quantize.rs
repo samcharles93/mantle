@@ -11,8 +11,8 @@ use clap::Args;
 use mcf::{
     ContainerSet, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
     QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
-    TensorIndex, TensorIndexRecord, Writer, decode_model_info, encode_k_tensor, encode_model_info,
-    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    TensorIndex, TensorIndexRecord, Writer, decode_model_info, encode_k_tensor_weighted,
+    encode_model_info, encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
     encode_tq_tensor_calibrated, encode_tq_tensor_weighted, expected_tensor_size,
     extract_chat_template_sha256, nq_dtype, nq_name, read_integrity_metadata, tc_dtype, tc_name,
@@ -160,7 +160,7 @@ pub struct QuantizeArgs {
     /// nq4-{32,64,128} (~4.1..4.5 bpw, calibrated), tc3-{64,128} (~3.1..3.25 bpw,
     /// calibrated), tc2-{64,128} (~2.1..2.25 bpw, calibrated), tq-{64,128,256}
     /// (~1.7..1.9 bpw, calibrated).
-    /// Only nq4, tq and tc consume --calibration / --importance.
+    /// k4, k6, nq4, tq and tc consume --importance; nq4, tq and tc also consume --calibration.
     #[arg(long, default_value = "k4", help_heading = "Precision")]
     pub method: String,
 
@@ -333,10 +333,10 @@ pub struct QuantizeArgs {
 
     /// Use saved column importance to guide quantisation
     ///
-    /// Reads the file written by `mantle probe --importance-out`. The nq4, tq
-    /// and tc encoders weigh each weight's error by the activation energy of
-    /// its input column; rank-3 stacks may use one row per expert. Other
-    /// methods ignore it.
+    /// Reads the file written by `mantle probe --importance-out`. The k4, k6,
+    /// nq4, tq and tc encoders weigh each weight's error by the activation
+    /// energy of its input column; rank-3 stacks may use one row per expert.
+    /// Other methods ignore it.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
@@ -382,6 +382,7 @@ pub struct QuantizeArgs {
 }
 
 /// Architecture metadata resolved once from a container's configured model.
+#[derive(Default)]
 pub(crate) struct ContainerRoles {
     cfg: Option<mantle_engine::HFConfig>,
     spec: Option<mantle_engine::ArchSpec>,
@@ -577,7 +578,7 @@ fn calibration_target_names(
     let roles = ContainerRoles::from_file(file);
     let names = sorted_tensors(&index)?;
     let recipe_plan = if recipe == Recipe::Mixed {
-        plan_mixed_recipe(names.iter().map(|&(name, _)| name), effective_method)
+        plan_mixed_recipe_for_index(&roles, &index, &names, effective_method)?
     } else {
         HashMap::new()
     };
@@ -595,7 +596,7 @@ fn calibration_target_names(
             && is_quantizable_dtype(info.dtype)
             && !method.keep;
         if should_quantize
-            && matches!(method.family, 'n' | 't' | 'c')
+            && matches!(method.family, 'k' | 'n' | 't' | 'c')
             && roles.classify(name, &info.shape).calibratable
         {
             out.insert(name.to_string());
@@ -1147,27 +1148,34 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             .map_err(|err| QuantizeError::invalid(format!("quantize: verify failed: {err}")))?;
     }
     if compare_after {
-        let text = match &compare_text_path {
-            Some(path) => std::fs::read_to_string(path)
-                .map_err(|err| QuantizeError::invalid(format!("quantize: --calib-text: {err}")))?,
+        let stats = match &compare_text_path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|err| {
+                    QuantizeError::invalid(format!("quantize: --calib-text: {err}"))
+                })?;
+                crate::compare::evaluate_text_with_paths(
+                    &opts.input,
+                    &primary,
+                    &text,
+                    compare_tokens,
+                    &compare_backend,
+                    &compare_tokenizer_paths,
+                )
+            }
             None => {
                 let raw = compare_corpus.as_deref().unwrap_or("mixed");
                 let preset = crate::corpus::CorpusPreset::parse(raw)
                     .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
-                crate::corpus::render_corpus_for_path(&opts.input, &compare_tokenizer_paths, preset)
-                    .map_err(|err| {
-                        QuantizeError::invalid(format!("quantize: compare corpus: {err}"))
-                    })?
+                crate::compare::evaluate_corpus_with_paths(
+                    &opts.input,
+                    &primary,
+                    preset,
+                    compare_tokens,
+                    &compare_backend,
+                    &compare_tokenizer_paths,
+                )
             }
-        };
-        let stats = crate::compare::evaluate_text_with_paths(
-            &opts.input,
-            &primary,
-            &text,
-            compare_tokens,
-            &compare_backend,
-            &compare_tokenizer_paths,
-        )
+        }
         .map_err(|err| QuantizeError::invalid(format!("quantize: compare failed: {err}")))?;
         println!(
             "compare mean_kl {:.6} top1_agree {:.4} ppl {:.4}",
@@ -1373,44 +1381,129 @@ fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     parse_quant_method(&name).ok()
 }
 
-/// Returns the tensors the mixed recipe upgrades, mapped to the upgraded method.
+/// Builds the per-tensor mixed-recipe overrides for an indexed container.
+fn plan_mixed_recipe_for_index(
+    roles: &ContainerRoles,
+    index: &TensorIndex<'_>,
+    names: &[(&str, usize)],
+    base: &QuantMethod,
+) -> Result<HashMap<String, QuantMethod>, QuantizeError> {
+    let mut entries = Vec::with_capacity(names.len());
+    for &(name, pos) in names {
+        let info = tensor_info_at(index, pos)?;
+        entries.push((name, info.shape));
+    }
+    Ok(plan_mixed_recipe_with_roles(
+        roles,
+        entries
+            .iter()
+            .map(|(name, shape)| (*name, shape.as_slice())),
+        base,
+    ))
+}
+
+#[cfg(test)]
 fn plan_mixed_recipe<'a>(
     names: impl Iterator<Item = &'a str> + Clone,
     base: &QuantMethod,
 ) -> HashMap<String, QuantMethod> {
-    let Some(upgraded) = upgraded_method(base) else {
-        return HashMap::new();
-    };
-    let mut plan: HashMap<String, QuantMethod> = HashMap::new();
+    const DEFAULT_2D: &[usize] = &[64, 64];
+    plan_mixed_recipe_with_roles(
+        &ContainerRoles::default(),
+        names.map(|name| (name, DEFAULT_2D)),
+        base,
+    )
+}
 
+/// Returns the tensors the mixed recipe protects or upgrades, mapped to their
+/// override method.
+///
+/// Architecture-derived `ControlGate` tensors (such as Gated DeltaNet decay/beta
+/// projections and sparse-attention indexers) and MoE `Router` tensors stay in
+/// float (`keep`); `PredictionHead` sidecars move up to `q8`; output heads (or
+/// tied token embeddings) and `_M`-selected 2-D mixer/FFN output projections
+/// move up to `k6`.
+fn plan_mixed_recipe_with_roles<'a>(
+    roles: &ContainerRoles,
+    tensors: impl Iterator<Item = (&'a str, &'a [usize])> + Clone,
+    base: &QuantMethod,
+) -> HashMap<String, QuantMethod> {
+    if base.keep {
+        return HashMap::new();
+    }
+    let keep_method = parse_quant_method("keep").ok();
+    let q8_method = (base.bits < 8)
+        .then(|| parse_quant_method("q8").ok())
+        .flatten();
+    let upgraded = upgraded_method(base);
+
+    let mut plan: HashMap<String, QuantMethod> = HashMap::new();
     let mut layer_count: HashMap<&str, usize> = HashMap::new();
-    for name in names.clone() {
+    let mut v_proj_count: HashMap<&str, usize> = HashMap::new();
+    let mut has_head = false;
+    for (name, _) in tensors.clone() {
         if let Some((prefix, index)) = layer_of(name) {
             let count = layer_count.entry(prefix).or_insert(0);
             *count = (*count).max(index + 1);
+            if name.ends_with(".self_attn.v_proj.weight") {
+                *v_proj_count.entry(prefix).or_insert(0) += 1;
+            }
         }
-    }
-
-    let mut has_head = false;
-    for name in names.clone() {
         if is_output_head(name) {
-            plan.insert(name.to_owned(), upgraded.clone());
             has_head = true;
         }
     }
 
-    for name in names {
-        if !has_head && name.ends_with(".embed_tokens.weight") {
-            plan.insert(name.to_owned(), upgraded.clone());
+    for (name, shape) in tensors {
+        let cls = roles.classify(name, shape);
+        if cls.default_action == mantle_engine::RoleAction::MandatoryKeep {
             continue;
         }
-        if !is_value_or_down_projection(name) {
+        match cls.role {
+            mantle_engine::TensorRole::ControlGate | mantle_engine::TensorRole::Router => {
+                if let Some(ref keep) = keep_method {
+                    plan.insert(name.to_owned(), keep.clone());
+                }
+                continue;
+            }
+            mantle_engine::TensorRole::PredictionHead => {
+                if let Some(ref q8) = q8_method {
+                    plan.insert(name.to_owned(), q8.clone());
+                }
+                continue;
+            }
+            mantle_engine::TensorRole::RoutedExpert => {
+                continue;
+            }
+            _ => {}
+        }
+
+        if shape.len() != 2 {
             continue;
         }
-        if let Some((prefix, index)) = layer_of(name)
-            && use_more_bits(index, *layer_count.get(prefix).unwrap_or(&0))
+        let Some(ref up) = upgraded else {
+            continue;
+        };
+        if is_output_head(name) || (!has_head && is_tied_embedding_candidate(name)) {
+            plan.insert(name.to_owned(), up.clone());
+            continue;
+        }
+        if is_value_or_down_projection(name)
+            && let Some((prefix, index)) = layer_of(name)
         {
-            plan.insert(name.to_owned(), upgraded.clone());
+            let total_layers = *layer_count.get(prefix).unwrap_or(&0);
+            let is_v = name.ends_with(".self_attn.v_proj.weight");
+            let sparse_or_gqa_v = is_v
+                && (shape[0].saturating_mul(2) <= shape[1]
+                    || v_proj_count
+                        .get(prefix)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_mul(2)
+                        <= total_layers);
+            if sparse_or_gqa_v || use_more_bits(index, total_layers) {
+                plan.insert(name.to_owned(), up.clone());
+            }
         }
     }
     plan
@@ -1419,6 +1512,7 @@ fn plan_mixed_recipe<'a>(
 fn is_output_head(name: &str) -> bool {
     const HEADS: &[(&str, &str)] = &[
         ("lm_head.weight", ".lm_head.weight"),
+        ("output.weight", ".output.weight"),
         ("diffusion_head.weight", ".diffusion_head.weight"),
         ("ar_head.weight", ".ar_head.weight"),
     ];
@@ -1427,8 +1521,18 @@ fn is_output_head(name: &str) -> bool {
         .any(|&(exact, suffix)| name == exact || name.ends_with(suffix))
 }
 
+fn is_tied_embedding_candidate(name: &str) -> bool {
+    name == "embed_tokens.weight"
+        || name.ends_with(".embed_tokens.weight")
+        || name == "tok_embeddings.weight"
+        || name.ends_with(".tok_embeddings.weight")
+}
+
 fn is_value_or_down_projection(name: &str) -> bool {
     name.ends_with(".self_attn.v_proj.weight")
+        || name.ends_with(".linear_attn.out_proj.weight")
+        || name.ends_with(".mamba.out_proj.weight")
+        || name.ends_with(".ssm.out_proj.weight")
         || name.ends_with(".down_proj.weight")
         || name.ends_with(".feed_forward.w2.weight")
 }
@@ -2561,7 +2665,7 @@ pub(crate) fn quantize_tensor_with_tc_cuda<'a>(
             Ok((payload, min_clip, max_clip))
         }
         'k' => {
-            let payload = encode_k_tensor(source, rows, cols, method.bits)
+            let payload = encode_k_tensor_weighted(source, rows, cols, method.bits, importance)
                 .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
             Ok((payload, min_clip, max_clip))
         }
@@ -2691,7 +2795,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
     }
 
     let recipe_plan = if opts.recipe == Recipe::Mixed {
-        let plan = plan_mixed_recipe(names.iter().map(|&(name, _)| name), &opts.method);
+        let plan = plan_mixed_recipe_for_index(&roles, &index, &names, &opts.method)?;
         eprintln!("mixed recipe upgraded_tensors={}", plan.len());
         plan
     } else {
@@ -2789,6 +2893,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
             prior_quant.insert(record.tensor_index as usize, record);
         }
     }
+
+    let has_untied_head = names.iter().any(|&(n, _)| is_output_head(n));
 
     let mut tc_cuda = TcCudaState::from_backend(&opts.backend)?;
 
@@ -2923,21 +3029,54 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                             format!("importance has {} columns, the tensor {cols}", vector.len()),
                         ));
                     }
-                    let factor = match &opts.calibration {
-                        Some(calibration) if matches!(method.family, 'n' | 't') => calibration
-                            .factor_slice(name, 0, cols)
-                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-                        Some(calibration) if method.family == 'c' => calibration
+                    // A tied token-embedding table acts as both the Layer-0 row
+                    // lookup and the final lm_head projection. Running Cholesky
+                    // GPTQ feedback against final_norm(h) pushes rounding error
+                    // into final_norm(h)'s nullspace, corrupting Layer-0 input
+                    // embeddings, so tied tables blend uniform lookup weight
+                    // with lm_head importance and omit cross-column feedback.
+                    let is_tied_lookup = !has_untied_head
+                        && is_tied_embedding_candidate(name)
+                        && roles
+                            .cfg
+                            .as_ref()
+                            .is_none_or(|hf| hf.tie_word_embeddings != Some(false));
+                    let raw_factor = match &opts.calibration {
+                        Some(calibration)
+                            if matches!(method.family, 'k' | 'n' | 't') && !is_tied_lookup =>
+                        {
+                            calibration
+                                .factor_slice(name, 0, cols)
+                                .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
+                        }
+                        Some(calibration) if method.family == 'c' && !is_tied_lookup => calibration
                             .factor_fwht64_slice(name, 0, cols)
                             .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
                         _ => None,
                     };
+                    let factor = if method.family == 'k' {
+                        None
+                    } else {
+                        raw_factor.clone()
+                    };
                     // Without an importance file, the diagonal the factor was
                     // built from is the same statistic.
-                    let derived = match (importance, &factor) {
-                        (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+                    let derived = match (importance, &raw_factor) {
+                        (None, Some(f)) => crate::importance::normalised(f.diag()),
+                        (None, None) if is_tied_lookup => opts
+                            .calibration
+                            .as_ref()
+                            .and_then(|cal| cal.factor_slice(name, 0, cols).ok().flatten())
+                            .and_then(|f| crate::importance::normalised(f.diag())),
                         _ => None,
                     };
+                    let base_imp = importance.or(derived.as_deref());
+                    let blended_tied: Option<Vec<f32>> = if is_tied_lookup {
+                        base_imp.map(|imp| imp.iter().map(|&v| 0.5 + 0.5 * v).collect())
+                    } else {
+                        None
+                    };
+                    let effective_imp = blended_tied.as_deref().or(base_imp);
                     let encoded = quantize_tensor_with_tc_cuda(
                         name,
                         values,
@@ -2946,7 +3085,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                         &method,
                         opts.min_clip,
                         opts.max_clip,
-                        importance.or(derived.as_deref()),
+                        effective_imp,
                         factor.as_deref(),
                         Some(&mut tc_cuda),
                     )
@@ -2955,6 +3094,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                         other => other,
                     })?;
                     drop(factor);
+                    drop(raw_factor);
                     if let Some(cal) = &opts.calibration {
                         cal.release_tensor(name);
                     }
@@ -3266,6 +3406,89 @@ mod tests {
             Some("k6")
         );
         assert!(!plan.contains_key("model.vision_tower.encoder.layers.1.self_attn.v_proj.weight"));
+    }
+
+    #[test]
+    fn mixed_recipe_protects_control_gates_routers_and_hybrid_out_proj() {
+        let mut tensors: Vec<(&str, &[usize])> = vec![
+            ("model.language_model.embed_tokens.weight", &[248320, 1024]),
+            ("mtp.layers.0.self_attn.q_proj.weight", &[1024, 1024]),
+        ];
+        let mut dynamic: Vec<String> = Vec::new();
+        for layer in 0..8 {
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.linear_attn.in_proj_a.weight"
+            ));
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.linear_attn.in_proj_b.weight"
+            ));
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.linear_attn.out_proj.weight"
+            ));
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.mlp.gate.weight"
+            ));
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.mlp.shared_expert_gate.weight"
+            ));
+            dynamic.push(format!(
+                "model.language_model.layers.{layer}.mlp.experts.down_proj"
+            ));
+        }
+        for name in &dynamic {
+            let shape: &[usize] = if name.ends_with(".experts.down_proj") {
+                &[8, 64, 64]
+            } else {
+                &[64, 64]
+            };
+            tensors.push((name.as_str(), shape));
+        }
+
+        let base = parse_quant_method("nq4-32").expect("nq4-32");
+        let plan =
+            plan_mixed_recipe_with_roles(&ContainerRoles::default(), tensors.into_iter(), &base);
+
+        // Tied embedding moves to k6; MTP prediction head moves to q8.
+        assert_eq!(
+            plan.get("model.language_model.embed_tokens.weight")
+                .map(|m| m.name.as_str()),
+            Some("k6")
+        );
+        assert_eq!(
+            plan.get("mtp.layers.0.self_attn.q_proj.weight")
+                .map(|m| m.name.as_str()),
+            Some("q8")
+        );
+
+        // Control gates and routers stay in float on every layer; rank-3 routed
+        // experts are never assigned 2-D-only k6; hybrid linear_attn.out_proj
+        // upgrades to k6 on _M layers [0, 3, 6, 7].
+        for layer in 0..8 {
+            for gate in [
+                "linear_attn.in_proj_a.weight",
+                "linear_attn.in_proj_b.weight",
+                "mlp.gate.weight",
+                "mlp.shared_expert_gate.weight",
+            ] {
+                let key = format!("model.language_model.layers.{layer}.{gate}");
+                assert_eq!(
+                    plan.get(&key).map(|m| m.name.as_str()),
+                    Some("keep"),
+                    "{key} must stay in float"
+                );
+            }
+            let expert = format!("model.language_model.layers.{layer}.mlp.experts.down_proj");
+            assert!(
+                !plan.contains_key(&expert),
+                "rank-3 routed expert {expert} must not upgrade to k6"
+            );
+        }
+        for layer in [0, 3, 6, 7] {
+            let out_proj =
+                format!("model.language_model.layers.{layer}.linear_attn.out_proj.weight");
+            assert_eq!(plan.get(&out_proj).map(|m| m.name.as_str()), Some("k6"));
+        }
+        assert!(!plan.contains_key("model.language_model.layers.1.linear_attn.out_proj.weight"));
     }
 
     #[test]
@@ -3886,7 +4109,7 @@ mod tests {
         };
         let payload =
             |method: &str, importance: Option<&std::path::Path>| with(method, importance, None);
-        for method in ["nq4-32", "tq-64"] {
+        for method in ["k4", "nq4-32", "tq-64"] {
             let plain = payload(method, None).expect("plain");
             let weighted = payload(method, Some(&imp)).expect("weighted");
             assert_ne!(plain, weighted, "{method} ignored --importance");
@@ -3902,14 +4125,14 @@ mod tests {
             );
         }
         assert_eq!(
-            payload("k4", None).expect("k4"),
-            with("k4", None, Some(&calib)).expect("k4 calibrated"),
-            "a scalar method must ignore calibration"
+            payload("q8", None).expect("q8"),
+            with("q8", None, Some(&calib)).expect("q8 calibrated"),
+            "q8 ignores calibration"
         );
         assert_eq!(
-            payload("k4", None).expect("k4"),
-            payload("k4", Some(&imp)).expect("k4 weighted"),
-            "a scalar method must ignore importance"
+            payload("q8", None).expect("q8"),
+            payload("q8", Some(&imp)).expect("q8 weighted"),
+            "q8 ignores importance"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

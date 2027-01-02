@@ -58,9 +58,13 @@ pub struct CompareArgs {
     #[arg(long = "corpus", value_name = "PRESET")]
     pub corpus: Option<String>,
 
-    /// Evaluate at most this many tokens of the text
+    /// Evaluate at most this many tokens of the text (or scored target positions + 1 for --corpus)
     #[arg(long = "max-tokens", default_value_t = 512)]
     pub max_tokens: i64,
+
+    /// Score prompt and template header tokens alongside assistant responses on --corpus presets
+    #[arg(long = "score-all-positions")]
+    pub score_all_positions: bool,
 
     /// Backend for both models (auto uses CUDA when built with CUDA)
     #[arg(long = "backend", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"])]
@@ -292,21 +296,30 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         tiktoken_model: args.tiktoken_model.clone(),
         tekken_json: args.tekken_json.clone(),
     };
-    let text = match &text_file {
-        Some(text_file) => std::fs::read_to_string(text_file)
-            .map_err(|e| format!("compare: {}: {e}", text_file.display()))?,
+    let eval_source = match &text_file {
+        Some(text_file) => {
+            let text = std::fs::read_to_string(text_file)
+                .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
+            EvalSource::Text(text)
+        }
         None => {
             let raw = args.corpus.as_deref().unwrap_or("mixed");
             let preset =
                 crate::corpus::CorpusPreset::parse(raw).map_err(|e| format!("compare: {e}"))?;
-            crate::corpus::render_corpus_for_path(&reference, &tokenizer_paths, preset)?
+            EvalSource::Corpus(preset)
         }
     };
 
     if mantle_engine::loader::open_container(&reference)
         .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
     {
-        return run_sigma_compare(&args, &reference, &text);
+        let sigma_text = match &eval_source {
+            EvalSource::Text(text) => text.clone(),
+            EvalSource::Corpus(preset) => {
+                crate::corpus::sigma_prompt_for_path(&reference, &tokenizer_paths, *preset)?
+            }
+        };
+        return run_sigma_compare(&args, &reference, &sigma_text);
     }
 
     if args.max_tokens < 2 {
@@ -320,12 +333,19 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("compare: --positions needs a single addressable model".into());
     }
 
+    let cache_tag = match &eval_source {
+        EvalSource::Text(text) => format!("text:{}", sha256_hex(text.as_bytes())),
+        EvalSource::Corpus(preset) => {
+            format!("corpus-v2:{preset:?}:all={}", args.score_all_positions)
+        }
+    };
+
     let started = Instant::now();
     let cache_path = match &args.ref_cache {
         Some(dir) => Some(ref_cache_path(
             dir,
             &reference,
-            &text,
+            &cache_tag,
             max_tokens,
             &args.backend,
             &tokenizer_paths,
@@ -339,10 +359,24 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         cache_type: args.cache_type.as_deref(),
         specache: args.specache.options(),
     };
-    let (tokens, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
+    let (windows, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
         eprintln!("compare: loading cached reference {}", path.display());
         read_ref_cache(path, max_tokens)?
     } else {
+        let prebuilt_corpus = match &eval_source {
+            EvalSource::Text(_) => None,
+            EvalSource::Corpus(preset) => Some(crate::corpus::compare_windows_for_path(
+                &reference,
+                &tokenizer_paths,
+                *preset,
+                max_tokens,
+                args.score_all_positions,
+            )?),
+        };
+        let ref_max_ctx = match &prebuilt_corpus {
+            Some(wins) => wins.iter().map(|w| w.tokens.len()).max().unwrap_or(2) + 1,
+            None => max_tokens + 1,
+        };
         eprintln!("compare: loading reference {}", reference.display());
         let load_started = Instant::now();
         let (mut reference_model, reference_tokenizer) = {
@@ -350,7 +384,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             load(
                 &reference,
                 &args.backend,
-                max_tokens + 1,
+                ref_max_ctx,
                 &tokenizer_paths,
                 None,
             )?
@@ -359,24 +393,40 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             "compare: loaded reference in {:.2}s",
             load_started.elapsed().as_secs_f64()
         );
-        let mut tokens = encode(&reference_tokenizer, &text)?;
-        if tokens.len() > max_tokens {
-            tokens.truncate(max_tokens);
-        }
-        if tokens.len() < 2 {
+        let windows = match (&eval_source, prebuilt_corpus) {
+            (_, Some(wins)) => wins,
+            (EvalSource::Text(text), None) => {
+                let mut tokens = encode(&reference_tokenizer, text)?;
+                if tokens.len() > max_tokens {
+                    tokens.truncate(max_tokens);
+                }
+                if tokens.len() < 2 {
+                    return Err("compare: text has fewer than two tokens".into());
+                }
+                vec![crate::corpus::CorpusWindow::from_plain_tokens(tokens)]
+            }
+            (EvalSource::Corpus(_), None) => unreachable!(),
+        };
+        if windows
+            .iter()
+            .map(crate::corpus::CorpusWindow::scored_positions)
+            .sum::<usize>()
+            == 0
+        {
             return Err("compare: text has fewer than two tokens".into());
         }
         let reference =
-            score_reference_windows_phase(reference_model.as_mut(), &[&tokens], Some("reference"))?;
+            score_reference_masked(reference_model.as_mut(), &windows, Some("reference"))?;
         drop(reference_model);
         drop(reference_tokenizer);
         if let Some(path) = &cache_path {
-            write_ref_cache(path, &tokens, &reference)?;
+            write_ref_cache(path, &windows, &reference)?;
             eprintln!("compare: saved reference cache to {}", path.display());
         }
-        (tokens, reference)
+        (windows, reference)
     };
 
+    let cand_max_ctx = windows.iter().map(|w| w.tokens.len()).max().unwrap_or(2) + 1;
     let batch_mode = args.jsonl || args.model.len() > 1;
     let mut batch_rows = Vec::with_capacity(args.model.len());
 
@@ -393,7 +443,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             load_with_opts(
                 model_path,
                 &args.backend,
-                tokens.len() + 1,
+                cand_max_ctx,
                 &tokenizer_paths,
                 loop_exit,
                 candidate_opts,
@@ -403,8 +453,23 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             "compare: loaded model in {:.2}s",
             load_started.elapsed().as_secs_f64()
         );
-        let own = encode(&tokenizer, &text)?;
-        if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
+        let comparable = match &eval_source {
+            EvalSource::Text(text) => {
+                let ref_tokens = &windows[0].tokens;
+                let own = encode(&tokenizer, text)?;
+                own.len() >= ref_tokens.len() && own[..ref_tokens.len()] == ref_tokens[..]
+            }
+            EvalSource::Corpus(preset) => crate::corpus::candidate_windows_match_reference(
+                &reference_path,
+                &tokenizer_paths,
+                &tokenizer,
+                *preset,
+                max_tokens,
+                args.score_all_positions,
+                &windows,
+            )?,
+        };
+        if !comparable {
             return Err(format!(
                 "compare: {}: tokenizers disagree on the text; models are not comparable",
                 model_path.display()
@@ -412,9 +477,9 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         let keep_rows = args.positions.is_some();
-        let (stats, positions) = score_candidate_scoring(
+        let (stats, positions) = score_candidate_masked(
             model.as_mut(),
-            &tokens,
+            &windows,
             &reference,
             keep_rows,
             Some("candidate"),
@@ -581,6 +646,61 @@ pub(crate) fn load_runner_with_paths(
         #[cfg(feature = "vulkan")]
         Engine::Vulkan(_) => Err("compare: a CPU load returned a device model".into()),
     }
+}
+
+enum EvalSource {
+    Text(String),
+    Corpus(crate::corpus::CorpusPreset),
+}
+
+/// Scores `candidate_path` against `reference_path` on a built-in corpus
+/// preset using independent windows and assistant/plain target masks.
+pub(crate) fn evaluate_corpus_with_paths(
+    reference_path: &Path,
+    candidate_path: &Path,
+    preset: crate::corpus::CorpusPreset,
+    max_tokens: usize,
+    backend: &str,
+    paths: &TokenizerPaths,
+) -> Result<CompareStats, Box<dyn std::error::Error>> {
+    if max_tokens < 2 {
+        return Err("compare: --max-tokens must be at least 2".into());
+    }
+    let windows =
+        crate::corpus::compare_windows_for_path(reference_path, paths, preset, max_tokens, false)?;
+    if windows
+        .iter()
+        .map(crate::corpus::CorpusWindow::scored_positions)
+        .sum::<usize>()
+        == 0
+    {
+        return Err("compare: text has fewer than two tokens".into());
+    }
+    let max_ctx = windows.iter().map(|w| w.tokens.len()).max().unwrap_or(2) + 1;
+    let (mut reference_model, reference_tokenizer) =
+        load(reference_path, backend, max_ctx, paths, None)?;
+    drop(reference_tokenizer);
+    let reference = score_reference_masked(reference_model.as_mut(), &windows, None)?;
+    drop(reference_model);
+    let (mut model, tokenizer) = load(candidate_path, backend, max_ctx, paths, None)?;
+    if !crate::corpus::candidate_windows_match_reference(
+        reference_path,
+        paths,
+        &tokenizer,
+        preset,
+        max_tokens,
+        false,
+        &windows,
+    )? {
+        return Err(format!(
+            "compare: {}: tokenizers disagree on the text; models are not comparable",
+            candidate_path.display()
+        )
+        .into());
+    }
+    let (stats, _positions) =
+        score_candidate_masked(model.as_mut(), &windows, &reference, false, None)?;
+    Ok(stats)
 }
 
 /// Scores `candidate_path` against `reference_path` on `text`, returning the
@@ -752,31 +872,83 @@ fn forward_positions(
 
 /// Runs the reference over multiple independent token windows (resetting state
 /// between windows), returning one concatenated position log-prob slice.
+trait ScoredWindow {
+    fn tokens(&self) -> &[i32];
+    fn mask(&self) -> Option<&[bool]>;
+
+    fn count_scored(&self) -> usize {
+        match self.mask() {
+            Some(mask) => mask.iter().filter(|&&m| m).count(),
+            None => self.tokens().len().saturating_sub(1),
+        }
+    }
+}
+
+impl ScoredWindow for crate::corpus::CorpusWindow {
+    fn tokens(&self) -> &[i32] {
+        &self.tokens
+    }
+
+    fn mask(&self) -> Option<&[bool]> {
+        Some(&self.target_mask)
+    }
+}
+
+struct AllPositions<'a>(&'a [i32]);
+
+impl ScoredWindow for AllPositions<'_> {
+    fn tokens(&self) -> &[i32] {
+        self.0
+    }
+
+    fn mask(&self) -> Option<&[bool]> {
+        None
+    }
+}
+
 pub(crate) fn score_reference_windows(
     model: &mut dyn GenModel,
     windows: &[impl AsRef<[i32]>],
 ) -> Result<Vec<PositionLogProbs>, String> {
-    score_reference_windows_phase(model, windows, None)
+    let wrapped: Vec<AllPositions<'_>> = windows.iter().map(|w| AllPositions(w.as_ref())).collect();
+    score_reference_impl(model, &wrapped, None)
 }
 
-fn score_reference_windows_phase(
+/// Runs the reference over masked corpus windows, prefilling every prompt token
+/// into KV/recurrent state while recording log-probabilities only at positions
+/// marked in `target_mask`.
+fn score_reference_masked(
     model: &mut dyn GenModel,
-    windows: &[impl AsRef<[i32]>],
+    windows: &[crate::corpus::CorpusWindow],
     phase: Option<&'static str>,
 ) -> Result<Vec<PositionLogProbs>, String> {
-    let total: usize = windows
-        .iter()
-        .map(|w| w.as_ref().len().saturating_sub(1))
-        .sum();
+    score_reference_impl(model, windows, phase)
+}
+
+fn score_reference_impl(
+    model: &mut dyn GenModel,
+    windows: &[impl ScoredWindow],
+    phase: Option<&'static str>,
+) -> Result<Vec<PositionLogProbs>, String> {
+    let total: usize = windows.iter().map(ScoredWindow::count_scored).sum();
     let mut out = Vec::with_capacity(total);
     let mut progress = phase.map(|phase| Progress::new(phase, total));
     for window in windows {
-        let tokens = window.as_ref();
+        let tokens = window.tokens();
         if tokens.len() < 2 {
             continue;
         }
+        let mask = window.mask();
+        if let Some(m) = mask
+            && m.len() != tokens.len() - 1
+        {
+            return Err("compare: target mask length does not match window positions".into());
+        }
         model.reset();
         forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
+            if mask.is_some_and(|m| !m[i]) {
+                return Ok(());
+            }
             if tokens[i + 1] as usize >= logits.len() {
                 return Err("compare: next token outside reference vocabulary".into());
             }
@@ -806,7 +978,9 @@ pub(crate) fn score_candidate_windows(
     windows: &[Vec<i32>],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_windows(model, windows, reference, false, None)
+    let wrapped: Vec<AllPositions<'_>> =
+        windows.iter().map(|w| AllPositions(w.as_slice())).collect();
+    score_candidate_impl(model, &wrapped, reference, false, None)
 }
 
 #[cfg(test)]
@@ -815,22 +989,22 @@ fn score_candidate(
     tokens: &[i32],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_candidate_scoring(model, tokens, reference, true, None)
+    score_candidate_impl(model, &[AllPositions(tokens)], reference, true, None)
 }
 
-fn score_candidate_scoring(
+fn score_candidate_masked(
     model: &mut dyn GenModel,
-    tokens: &[i32],
+    windows: &[crate::corpus::CorpusWindow],
     reference: &[PositionLogProbs],
     keep_rows: bool,
     phase: Option<&'static str>,
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_windows(model, &[tokens], reference, keep_rows, phase)
+    score_candidate_impl(model, windows, reference, keep_rows, phase)
 }
 
-fn score_windows(
+fn score_candidate_impl(
     model: &mut dyn GenModel,
-    windows: &[impl AsRef<[i32]>],
+    windows: &[impl ScoredWindow],
     reference: &[PositionLogProbs],
     keep_rows: bool,
     phase: Option<&'static str>,
@@ -843,12 +1017,21 @@ fn score_windows(
     let mut ref_nll = 0.0f64;
     let mut model_nll = 0.0f64;
     for window in windows {
-        let tokens = window.as_ref();
+        let tokens = window.tokens();
         if tokens.len() < 2 {
             continue;
         }
+        let mask = window.mask();
+        if let Some(m) = mask
+            && m.len() != tokens.len() - 1
+        {
+            return Err("compare: target mask length does not match window positions".into());
+        }
         model.reset();
         forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
+            if mask.is_some_and(|m| !m[i]) {
+                return Ok(());
+            }
             let position = kls.len();
             let ref_row = reference
                 .get(position)
@@ -1147,12 +1330,12 @@ fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error:
     Ok((bytes, bpw))
 }
 
-const REF_CACHE_MAGIC: &[u8; 8] = b"MCREF001";
+const REF_CACHE_MAGIC: &[u8; 8] = b"MCREF002";
 
 fn ref_cache_path(
     dir: &Path,
     reference: &Path,
-    text: &str,
+    cache_tag: &str,
     max_tokens: usize,
     backend: &str,
     paths: &TokenizerPaths,
@@ -1190,7 +1373,7 @@ fn ref_cache_path(
             .as_ref()
             .map(file_sha256)
             .transpose()?,
-        sha256_hex(text.as_bytes()),
+        sha256_hex(cache_tag.as_bytes()),
         max_tokens,
     ))?;
     Ok(dir.join(format!("{}.mcref", sha256_hex(&key))))
@@ -1198,7 +1381,7 @@ fn ref_cache_path(
 
 fn write_ref_cache(
     path: &Path,
-    tokens: &[i32],
+    windows: &[crate::corpus::CorpusWindow],
     reference: &[PositionLogProbs],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1211,9 +1394,19 @@ fn write_ref_cache(
         w.write_all(REF_CACHE_MAGIC)?;
         w.write_all(&(reference.len() as u64).to_le_bytes())?;
         w.write_all(&(vocab as u64).to_le_bytes())?;
-        w.write_all(&(tokens.len() as u64).to_le_bytes())?;
-        for &tok in tokens {
-            w.write_all(&tok.to_le_bytes())?;
+        w.write_all(&(windows.len() as u64).to_le_bytes())?;
+        for win in windows {
+            if win.tokens.len() < 2 || win.target_mask.len() != win.tokens.len() - 1 {
+                return Err("compare: invalid window dimensions for ref cache".into());
+            }
+            w.write_all(&(win.tokens.len() as u64).to_le_bytes())?;
+            w.write_all(&[u8::from(win.is_plain)])?;
+            for &tok in &win.tokens {
+                w.write_all(&tok.to_le_bytes())?;
+            }
+            for &flag in &win.target_mask {
+                w.write_all(&[u8::from(flag)])?;
+            }
         }
         for pos in reference {
             if pos.log_probs.len() != vocab {
@@ -1233,7 +1426,7 @@ fn write_ref_cache(
 fn read_ref_cache(
     path: &Path,
     max_tokens: usize,
-) -> Result<(Vec<i32>, Vec<PositionLogProbs>), Box<dyn std::error::Error>> {
+) -> Result<(Vec<crate::corpus::CorpusWindow>, Vec<PositionLogProbs>), Box<dyn std::error::Error>> {
     let file = std::fs::File::open(path)?;
     let file_len = usize::try_from(file.metadata()?.len())?;
     let mut r = BufReader::new(file);
@@ -1250,32 +1443,104 @@ fn read_ref_cache(
     };
     let positions = read_u64(&mut r)?;
     let vocab = read_u64(&mut r)?;
-    let token_len = read_u64(&mut r)?;
-    // Three u64 dimensions, token IDs, then an argmax and f32s per row.
-    // Reject invalid dimensions before reserving any header-sized buffers.
+    let window_count = read_u64(&mut r)?;
+    let max_scored = max_tokens.saturating_sub(1);
+    if positions == 0
+        || positions > max_scored
+        || vocab == 0
+        || window_count == 0
+        || window_count > positions
+    {
+        return Err(format!("compare: {}: invalid ref cache dimensions", path.display()).into());
+    }
+
+    let max_total_tokens = max_tokens.saturating_mul(16).max(64);
+    let mut total_tokens = 0usize;
+    let mut total_scored = 0usize;
+    let mut consumed = REF_CACHE_MAGIC.len() + 3 * 8;
+    let mut windows = Vec::with_capacity(window_count);
+    for _ in 0..window_count {
+        let token_len = read_u64(&mut r)?;
+        if token_len < 2 {
+            return Err(
+                format!("compare: {}: invalid ref cache dimensions", path.display()).into(),
+            );
+        }
+        total_tokens = total_tokens.saturating_add(token_len);
+        if total_tokens > max_total_tokens {
+            return Err(
+                format!("compare: {}: invalid ref cache dimensions", path.display()).into(),
+            );
+        }
+        let win_bytes = 8usize
+            .checked_add(1)
+            .and_then(|b| b.checked_add(token_len.checked_mul(4)?))
+            .and_then(|b| b.checked_add(token_len - 1))
+            .ok_or_else(|| format!("compare: {}: invalid ref cache dimensions", path.display()))?;
+        consumed = consumed
+            .checked_add(win_bytes)
+            .ok_or_else(|| format!("compare: {}: invalid ref cache dimensions", path.display()))?;
+        if consumed > file_len {
+            return Err(
+                format!("compare: {}: invalid ref cache dimensions", path.display()).into(),
+            );
+        }
+        let mut plain_byte = [0u8; 1];
+        r.read_exact(&mut plain_byte)?;
+        let is_plain = match plain_byte[0] {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(
+                    format!("compare: {}: invalid ref cache plain flag", path.display()).into(),
+                );
+            }
+        };
+        let mut tokens = Vec::with_capacity(token_len);
+        for _ in 0..token_len {
+            let mut buf = [0u8; 4];
+            r.read_exact(&mut buf)?;
+            let token = i32::from_le_bytes(buf);
+            if token < 0 || token as usize >= vocab {
+                return Err(format!("compare: {}: token out of bounds", path.display()).into());
+            }
+            tokens.push(token);
+        }
+        let mut mask_raw = vec![0u8; token_len - 1];
+        r.read_exact(&mut mask_raw)?;
+        let mut target_mask = Vec::with_capacity(token_len - 1);
+        for b in mask_raw {
+            match b {
+                0 => target_mask.push(false),
+                1 => {
+                    target_mask.push(true);
+                    total_scored += 1;
+                }
+                _ => {
+                    return Err(format!(
+                        "compare: {}: invalid ref cache target mask",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        windows.push(crate::corpus::CorpusWindow {
+            tokens,
+            target_mask,
+            is_plain,
+        });
+    }
+
     let expected_len = vocab
         .checked_mul(4)
         .and_then(|bytes| bytes.checked_add(8))
         .and_then(|row| row.checked_mul(positions))
-        .and_then(|rows| rows.checked_add(token_len.checked_mul(4)?))
-        .and_then(|payload| payload.checked_add(REF_CACHE_MAGIC.len() + 3 * 8));
-    if !(2..=max_tokens).contains(&token_len)
-        || positions != token_len - 1
-        || vocab == 0
-        || expected_len != Some(file_len)
-    {
+        .and_then(|rows| rows.checked_add(consumed));
+    if total_scored != positions || expected_len != Some(file_len) {
         return Err(format!("compare: {}: invalid ref cache dimensions", path.display()).into());
     }
-    let mut tokens = Vec::with_capacity(token_len);
-    for _ in 0..token_len {
-        let mut buf = [0u8; 4];
-        r.read_exact(&mut buf)?;
-        let token = i32::from_le_bytes(buf);
-        if token as usize >= vocab {
-            return Err(format!("compare: {}: token out of bounds", path.display()).into());
-        }
-        tokens.push(token);
-    }
+
     let mut reference = Vec::with_capacity(positions);
     for _ in 0..positions {
         let argmax = read_u64(&mut r)?;
@@ -1290,7 +1555,7 @@ fn read_ref_cache(
         }
         reference.push(PositionLogProbs { log_probs, argmax });
     }
-    Ok((tokens, reference))
+    Ok((windows, reference))
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,11 +2282,74 @@ mod tests {
     }
 
     #[test]
+    fn masked_windows_prefill_prompt_state_without_scoring_prompt_positions() {
+        struct StatefulRunner {
+            history_sum: i32,
+            bias: f32,
+            resets: usize,
+        }
+        impl GenModel for StatefulRunner {
+            fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+                self.history_sum += id;
+                Ok(vec![
+                    self.history_sum as f32,
+                    self.bias,
+                    -(self.history_sum as f32) * 0.5,
+                ])
+            }
+            fn reset(&mut self) {
+                self.history_sum = 0;
+                self.resets += 1;
+            }
+        }
+
+        // Window 0: prompt tokens [2, 1] prefilled (mask false), target [0, 2] scored (mask true).
+        // Window 1: plain tokens [1, 2] scored after reset.
+        let windows = vec![
+            crate::corpus::CorpusWindow {
+                tokens: vec![2, 1, 0, 2],
+                target_mask: vec![false, true, true],
+                is_plain: false,
+            },
+            crate::corpus::CorpusWindow::from_plain_tokens(vec![1, 2]),
+        ];
+        let mut ref_runner = StatefulRunner {
+            history_sum: 99,
+            bias: 0.5,
+            resets: 0,
+        };
+        let reference = score_reference_masked(&mut ref_runner, &windows, None).unwrap();
+        assert_eq!(ref_runner.resets, 2);
+        assert_eq!(reference.len(), 3);
+
+        let mut cand_runner = StatefulRunner {
+            history_sum: 42,
+            bias: -0.5,
+            resets: 0,
+        };
+        let (stats, rows) =
+            score_candidate_masked(&mut cand_runner, &windows, &reference, true, None).unwrap();
+        assert_eq!(cand_runner.resets, 2);
+        assert_eq!(stats.positions, 3);
+        assert_eq!(
+            rows.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![0, 2, 2]
+        );
+    }
+
+    #[test]
     fn ref_cache_round_trips_tokens_and_log_probs() {
         let (output, file) = StagedOutput::create(Path::new("compare-round-trip.mcref")).unwrap();
         drop(file);
         let cache = output.path();
-        let tokens = vec![1i32, 2, 0];
+        let windows = vec![
+            crate::corpus::CorpusWindow {
+                tokens: vec![1i32, 2, 0],
+                target_mask: vec![false, true],
+                is_plain: false,
+            },
+            crate::corpus::CorpusWindow::from_plain_tokens(vec![0i32, 1]),
+        ];
         let reference = vec![
             PositionLogProbs {
                 log_probs: vec![-1.0, -0.5, -2.0],
@@ -2032,9 +2360,9 @@ mod tests {
                 argmax: 0,
             },
         ];
-        write_ref_cache(cache, &tokens, &reference).expect("write cache");
-        let (got_tokens, got_ref) = read_ref_cache(cache, 3).expect("read cache");
-        assert_eq!(got_tokens, tokens);
+        write_ref_cache(cache, &windows, &reference).expect("write cache");
+        let (got_windows, got_ref) = read_ref_cache(cache, 3).expect("read cache");
+        assert_eq!(got_windows, windows);
         assert_eq!(got_ref.len(), 2);
         assert_eq!(got_ref[0].argmax, 1);
         assert_eq!(got_ref[0].log_probs, reference[0].log_probs);
@@ -2043,15 +2371,23 @@ mod tests {
 
         assert!(read_ref_cache(cache, 2).is_err());
         let valid = std::fs::read(cache).unwrap();
-        for (offset, value) in [(8, 1u64), (16, u64::MAX), (24, 0), (44, 3)] {
+        // Corrupt header positions (8), vocab (16), window_count (24), and first argmax.
+        let argmax_off = valid.len() - 2 * (8 + 3 * 4);
+        for (offset, value) in [(8, 1u64), (16, u64::MAX), (24, 0), (argmax_off, 3)] {
             let mut bad = valid.clone();
             bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
             std::fs::write(cache, bad).unwrap();
             assert!(read_ref_cache(cache, 3).is_err(), "field at byte {offset}");
         }
+        // First token starts after 32-byte file header + 8-byte token_len + 1-byte is_plain = 41.
         let mut bad_token = valid.clone();
-        bad_token[32..36].copy_from_slice(&(-1i32).to_le_bytes());
+        bad_token[41..45].copy_from_slice(&(-1i32).to_le_bytes());
         std::fs::write(cache, bad_token).unwrap();
+        assert!(read_ref_cache(cache, 3).is_err());
+        // Corrupt mask byte (41 + 3*4 = 53) to non-boolean value 2.
+        let mut bad_mask = valid.clone();
+        bad_mask[53] = 2;
+        std::fs::write(cache, bad_mask).unwrap();
         assert!(read_ref_cache(cache, 3).is_err());
         std::fs::write(cache, &valid[..valid.len() - 1]).unwrap();
         assert!(read_ref_cache(cache, 3).is_err());
