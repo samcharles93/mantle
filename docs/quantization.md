@@ -6,12 +6,12 @@ Mantle supports uniform quantisation, single-command `--budget` mixed-precision 
 
 | Workflow | Command | When to use |
 | :--- | :--- | :--- |
-| Uniform | `mantle quantize <SRC> <DST> --method <METHOD>` | Uniform quantisation without activation statistics |
+| Uniform | `mantle quantize <SRC> <DST> [--method <METHOD>]` | Uniform quantisation without activation statistics (defaults to `nq4-64`; `nq4` is an alias for `nq4-64`) |
 | Single-command budget | `mantle quantize <SRC> <DST> --budget <SIZE> --methods ... --calibrate` | Dense, small, or medium models where one run can probe, allocate, and quantise |
 | Direct calibrated | `mantle quantize <SRC> <DST> --method tc2-64\|tc3-128 --calibration <CAL> --importance <IMP> --pin ... --keep ...` | Large MoE models when you already know the target stack format and want to skip `probe` and `allocate` |
 | Explicit 3-step pipeline | `mantle probe` -> `mantle allocate` -> `mantle quantize --assignments` | Budget-optimised mixed precision, reusable captures, `--score kl`, or Stage-2 refinement |
 
-The encoders for `nq4-*`, `tq-*`, and `tc*-*` consume `--calibration` and `--importance`. Other methods, including `q8`, `k4`, and `k6`, ignore them.
+The encoders for `nq4-*`, `tq-*`, and `tc*-*` consume `--calibration` and `--importance`; `k4` and `k6` consume `--importance`. `q8` ignores both.
 
 ## Backend support tiers and known gaps
 

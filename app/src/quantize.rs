@@ -154,14 +154,15 @@ pub struct QuantizeArgs {
     #[arg(long = "output", alias = "out", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Quantisation method (k4, k6, q8, nq4-32/64/128, tq-G, tc{2,3}-G, keep)
+    /// Quantisation method (nq4 / nq4-32/64/128, k4, k6, q8, tq-G, tc{2,3}-G, keep)
     ///
+    /// Defaults to `nq4-64`; bare `nq4` is an alias for `nq4-64`.
     /// GPU-native (CPU & CUDA): keep, q8 (~8.5 bpw), k6 (~6.5 bpw), k4 (~4.3 bpw),
     /// nq4-{32,64,128} (~4.1..4.5 bpw, calibrated), tc3-{64,128} (~3.1..3.25 bpw,
     /// calibrated), tc2-{64,128} (~2.1..2.25 bpw, calibrated), tq-{64,128,256}
     /// (~1.7..1.9 bpw, calibrated).
     /// k4, k6, nq4, tq and tc consume --importance; nq4, tq and tc also consume --calibration.
-    #[arg(long, default_value = "k4", help_heading = "Precision")]
+    #[arg(long, default_value = "nq4-64", help_heading = "Precision")]
     pub method: String,
 
     /// Allocation recipe (`uniform`, or `mixed` to raise sensitive tensors)
@@ -978,19 +979,17 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             };
             let pattern = pattern.trim();
             let method_name = method_name.trim();
-            parse_quant_method(method_name).map_err(|err| err.prefixed("quantize: "))?;
+            let parsed =
+                parse_quant_method(method_name).map_err(|err| err.prefixed("quantize: "))?;
             if pattern.is_empty() || method_name.is_empty() {
                 return Err(QuantizeError::invalid(format!(
                     "quantize: --pin {raw:?} must have non-empty PATTERN and METHOD"
                 )));
             }
-            tensors.insert(
-                pattern.to_string(),
-                serde_json::Value::String(method_name.to_string()),
-            );
+            tensors.insert(pattern.to_string(), serde_json::Value::String(parsed.name));
         }
         let document = serde_json::json!({
-            "default": args.method,
+            "default": method.name,
             "budget_bytes": 0,
             "tensors": serde_json::Value::Object(tensors),
         });
@@ -1302,17 +1301,18 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     )))
 }
 
-/// Parses the fixed-table families: `nq4-G` (G 32, 64 or 128), `tq-G`
-/// (G 64, 128 or 256), and `tc{2,3}-G` (G 64 or 128). The group is required:
-/// it sets the bits per weight, and there is no size-neutral default to pick
-/// for the caller.
+/// Parses the fixed-table families: `nq4` (alias for `nq4-64`), `nq4-G`
+/// (G 32, 64 or 128), `tq-G` (G 64, 128 or 256), and `tc{2,3}-G` (G 64 or
+/// 128). Other table families require an explicit group because it sets the bits
+/// per weight.
 fn parse_table_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     let unsupported = || {
         QuantizeError::invalid(format!(
-            "unsupported method {name:?} (use nq4-32, nq4-64, nq4-128, tq-64, tq-128, tq-256, tc2-64, tc2-128, tc3-64 or tc3-128)"
+            "unsupported method {name:?} (use nq4, nq4-32, nq4-64, nq4-128, tq-64, tq-128, tq-256, tc2-64, tc2-128, tc3-64 or tc3-128)"
         ))
     };
-    let (family_part, group_part) = name.split_once('-').ok_or_else(unsupported)?;
+    let normalized = if name == "nq4" { "nq4-64" } else { name };
+    let (family_part, group_part) = normalized.split_once('-').ok_or_else(unsupported)?;
     let group: u32 = group_part.parse().map_err(|_| unsupported())?;
     let (dtype, method_name, bits, family, super_size) = match family_part {
         "nq4" => {
@@ -1697,7 +1697,7 @@ fn load_quant_assignments(path: &Path) -> Result<QuantAssignments, QuantizeError
 
     let default_name = json_string(object, "default", "assignments")?
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "k4".to_string());
+        .unwrap_or_else(|| "nq4-64".to_string());
     let default_method =
         parse_quant_method(&default_name).map_err(|err| err.prefixed("assignments default: "))?;
 
@@ -3237,6 +3237,15 @@ mod tests {
             );
         }
 
+        let method = parse_quant_method("nq4").expect("bare nq4 alias");
+        assert_eq!(method.name, "nq4-64");
+        assert_eq!((method.family, method.block_size), ('n', 64));
+        assert_eq!(method.dtype, mcf::nq_dtype(64).unwrap());
+
+        let method = parse_quant_method("NQ4").expect("uppercase bare nq4 alias");
+        assert_eq!(method.name, "nq4-64");
+        assert_eq!(method.dtype, mcf::nq_dtype(64).unwrap());
+
         let method = parse_quant_method("NQ4-64").expect("nq4-64");
         assert_eq!(method.name, "nq4-64");
         assert_eq!((method.family, method.block_size), ('n', 64));
@@ -3272,12 +3281,36 @@ mod tests {
             ('c', 3, 128, 64)
         );
 
-        // The group sets the size, so it is never implied.
+        // Other table families require an explicit group because it sets the size.
         for bad in [
-            "nq4", "tq", "tc2", "tc3", "nq4-16", "tq-32", "tc2-32", "tc4-64", "nq3-32", "tq-x",
+            "tq", "tc2", "tc3", "nq4-16", "tq-32", "tc2-32", "tc4-64", "nq3-32", "tq-x",
         ] {
             assert!(parse_quant_method(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn default_method_is_nq4_64() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: QuantizeArgs,
+        }
+
+        let parsed = Wrapper::try_parse_from(["mantle", "in.mcf", "out.mcf"]).expect("parse args");
+        assert_eq!(parsed.args.method, "nq4-64");
+
+        let dir = std::env::temp_dir().join(format!("mantle-quantize-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assignments.json");
+        std::fs::write(&path, r#"{"tensors": {}}"#).unwrap();
+        let assignments = load_quant_assignments(&path).expect("assignments");
+        assert_eq!(assignments.default_method.name, "nq4-64");
+        assert_eq!(assignments.default_method.dtype, mcf::nq_dtype(64).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The mixed recipe's upgrade must reach the table families too, or

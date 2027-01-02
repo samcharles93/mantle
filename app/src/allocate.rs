@@ -249,6 +249,12 @@ struct PatternRule {
     method: String,
 }
 
+fn canonical_method_name(raw: &str) -> String {
+    parse_quant_method(raw)
+        .map(|method| method.name)
+        .unwrap_or_else(|_| raw.to_string())
+}
+
 fn parse_pattern_rule(flag: &str, raw: &str) -> Result<PatternRule, String> {
     let Some((pattern, method)) = raw.rsplit_once('=') else {
         return Err(format!(
@@ -264,7 +270,7 @@ fn parse_pattern_rule(flag: &str, raw: &str) -> Result<PatternRule, String> {
     }
     Ok(PatternRule {
         pattern: pattern.to_string(),
-        method: method.to_string(),
+        method: canonical_method_name(method),
     })
 }
 
@@ -473,8 +479,9 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let allowed: Option<Vec<String>> = args.allow.as_ref().map(|raw| {
         raw.split(',')
-            .map(|method| method.trim().to_string())
+            .map(str::trim)
             .filter(|method| !method.is_empty())
+            .map(canonical_method_name)
             .collect()
     });
 
@@ -1678,5 +1685,12 @@ mod tests {
         assert_eq!(moves[0].0, SwapMove::Pair { up: 0, down: 1 });
         assert_eq!(moves[0].1, 250);
         assert!((moves[0].2 - 0.33).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pattern_rule_canonicalises_nq4_alias() {
+        let rule = parse_pattern_rule("--pin", "*down_proj*=nq4").expect("rule");
+        assert_eq!(rule.pattern, "*down_proj*");
+        assert_eq!(rule.method, "nq4-64");
     }
 }
