@@ -112,8 +112,14 @@ fn detect_minicpmo_wrapper_selects_the_llm_prefixed_separate_moe_spec() {
         spec.names.moe_expert_down.as_ref().expect("expert down")(0, 7),
         "llm.model.layers.0.mlp.experts.7.down_proj.weight"
     );
-    assert!(spec.names.moe_experts_gate_up.is_none());
-    assert!(spec.names.moe_experts_down.is_none());
+    assert_eq!(
+        name(&spec.names.moe_experts_gate_up, 0),
+        "llm.model.layers.0.mlp.experts.gate_up_proj"
+    );
+    assert_eq!(
+        name(&spec.names.moe_experts_down, 0),
+        "llm.model.layers.0.mlp.experts.down_proj"
+    );
     assert_eq!(
         spec.moe_expert_layout,
         mantle_model::MoEExpertLayout::Separate
