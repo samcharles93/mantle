@@ -783,6 +783,8 @@ pub(crate) struct Loaded {
     pub name: String,
     pub backend: &'static str,
     pub stop_tokens: Vec<i32>,
+    /// Active external or sidecar speculative drafter container, if attached.
+    pub draft_model: Option<PathBuf>,
     /// Active SpeCache configuration, if enabled for this loaded model.
     pub specache: Option<crate::SpecacheCliOpts>,
     /// Compact GPU/CPU residency line displayed in the interactive chat banner.
@@ -1166,6 +1168,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         name: crate::catalog::model_name(path),
         backend,
         stop_tokens: stop_tokens.clone(),
+        draft_model: opts.draft_model.clone(),
         specache,
         residency,
         d1: d1.clone(),

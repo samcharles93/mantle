@@ -765,6 +765,7 @@ pub(crate) fn try_load(
         name: crate::catalog::model_name(path),
         backend: backend_name,
         stop_tokens: prepared.stop_tokens,
+        draft_model: None,
         specache: None,
         residency: None,
         d1: None,

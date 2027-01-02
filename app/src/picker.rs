@@ -25,24 +25,41 @@ use crate::catalog::{self, ModelInfo};
 const MIN_PICKER_COLS: u16 = 32;
 const MIN_PICKER_ROWS: u16 = 8;
 
+/// Optional speculative drafter change returned by the interactive picker:
+/// - `None`: keep whatever drafter was already configured.
+/// - `Some(None)`: explicitly detach any drafter (`"none"`).
+/// - `Some(Some(path))`: attach `path` as the speculative drafter.
+pub type DrafterChoice = Option<Option<PathBuf>>;
+
 /// Input parameters for an interactive model selection prompt.
 pub struct PickRequest<'a> {
     pub title: &'a str,
     pub base_dir: Option<&'a Path>,
     pub models: &'a [ModelInfo],
+    pub drafters: &'a [ModelInfo],
     pub default_model: Option<&'a str>,
     pub allow_all: bool,
     pub context: usize,
     pub available_memory: Option<u64>,
     pub hide_drafters: bool,
     pub start_in_variants: bool,
+    pub allow_drafter: bool,
+    pub initial_drafter: Option<&'a Path>,
+    pub drafter_only: bool,
 }
 
 /// Outcome of running the interactive model picker.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PickOutcome {
-    One(PathBuf),
-    All(Vec<PathBuf>),
+    One {
+        path: PathBuf,
+        drafter: DrafterChoice,
+    },
+    All {
+        paths: Vec<PathBuf>,
+        drafter: DrafterChoice,
+    },
+    NoDrafter,
     Cancelled,
     Fallback,
 }
@@ -309,6 +326,53 @@ impl Theme {
     }
 }
 
+fn strip_drafter_tag(family: &str) -> &str {
+    let lower = family.to_ascii_lowercase();
+    for marker in [
+        "-dflash", "-dspine", "-dspark", "_dflash", "_dspine", "_dspark",
+    ] {
+        if let Some(pos) = lower.find(marker)
+            && pos > 0
+            && family.is_char_boundary(pos)
+        {
+            return &family[..pos];
+        }
+    }
+    family
+}
+
+/// Scores how closely a drafter's family matches a highlighted target family:
+/// `2` when the drafter base matches the target family directly, `1` when one
+/// contains the other (for example `Swift-Qwen4-35B-A3B` and
+/// `Qwen4-35B-A3B-DSpine2-b8`), and `0` otherwise.
+fn drafter_affinity(drafter: &ModelInfo, target_family: Option<&str>) -> u8 {
+    let Some(target) = target_family.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let base = strip_drafter_tag(&drafter.family);
+    if base.is_empty() {
+        return 0;
+    }
+    let t_low = target.to_ascii_lowercase();
+    let b_low = base.to_ascii_lowercase();
+    if t_low == b_low || t_low.starts_with(&format!("{b_low}-")) {
+        2
+    } else if t_low.contains(&b_low) || b_low.contains(&t_low) {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedView {
+    mode: Mode,
+    query: String,
+    cursor: usize,
+    selected_key: Option<String>,
+    offset: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Families,
@@ -317,6 +381,10 @@ enum Mode {
         from_families: bool,
         saved_family_key: Option<String>,
         saved_family_offset: usize,
+    },
+    Drafters {
+        target_family: Option<String>,
+        saved: Option<Box<SavedView>>,
     },
 }
 
@@ -335,6 +403,15 @@ enum VisibleItem {
     AllVariants {
         paths: Vec<PathBuf>,
     },
+    NoDrafter {
+        is_active: bool,
+    },
+    Drafter {
+        info: ModelInfo,
+        is_active: bool,
+        affinity: u8,
+        hits: Vec<usize>,
+    },
 }
 
 impl VisibleItem {
@@ -343,6 +420,8 @@ impl VisibleItem {
             Self::Family { family, .. } => format!("f:{family}"),
             Self::Variant { info, .. } => format!("v:{}", info.path.display()),
             Self::AllVariants { .. } => "all".to_string(),
+            Self::NoDrafter { .. } => "d:none".to_string(),
+            Self::Drafter { info, .. } => format!("d:{}", info.path.display()),
         }
     }
 }
@@ -357,9 +436,14 @@ struct PickerState {
     title: String,
     base_dir: Option<PathBuf>,
     all_models: Vec<ModelInfo>,
+    drafter_pool: Vec<ModelInfo>,
     display_names: std::collections::HashMap<PathBuf, String>,
     default_model: Option<String>,
     allow_all: bool,
+    allow_drafter: bool,
+    drafter_only: bool,
+    initial_drafter: Option<PathBuf>,
+    drafter_choice: DrafterChoice,
     context: usize,
     available_memory: Option<u64>,
     has_drafters: bool,
@@ -374,11 +458,22 @@ struct PickerState {
 
 impl PickerState {
     fn new(req: &PickRequest<'_>) -> Self {
+        let mut drafter_pool: Vec<ModelInfo> = Vec::new();
+        for info in req.models.iter().chain(req.drafters.iter()) {
+            if info.is_drafter && !drafter_pool.iter().any(|d| d.path == info.path) {
+                drafter_pool.push(info.clone());
+            }
+        }
         let has_drafters = req.models.iter().any(|m| m.is_drafter);
         let has_non_drafters = req.models.iter().any(|m| !m.is_drafter);
         // Show drafters automatically if nothing else exists in the set.
-        let show_drafters = !req.hide_drafters || !has_non_drafters;
-        let mode = if req.start_in_variants {
+        let show_drafters = (!req.hide_drafters || !has_non_drafters) && !req.allow_drafter;
+        let mode = if req.drafter_only {
+            Mode::Drafters {
+                target_family: (!req.title.is_empty()).then(|| req.title.to_string()),
+                saved: None,
+            }
+        } else if req.start_in_variants {
             Mode::Variants {
                 family: req.title.to_string(),
                 from_families: false,
@@ -388,19 +483,29 @@ impl PickerState {
         } else {
             Mode::Families
         };
-        let display_names: std::collections::HashMap<PathBuf, String> = req
-            .models
+        let mut combined_for_names: Vec<ModelInfo> = req.models.to_vec();
+        for d in &drafter_pool {
+            if !combined_for_names.iter().any(|m| m.path == d.path) {
+                combined_for_names.push(d.clone());
+            }
+        }
+        let display_names: std::collections::HashMap<PathBuf, String> = combined_for_names
             .iter()
-            .zip(catalog::display_variant_names(req.models))
+            .zip(catalog::display_variant_names(&combined_for_names))
             .map(|(m, label)| (m.path.clone(), label))
             .collect();
         let mut state = Self {
             title: crate::text::sanitize_terminal(req.title, false).into_owned(),
             base_dir: req.base_dir.map(Path::to_path_buf),
             all_models: req.models.to_vec(),
+            drafter_pool,
             display_names,
             default_model: req.default_model.map(str::to_string),
             allow_all: req.allow_all,
+            allow_drafter: req.allow_drafter,
+            drafter_only: req.drafter_only,
+            initial_drafter: req.initial_drafter.map(Path::to_path_buf),
+            drafter_choice: None,
             context: req.context,
             available_memory: req.available_memory,
             has_drafters,
@@ -413,7 +518,11 @@ impl PickerState {
             list_state: ListState::default(),
         };
         state.rebuild_items(None);
-        state.select_default();
+        if req.drafter_only {
+            state.select_initial_drafter();
+        } else {
+            state.select_default();
+        }
         state
     }
 
@@ -422,6 +531,50 @@ impl PickerState {
             .get(&info.path)
             .map(String::as_str)
             .unwrap_or(&info.name)
+    }
+
+    fn effective_drafter(&self) -> Option<&Path> {
+        match &self.drafter_choice {
+            Some(Some(path)) => Some(path.as_path()),
+            Some(None) => None,
+            None => self.initial_drafter.as_deref(),
+        }
+    }
+
+    fn effective_drafter_label(&self) -> Option<String> {
+        let path = self.effective_drafter()?;
+        let label = self
+            .display_names
+            .get(path)
+            .cloned()
+            .or_else(|| {
+                self.drafter_pool
+                    .iter()
+                    .find(|d| d.path == path)
+                    .map(|d| d.name.clone())
+            })
+            .unwrap_or_else(|| catalog::model_name(path));
+        Some(crate::text::sanitize_terminal(&label, false).into_owned())
+    }
+
+    fn can_attach_drafter(&self) -> bool {
+        self.allow_drafter && !self.drafter_only && !self.drafter_pool.is_empty()
+    }
+
+    fn highlighted_target_family(&self) -> Option<String> {
+        if let Some(idx) = self.list_state.selected()
+            && let Some(item) = self.items.get(idx)
+        {
+            match item {
+                VisibleItem::Family { family, .. } => return Some(family.clone()),
+                VisibleItem::Variant { info, .. } => return Some(info.family.clone()),
+                _ => {}
+            }
+        }
+        match &self.mode {
+            Mode::Variants { family, .. } => Some(family.clone()),
+            _ => None,
+        }
     }
 
     fn scoped_family(&self) -> Option<&str> {
@@ -436,6 +589,9 @@ impl PickerState {
     }
 
     fn can_toggle_drafters(&self) -> bool {
+        if self.allow_drafter || self.drafter_only || matches!(self.mode, Mode::Drafters { .. }) {
+            return false;
+        }
         if let Some(family) = self.scoped_family() {
             let has_d = self
                 .all_models
@@ -451,7 +607,7 @@ impl PickerState {
     }
 
     fn hidden_drafter_count(&self) -> usize {
-        if self.show_drafters {
+        if self.show_drafters || self.allow_drafter || self.drafter_only {
             return 0;
         }
         if let Some(family) = self.scoped_family() {
@@ -603,6 +759,85 @@ impl PickerState {
                     }
                 }
             }
+            Mode::Drafters { target_family, .. } => {
+                let active_path = self.effective_drafter().map(Path::to_path_buf);
+                let none_active = active_path.is_none();
+                if query.is_empty() {
+                    next.push(VisibleItem::NoDrafter {
+                        is_active: none_active,
+                    });
+                    let mut drafters: Vec<(u8, ModelInfo)> = self
+                        .drafter_pool
+                        .iter()
+                        .map(|info| {
+                            (
+                                drafter_affinity(info, target_family.as_deref()),
+                                info.clone(),
+                            )
+                        })
+                        .collect();
+                    drafters.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| {
+                                self.display_name(&a.1)
+                                    .to_lowercase()
+                                    .cmp(&self.display_name(&b.1).to_lowercase())
+                            })
+                            .then_with(|| a.1.path.cmp(&b.1.path))
+                    });
+                    for (affinity, info) in drafters {
+                        let is_active = active_path.as_deref() == Some(info.path.as_path());
+                        next.push(VisibleItem::Drafter {
+                            info,
+                            is_active,
+                            affinity,
+                            hits: Vec::new(),
+                        });
+                    }
+                } else {
+                    if fuzzy_match(query, "none", &["off", "disable", "clear", "no drafter"])
+                        .is_some()
+                    {
+                        next.push(VisibleItem::NoDrafter {
+                            is_active: none_active,
+                        });
+                    }
+                    let mut matched: Vec<(i64, u8, ModelInfo, Vec<usize>)> = self
+                        .drafter_pool
+                        .iter()
+                        .filter_map(|info| {
+                            let label = self.display_name(info);
+                            let m = model_matches_query_with_name(
+                                info,
+                                label,
+                                self.base_dir.as_deref(),
+                                query,
+                            )?;
+                            let affinity = drafter_affinity(info, target_family.as_deref());
+                            Some((m.score, affinity, info.clone(), m.name_hits))
+                        })
+                        .collect();
+                    matched.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| {
+                                self.display_name(&a.2)
+                                    .to_lowercase()
+                                    .cmp(&self.display_name(&b.2).to_lowercase())
+                            })
+                            .then_with(|| a.2.path.cmp(&b.2.path))
+                    });
+                    for (_, affinity, info, hits) in matched {
+                        let is_active = active_path.as_deref() == Some(info.path.as_path());
+                        next.push(VisibleItem::Drafter {
+                            info,
+                            is_active,
+                            affinity,
+                            hits,
+                        });
+                    }
+                }
+            }
         }
 
         self.items = next;
@@ -631,7 +866,9 @@ impl PickerState {
         let default_pos = self.items.iter().position(|item| match item {
             VisibleItem::Family { has_default, .. } => *has_default,
             VisibleItem::Variant { is_default, .. } => *is_default,
-            VisibleItem::AllVariants { .. } => false,
+            VisibleItem::AllVariants { .. }
+            | VisibleItem::NoDrafter { .. }
+            | VisibleItem::Drafter { .. } => false,
         });
         let initial = default_pos.unwrap_or_else(|| {
             if matches!(self.items.first(), Some(VisibleItem::AllVariants { .. }))
@@ -643,6 +880,72 @@ impl PickerState {
             }
         });
         self.list_state.select(Some(initial));
+    }
+
+    fn select_initial_drafter(&mut self) {
+        if self.items.is_empty() {
+            self.list_state.select(None);
+            return;
+        }
+        let active_drafter = self.items.iter().position(|item| {
+            matches!(
+                item,
+                VisibleItem::Drafter {
+                    is_active: true,
+                    ..
+                }
+            )
+        });
+        let preferred = active_drafter
+            .or_else(|| {
+                self.items.iter().position(
+                    |item| matches!(item, VisibleItem::Drafter { affinity, .. } if *affinity > 0),
+                )
+            })
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| matches!(item, VisibleItem::Drafter { .. }))
+            })
+            .unwrap_or(0);
+        self.list_state.select(Some(preferred));
+    }
+
+    fn open_drafter_picker(&mut self) {
+        if !self.can_attach_drafter() || matches!(self.mode, Mode::Drafters { .. }) {
+            return;
+        }
+        let target_family = self.highlighted_target_family();
+        let saved = SavedView {
+            mode: self.mode.clone(),
+            query: std::mem::take(&mut self.query),
+            cursor: self.cursor,
+            selected_key: self.selected_key(),
+            offset: self.list_state.offset(),
+        };
+        self.cursor = 0;
+        self.mode = Mode::Drafters {
+            target_family,
+            saved: Some(Box::new(saved)),
+        };
+        self.rebuild_items(None);
+        self.select_initial_drafter();
+    }
+
+    fn pop_from_drafters(&mut self) -> bool {
+        let Mode::Drafters {
+            saved: Some(saved), ..
+        } = &self.mode
+        else {
+            return false;
+        };
+        let saved = (**saved).clone();
+        self.mode = saved.mode;
+        self.query = saved.query;
+        self.cursor = saved.cursor;
+        self.rebuild_items(saved.selected_key);
+        *self.list_state.offset_mut() = saved.offset;
+        true
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -695,7 +998,11 @@ impl PickerState {
         self.query.clear();
         self.cursor = 0;
         self.rebuild_items(None);
-        self.select_default();
+        if matches!(self.mode, Mode::Drafters { .. }) {
+            self.select_initial_drafter();
+        } else {
+            self.select_default();
+        }
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -772,14 +1079,44 @@ impl PickerState {
                 family, variants, ..
             } => {
                 if variants.len() == 1 {
-                    Action::Done(PickOutcome::One(variants[0].path.clone()))
+                    Action::Done(PickOutcome::One {
+                        path: variants[0].path.clone(),
+                        drafter: self.drafter_choice.clone(),
+                    })
                 } else {
                     self.drill_into_family(family);
                     Action::Continue
                 }
             }
-            VisibleItem::Variant { info, .. } => Action::Done(PickOutcome::One(info.path)),
-            VisibleItem::AllVariants { paths } => Action::Done(PickOutcome::All(paths)),
+            VisibleItem::Variant { info, .. } => Action::Done(PickOutcome::One {
+                path: info.path,
+                drafter: self.drafter_choice.clone(),
+            }),
+            VisibleItem::AllVariants { paths } => Action::Done(PickOutcome::All {
+                paths,
+                drafter: self.drafter_choice.clone(),
+            }),
+            VisibleItem::NoDrafter { .. } => {
+                if self.drafter_only {
+                    Action::Done(PickOutcome::NoDrafter)
+                } else {
+                    self.drafter_choice = Some(None);
+                    self.pop_from_drafters();
+                    Action::Continue
+                }
+            }
+            VisibleItem::Drafter { info, .. } => {
+                if self.drafter_only {
+                    Action::Done(PickOutcome::One {
+                        path: info.path,
+                        drafter: None,
+                    })
+                } else {
+                    self.drafter_choice = Some(Some(info.path));
+                    self.pop_from_drafters();
+                    Action::Continue
+                }
+            }
         }
     }
 
@@ -846,7 +1183,10 @@ impl PickerState {
             }
             KeyCode::Char('a') if ctrl => {
                 if is_press && let Some(paths) = self.all_current_variants() {
-                    return Action::Done(PickOutcome::All(paths));
+                    return Action::Done(PickOutcome::All {
+                        paths,
+                        drafter: self.drafter_choice.clone(),
+                    });
                 }
                 self.cursor = 0;
                 return Action::Continue;
@@ -856,9 +1196,15 @@ impl PickerState {
                 return Action::Continue;
             }
             KeyCode::Char('o') if ctrl => {
-                if is_press && self.can_toggle_drafters() {
-                    self.show_drafters = !self.show_drafters;
-                    self.rebuild_items(None);
+                if is_press {
+                    if matches!(self.mode, Mode::Drafters { saved: Some(_), .. }) {
+                        self.pop_from_drafters();
+                    } else if self.can_attach_drafter() {
+                        self.open_drafter_picker();
+                    } else if self.can_toggle_drafters() {
+                        self.show_drafters = !self.show_drafters;
+                        self.rebuild_items(None);
+                    }
                 }
                 return Action::Continue;
             }
@@ -887,18 +1233,20 @@ impl PickerState {
                 }
             }
             KeyCode::Left => {
-                if is_press
-                    && self.query.is_empty()
-                    && matches!(
+                if is_press && self.query.is_empty() {
+                    if self.pop_from_drafters() {
+                        return Action::Continue;
+                    }
+                    if matches!(
                         self.mode,
                         Mode::Variants {
                             from_families: true,
                             ..
                         }
-                    )
-                {
-                    self.pop_to_families();
-                    return Action::Continue;
+                    ) {
+                        self.pop_to_families();
+                        return Action::Continue;
+                    }
                 }
                 if self.cursor > 0 {
                     self.cursor -= 1;
@@ -908,14 +1256,14 @@ impl PickerState {
             KeyCode::Esc if is_press => {
                 if !self.query.is_empty() {
                     self.clear_query();
-                } else if !self.pop_to_families() {
+                } else if !self.pop_from_drafters() && !self.pop_to_families() {
                     return Action::Done(PickOutcome::Cancelled);
                 }
             }
             KeyCode::Backspace => {
                 if !self.query.is_empty() {
                     self.backspace();
-                } else if is_press {
+                } else if is_press && !self.pop_from_drafters() {
                     self.pop_to_families();
                 }
             }
@@ -935,10 +1283,27 @@ impl PickerState {
                 let clean = crate::text::sanitize_terminal(family, false);
                 format!(" mantle · {clean} ")
             }
+            Mode::Drafters { target_family, .. } => match target_family.as_deref() {
+                Some(family) if !family.is_empty() => {
+                    let clean = crate::text::sanitize_terminal(family, false);
+                    if self.drafter_only {
+                        format!(" mantle · drafter · {clean} ")
+                    } else {
+                        format!(" mantle · attach drafter · {clean} ")
+                    }
+                }
+                _ => " mantle · attach drafter ".to_string(),
+            },
         }
     }
 
     fn header_badge(&self) -> String {
+        let draft_note = if matches!(self.mode, Mode::Drafters { .. }) {
+            String::new()
+        } else {
+            self.effective_drafter_label()
+                .map_or_else(String::new, |name| format!(" · draft: {name}"))
+        };
         let hidden = self.hidden_drafter_count();
         let hidden_note = match hidden {
             0 => String::new(),
@@ -947,13 +1312,19 @@ impl PickerState {
         };
         let query = self.query.trim();
         if !query.is_empty() {
-            let total = self.visible_models().len();
-            format!(" {}/{total} matches{hidden_note} ", self.items.len())
+            let total = match &self.mode {
+                Mode::Drafters { .. } => self.drafter_pool.len(),
+                _ => self.visible_models().len(),
+            };
+            format!(
+                " {}/{total} matches{hidden_note}{draft_note} ",
+                self.items.len()
+            )
         } else {
             match &self.mode {
                 Mode::Families => {
                     let count = self.visible_models().len();
-                    format!(" {count} models{hidden_note} ")
+                    format!(" {count} models{hidden_note}{draft_note} ")
                 }
                 Mode::Variants { .. } => {
                     let count = self
@@ -961,20 +1332,29 @@ impl PickerState {
                         .iter()
                         .filter(|i| matches!(i, VisibleItem::Variant { .. }))
                         .count();
-                    format!(" {count} variants{hidden_note} ")
+                    format!(" {count} variants{hidden_note}{draft_note} ")
+                }
+                Mode::Drafters { .. } => {
+                    let count = self.drafter_pool.len();
+                    match count {
+                        1 => " 1 drafter ".to_string(),
+                        n => format!(" {n} drafters "),
+                    }
                 }
             }
         }
     }
 
     fn footer_hints(&self, width: u16) -> String {
-        let in_drill = matches!(
-            self.mode,
-            Mode::Variants {
-                from_families: true,
-                ..
-            }
-        );
+        let in_drafter_subview = matches!(self.mode, Mode::Drafters { saved: Some(_), .. });
+        let in_drill = in_drafter_subview
+            || matches!(
+                self.mode,
+                Mode::Variants {
+                    from_families: true,
+                    ..
+                }
+            );
         if width < 74 {
             let back = if !self.query.is_empty() {
                 "Esc clear"
@@ -983,11 +1363,15 @@ impl PickerState {
             } else {
                 "Esc"
             };
+            if self.can_attach_drafter() && !in_drafter_subview && width >= 54 {
+                return format!(" ↑↓ · Enter · Ctrl-O draft · {back} ");
+            }
             return format!(" ↑↓ · Enter · {back} ");
         }
         let mut parts = vec!["↑↓ move"];
         match &self.mode {
             Mode::Families if self.query.trim().is_empty() => parts.push("→/Enter select"),
+            Mode::Drafters { .. } => parts.push("Enter attach"),
             _ => parts.push("Enter select"),
         }
         if in_drill && self.query.is_empty() {
@@ -1000,8 +1384,16 @@ impl PickerState {
         if self.allow_all && matches!(self.mode, Mode::Variants { .. }) {
             parts.push("Ctrl-A all");
         }
-        if self.can_toggle_drafters() {
-            parts.push("Ctrl-O drafters");
+        if !in_drafter_subview {
+            if self.can_attach_drafter() {
+                if self.effective_drafter().is_some() {
+                    parts.push("Ctrl-O change drafter");
+                } else {
+                    parts.push("Ctrl-O attach drafter");
+                }
+            } else if self.can_toggle_drafters() {
+                parts.push("Ctrl-O drafters");
+            }
         }
         if self.query.is_empty() && !in_drill {
             parts.push("Esc cancel");
@@ -1108,20 +1500,28 @@ impl PickerState {
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         if self.items.is_empty() {
             let query = crate::text::sanitize_terminal(self.query.trim(), false);
+            let noun = if matches!(self.mode, Mode::Drafters { .. }) {
+                "drafters"
+            } else {
+                "models"
+            };
             let mut spans = vec![Span::styled(
-                format!("  No models match \"{query}\""),
+                format!("  No {noun} match \"{query}\""),
                 theme.muted,
             )];
-            if !self.show_drafters
-                && self.all_models.iter().any(|m| {
-                    m.is_drafter
-                        && model_matches_query(m, self.base_dir.as_deref(), &query).is_some()
-                })
+            if !matches!(self.mode, Mode::Drafters { .. })
+                && !self.show_drafters
+                && self
+                    .drafter_pool
+                    .iter()
+                    .any(|m| model_matches_query(m, self.base_dir.as_deref(), &query).is_some())
             {
-                spans.push(Span::styled(
-                    " · press Ctrl-O to include hidden drafters",
-                    theme.badge_drafter,
-                ));
+                let hint = if self.can_attach_drafter() {
+                    " · press Ctrl-O to attach a drafter"
+                } else {
+                    " · press Ctrl-O to include hidden drafters"
+                };
+                spans.push(Span::styled(hint, theme.badge_drafter));
             }
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
             return;
@@ -1145,14 +1545,14 @@ impl PickerState {
                         max_quant = max_quant.max(variants[0].quant.chars().count());
                     }
                 }
-                VisibleItem::Variant { info, .. } => {
+                VisibleItem::Variant { info, .. } | VisibleItem::Drafter { info, .. } => {
                     let label = self.display_name(info);
                     max_name = max_name.max(label.chars().count());
                     if !quant_is_redundant(label, &info.quant) {
                         max_quant = max_quant.max(info.quant.chars().count());
                     }
                 }
-                VisibleItem::AllVariants { .. } => {}
+                VisibleItem::AllVariants { .. } | VisibleItem::NoDrafter { .. } => {}
             }
         }
         let name_cap = row_width.saturating_sub(24).max(12);
@@ -1209,6 +1609,20 @@ impl PickerState {
                 spans.push(Span::styled(
                     truncate_chars(&label, row_width.saturating_sub(used)),
                     if is_sel { theme.accent } else { theme.selected },
+                ));
+                return Line::from(spans);
+            }
+            VisibleItem::NoDrafter { is_active } => {
+                if *is_active {
+                    spans.push(Span::styled("✓ ", theme.fit_ok));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                used += 2;
+                let label = "none (no speculative drafter)";
+                spans.push(Span::styled(
+                    truncate_chars(label, row_width.saturating_sub(used)),
+                    if is_sel { theme.selected } else { theme.muted },
                 ));
                 return Line::from(spans);
             }
@@ -1288,52 +1702,85 @@ impl PickerState {
                     spans.push(Span::raw("  "));
                 }
                 used += 2;
-
-                let raw_name = self.display_name(info);
-                let clean_name = crate::text::sanitize_terminal(raw_name, false);
-                let hide_quant = quant_is_redundant(raw_name, &info.quant);
-                let name_len = clean_name.chars().count();
-                let base_style = if is_sel {
-                    theme.selected
-                } else {
-                    Style::default()
-                };
-                if name_len <= name_col {
-                    push_highlighted_name(
-                        &mut spans,
-                        &clean_name,
-                        hits,
-                        base_style,
-                        theme.match_hl,
-                    );
-                    let pad = name_col - name_len;
-                    if pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    used += name_col;
-                } else {
-                    let truncated = truncate_chars(&clean_name, name_col);
-                    let filtered_hits: Vec<usize> = hits
-                        .iter()
-                        .copied()
-                        .filter(|&i| i < name_col.saturating_sub(1))
-                        .collect();
-                    push_highlighted_name(
-                        &mut spans,
-                        &truncated,
-                        &filtered_hits,
-                        base_style,
-                        theme.match_hl,
-                    );
-                    used += truncated.chars().count();
-                }
-
-                self.push_single_meta(
-                    &mut spans, &mut used, info, row_width, quant_col, hide_quant, theme,
+                self.push_variant_columns(
+                    &mut spans, &mut used, info, hits, is_sel, row_width, name_col, quant_col,
+                    theme,
                 );
+            }
+            VisibleItem::Drafter {
+                info,
+                is_active,
+                affinity,
+                hits,
+            } => {
+                if *is_active {
+                    spans.push(Span::styled("✓ ", theme.fit_ok));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                used += 2;
+                self.push_variant_columns(
+                    &mut spans, &mut used, info, hits, is_sel, row_width, name_col, quant_col,
+                    theme,
+                );
+                if *affinity > 0 && row_width >= 72 {
+                    let tag = " · matches target";
+                    if used + tag.chars().count() <= row_width {
+                        spans.push(Span::styled(tag, theme.fit_ok));
+                    }
+                }
             }
         }
         Line::from(spans)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_variant_columns(
+        &self,
+        spans: &mut Vec<Span<'static>>,
+        used: &mut usize,
+        info: &ModelInfo,
+        hits: &[usize],
+        is_sel: bool,
+        row_width: usize,
+        name_col: usize,
+        quant_col: usize,
+        theme: &Theme,
+    ) {
+        let raw_name = self.display_name(info);
+        let clean_name = crate::text::sanitize_terminal(raw_name, false);
+        let hide_quant = quant_is_redundant(raw_name, &info.quant);
+        let name_len = clean_name.chars().count();
+        let base_style = if is_sel {
+            theme.selected
+        } else {
+            Style::default()
+        };
+        if name_len <= name_col {
+            push_highlighted_name(spans, &clean_name, hits, base_style, theme.match_hl);
+            let pad = name_col - name_len;
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            *used += name_col;
+        } else {
+            let truncated = truncate_chars(&clean_name, name_col);
+            let filtered_hits: Vec<usize> = hits
+                .iter()
+                .copied()
+                .filter(|&i| i < name_col.saturating_sub(1))
+                .collect();
+            push_highlighted_name(
+                spans,
+                &truncated,
+                &filtered_hits,
+                base_style,
+                theme.match_hl,
+            );
+            *used += truncated.chars().count();
+        }
+
+        self.push_single_meta(spans, used, info, row_width, quant_col, hide_quant, theme);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1462,6 +1909,17 @@ impl PickerState {
                 )),
                 Line::from(Span::raw("")),
             ),
+            VisibleItem::NoDrafter { is_active } => {
+                let status = if *is_active {
+                    " speculative drafter disabled"
+                } else {
+                    " press Enter to detach the active speculative drafter"
+                };
+                (
+                    Line::from(Span::styled(truncate_chars(status, width), theme.muted)),
+                    Line::from(Span::raw("")),
+                )
+            }
             VisibleItem::Family { variants, .. } => {
                 let head = &variants[0];
                 let mut quants: Vec<String> = variants
@@ -1497,7 +1955,7 @@ impl PickerState {
                 let l2 = Line::from(Span::styled(truncate_chars(&path_note, width), theme.muted));
                 (l1, l2)
             }
-            VisibleItem::Variant { info, .. } => {
+            VisibleItem::Variant { info, .. } | VisibleItem::Drafter { info, .. } => {
                 let mut parts = Vec::new();
                 if !info.arch.is_empty() {
                     parts.push(format!("arch: {}", info.arch));
@@ -1686,15 +2144,45 @@ pub fn run_picker(req: &PickRequest<'_>) -> PickOutcome {
 
     drop(guard);
 
-    if let PickOutcome::One(ref chosen) = outcome
-        && let Some(info) = req.models.iter().find(|m| m.path == *chosen)
+    if let PickOutcome::One {
+        path: ref chosen,
+        drafter: ref drafter_choice,
+    } = outcome
+        && let Some(info) = req
+            .models
+            .iter()
+            .chain(req.drafters.iter())
+            .find(|m| m.path == *chosen)
     {
-        let name = crate::text::sanitize_terminal(&info.name, false);
+        let raw_name = state.display_name(info);
+        let name = crate::text::sanitize_terminal(raw_name, false);
         let size = crate::human::bytes(info.size);
         let quant = crate::text::sanitize_terminal(&info.quant, false);
-        let styled =
-            format!("\x1b[36m▸\x1b[0m \x1b[1m{name}\x1b[0m \x1b[2m· {size} · {quant}\x1b[0m");
-        let plain = format!("▸ {name} · {size} · {quant}");
+        let quant_suffix = if quant_is_redundant(raw_name, &info.quant) {
+            String::new()
+        } else {
+            format!(" · {quant}")
+        };
+        let effective_drafter = match drafter_choice {
+            Some(Some(p)) => Some(p.as_path()),
+            Some(None) => None,
+            None => req.initial_drafter,
+        };
+        let effective_dname = effective_drafter
+            .filter(|_| !req.drafter_only)
+            .map(|p| crate::text::sanitize_terminal(&catalog::model_name(p), false).into_owned());
+        let draft_note_plain = effective_dname
+            .as_deref()
+            .map_or_else(String::new, |dname| format!(" · draft {dname}"));
+        let draft_note_styled = effective_dname
+            .as_deref()
+            .map_or_else(String::new, |dname| {
+                format!("\x1b[0m \x1b[2m·\x1b[0m \x1b[33mdraft {dname}")
+            });
+        let styled = format!(
+            "\x1b[36m▸\x1b[0m \x1b[1m{name}\x1b[0m \x1b[2m· {size}{quant_suffix}{draft_note_styled}\x1b[0m"
+        );
+        let plain = format!("▸ {name} · {size}{quant_suffix}{draft_note_plain}");
         crate::style::styled_notice(&styled, &plain);
     }
 
@@ -1752,12 +2240,16 @@ mod tests {
             title: "/models",
             base_dir: Some(Path::new("/models")),
             models,
+            drafters: &[],
             default_model: Some("Qwen3-0.6B.k4"),
             allow_all: false,
             context: 4096,
             available_memory: Some(8 << 30),
             hide_drafters: true,
             start_in_variants: false,
+            allow_drafter: false,
+            initial_drafter: None,
+            drafter_only: false,
         }
     }
 
@@ -1861,9 +2353,10 @@ mod tests {
         assert_eq!(state.items.len(), 1);
         assert_eq!(
             state.handle_event(&key(KeyCode::Enter), 10),
-            Action::Done(PickOutcome::One(PathBuf::from(
-                "/models/LFM3-Omni-2B/LFM3-Omni-2B.mcf"
-            )))
+            Action::Done(PickOutcome::One {
+                path: PathBuf::from("/models/LFM3-Omni-2B/LFM3-Omni-2B.mcf"),
+                drafter: None,
+            })
         );
 
         // Esc clears active filter first; second Esc cancels.
@@ -1913,12 +2406,12 @@ mod tests {
         state.handle_event(&key(KeyCode::Home), 10);
         assert!(matches!(
             state.handle_event(&key(KeyCode::Enter), 10),
-            Action::Done(PickOutcome::All(paths)) if paths.len() == 2
+            Action::Done(PickOutcome::All { paths, drafter: None }) if paths.len() == 2
         ));
         // Ctrl-A also picks All from any row.
         assert!(matches!(
             state.handle_event(&ctrl('a'), 10),
-            Action::Done(PickOutcome::All(paths)) if paths.len() == 2
+            Action::Done(PickOutcome::All { paths, drafter: None }) if paths.len() == 2
         ));
     }
 
@@ -2030,6 +2523,140 @@ mod tests {
         assert!(
             !text.contains("drafters hidden"),
             "unrelated drafters leaked into family header:\n{text}"
+        );
+    }
+
+    #[test]
+    fn ctrl_o_attaches_and_clears_drafter_from_families_and_variants() {
+        let target_i = model(
+            "Inkling-2-Mini.nq4-32",
+            "Inkling-2-Mini",
+            "nq4-32",
+            15 << 30,
+            false,
+        );
+        let target_q1 = model(
+            "Qwen4-35B-A3B.nq4-32",
+            "Qwen4-35B-A3B",
+            "nq4-32",
+            31 << 30,
+            false,
+        );
+        let target_q2 = model(
+            "Qwen4-35B-A3B.tc2-64",
+            "Qwen4-35B-A3B",
+            "tc2-64",
+            17 << 30,
+            false,
+        );
+        let draft_q = model(
+            "Qwen4-35B-A3B-DSpine2-b8.nq4-32",
+            "Qwen4-35B-A3B-DSpine2-b8",
+            "nq4-32",
+            300 << 20,
+            true,
+        );
+        let draft_i = model(
+            "Inkling-2-Mini-DFlash2.nq4-32",
+            "Inkling-2-Mini-DFlash2",
+            "nq4-32",
+            265 << 20,
+            true,
+        );
+        let models = vec![
+            target_i.clone(),
+            target_q1.clone(),
+            target_q2,
+            draft_q.clone(),
+            draft_i.clone(),
+        ];
+
+        let mut request = req(&models);
+        request.allow_drafter = true;
+        request.default_model = Some("Inkling-2-Mini.nq4-32");
+        let mut state = PickerState::new(&request);
+        assert!(state.can_attach_drafter());
+        assert!(state.footer_hints(100).contains("Ctrl-O attach drafter"));
+
+        // Pressing Ctrl-O on Inkling-2-Mini opens Mode::Drafters with the
+        // matching Inkling drafter sorted first and pre-selected.
+        assert_eq!(state.handle_event(&ctrl('o'), 10), Action::Continue);
+        assert!(matches!(state.mode, Mode::Drafters { .. }));
+        let sel = state.list_state.selected().expect("drafter selected");
+        assert!(matches!(
+            &state.items[sel],
+            VisibleItem::Drafter { info, affinity: 2, .. } if info.path == draft_i.path
+        ));
+
+        // Pressing Enter attaches draft_i and returns to Mode::Families.
+        assert_eq!(
+            state.handle_event(&key(KeyCode::Enter), 10),
+            Action::Continue
+        );
+        assert_eq!(state.mode, Mode::Families);
+        assert_eq!(state.effective_drafter(), Some(draft_i.path.as_path()));
+        assert!(
+            state
+                .header_badge()
+                .contains("draft: Inkling-2-Mini-DFlash2.nq4-32")
+        );
+        assert!(state.footer_hints(100).contains("Ctrl-O change drafter"));
+
+        // Move down to Qwen4-35B-A3B, drill into variants, and press Ctrl-O inside Variants.
+        state.handle_event(&key(KeyCode::Down), 10);
+        state.handle_event(&key(KeyCode::Right), 10);
+        assert!(matches!(state.mode, Mode::Variants { .. }));
+        assert!(state.footer_hints(100).contains("Ctrl-O change drafter"));
+        assert_eq!(state.handle_event(&ctrl('o'), 10), Action::Continue);
+        assert!(matches!(state.mode, Mode::Drafters { .. }));
+
+        // Esc cancels out of Mode::Drafters without losing the attached drafter.
+        assert_eq!(state.handle_event(&key(KeyCode::Esc), 10), Action::Continue);
+        assert!(matches!(state.mode, Mode::Variants { .. }));
+        assert_eq!(state.effective_drafter(), Some(draft_i.path.as_path()));
+
+        // Open Ctrl-O again, select row 1 (Qwen4 DSpine2 sorted first for Qwen4!), and attach it.
+        state.handle_event(&ctrl('o'), 10);
+        state.handle_event(&key(KeyCode::Home), 10);
+        state.handle_event(&key(KeyCode::Down), 10);
+        state.handle_event(&key(KeyCode::Enter), 10);
+        assert_eq!(state.effective_drafter(), Some(draft_q.path.as_path()));
+
+        // Pressing Enter on Qwen4 variant returns both target path and attached drafter.
+        assert_eq!(
+            state.handle_event(&key(KeyCode::Enter), 10),
+            Action::Done(PickOutcome::One {
+                path: target_q1.path,
+                drafter: Some(Some(draft_q.path)),
+            })
+        );
+    }
+
+    #[test]
+    fn drafter_only_mode_supports_attaching_and_detaching() {
+        let draft_i = model(
+            "Inkling-2-Mini-DFlash2.nq4-32",
+            "Inkling-2-Mini-DFlash2",
+            "nq4-32",
+            265 << 20,
+            true,
+        );
+        let models = vec![draft_i.clone()];
+        let mut request = req(&models);
+        request.title = "Inkling-2-Mini";
+        request.drafter_only = true;
+        request.initial_drafter = Some(draft_i.path.as_path());
+
+        let mut state = PickerState::new(&request);
+        assert!(matches!(state.mode, Mode::Drafters { saved: None, .. }));
+        // Active drafter is pre-selected.
+        assert_eq!(state.list_state.selected(), Some(1));
+
+        // Selecting row 0 ("none") detaches in drafter_only mode.
+        state.handle_event(&key(KeyCode::Home), 10);
+        assert_eq!(
+            state.handle_event(&key(KeyCode::Enter), 10),
+            Action::Done(PickOutcome::NoDrafter)
         );
     }
 }

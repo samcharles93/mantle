@@ -251,6 +251,7 @@ enum Command<'a> {
     Tools(Option<&'a str>),
     Save(Option<&'a str>),
     Model(Option<&'a str>),
+    Draft(Option<&'a str>),
     Unknown(&'a str),
 }
 
@@ -270,6 +271,7 @@ fn parse_command(line: &str) -> Option<Command<'_>> {
         "tools" => Command::Tools(arg),
         "save" => Command::Save(arg),
         "model" => Command::Model(arg),
+        "draft" => Command::Draft(arg),
         other => Command::Unknown(other),
     })
 }
@@ -278,6 +280,11 @@ const HELP_COL_WIDTH: usize = 20;
 
 const HELP_COMMANDS: &[(&str, Option<&str>, &str)] = &[
     ("/model", Some("name"), "load a different model"),
+    (
+        "/draft",
+        Some("name"),
+        "attach or clear a speculative drafter (`off` to disable)",
+    ),
     ("/retry", None, "retry the last agent response"),
     ("/system", Some("text"), "set the system message"),
     (
@@ -345,6 +352,12 @@ const SLASH_COMPLETIONS: &[crate::prompt::SlashCompletion] = &[
         cmd: "/model",
         arg: Some("name"),
         desc: "load a different model",
+        auto_submit: true,
+    },
+    crate::prompt::SlashCompletion {
+        cmd: "/draft",
+        arg: Some("name"),
+        desc: "attach or clear a speculative drafter (`off` to disable)",
         auto_submit: true,
     },
     crate::prompt::SlashCompletion {
@@ -473,25 +486,33 @@ fn active_tool_summary(agent: &AgentConfig) -> Option<String> {
     Some(tool_summary)
 }
 
-/// The one-line plain banner: model, backend, context, optional residency/SpeCache/tools, and help hint.
+fn active_drafter_label(loaded: &Loaded) -> Option<String> {
+    let path = loaded.draft_model.as_deref()?;
+    let name = crate::catalog::model_name(path);
+    Some(crate::text::sanitize_terminal(&name, false).into_owned())
+}
+
+/// The one-line plain banner: model, backend, context, optional residency/drafter/SpeCache/tools, and help hint.
 fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
     let residency = loaded
         .residency
         .as_deref()
         .map_or_else(String::new, |r| format!(" · {r}"));
+    let drafter =
+        active_drafter_label(loaded).map_or_else(String::new, |d| format!(" · draft {d}"));
     let specache = loaded
         .specache
         .map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
     match active_tool_summary(agent) {
         Some(tool_summary) => format!(
-            "{} · {} · ctx {}{residency}{specache} · tools: {} · /help for commands",
+            "{} · {} · ctx {}{residency}{drafter}{specache} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
             tool_summary
         ),
         None => format!(
-            "{} · {} · ctx {}{residency}{specache} · /help for commands",
+            "{} · {} · ctx {}{residency}{drafter}{specache} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit()
@@ -528,13 +549,16 @@ fn render_banner(
         format!("\x1b[2m│  {clean}\x1b[0m")
     });
     let mut extras = Vec::new();
+    if let Some(d) = active_drafter_label(loaded) {
+        extras.push(format!("\x1b[33mdraft {d}\x1b[0m"));
+    }
     if let Some(sc) = loaded.specache {
         extras.push(format!("\x1b[36m{}\x1b[0m", sc.banner_label()));
     }
     if let Some(tools) = active_tool_summary(agent) {
         extras.push(format!("\x1b[2mtools:\x1b[0m {tools}"));
     }
-    extras.push("\x1b[2m/model switch · /help commands\x1b[0m".to_string());
+    extras.push("\x1b[2m/model switch · /draft drafter · /help commands\x1b[0m".to_string());
     let line2 = format!("\x1b[2m╰─ \x1b[0m{}", extras.join("\x1b[2m · \x1b[0m"));
     match residency_line {
         Some(mid) => format!("{line1}\n{mid}\n{line2}"),
@@ -543,6 +567,7 @@ fn render_banner(
 }
 
 /// A conversation with `model` until `/exit`, Ctrl-D or Ctrl-C twice.
+#[allow(dead_code)]
 pub fn run(
     model: &Path,
     cli: &RunArgs,
@@ -552,8 +577,50 @@ pub fn run(
     media: MediaInput,
     agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let empty_flags = std::collections::BTreeSet::new();
+    run_with_profile_context(
+        model,
+        cli,
+        cli,
+        &empty_flags,
+        cfg,
+        None,
+        seed,
+        start,
+        media,
+        agent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_profile_context(
+    model: &Path,
+    cli: &RunArgs,
+    base_cli: &RunArgs,
+    set_flags: &std::collections::BTreeSet<&'static str>,
+    cfg: &config::Config,
+    config_dir: Option<&Path>,
+    seed: i64,
+    start: (Option<PathBuf>, Vec<Message>),
+    media: MediaInput,
+    agent: AgentConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut lines = Editor::new()?;
-    converse(&mut lines, model, cli, cfg, seed, start, media, agent)
+    let (loaded, elapsed) = load_announced(model, cli, cfg, seed)?;
+    converse_loaded_timed(
+        &mut lines,
+        loaded,
+        Some(elapsed),
+        cli,
+        base_cli,
+        set_flags,
+        cfg,
+        config_dir,
+        seed,
+        start,
+        media,
+        agent,
+    )
 }
 
 /// Returns the length to truncate `messages` to so the last `user` message
@@ -618,10 +685,35 @@ impl From<&style::RunSummary> for LastReply {
     }
 }
 
+/// Visible cell count of a statusline fragment after stripping ANSI CSI SGR
+/// sequences (`\x1b[...m`).
+fn visible_cells(text: &str) -> usize {
+    let mut cells = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for seq in chars.by_ref() {
+                if ('@'..='~').contains(&seq) {
+                    break;
+                }
+            }
+        } else {
+            cells += 1;
+        }
+    }
+    cells
+}
+
 /// The prompt's first line: the time, then the last reply's prompt and
 /// generation speeds and how full the context is, speculative decoding stats
 /// when active, and why it stopped when the model did not end it.
+#[cfg(test)]
 fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
+    prompt_header_for_width(clock, last, None)
+}
+
+fn prompt_header_for_width(clock: &str, last: Option<&LastReply>, cols: Option<usize>) -> String {
     let Some(last) = last else {
         return format!("[{clock}]");
     };
@@ -629,11 +721,12 @@ fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
         0 => last.context.to_string(),
         limit => format!("{}/{limit}", last.context),
     };
-    let mut line = format!(
-        "[{clock}] Prompt: {} | Gen: {} | Ctx: {context}",
+    let mut left = format!(
+        "[{clock}] Prompt: {} | Gen: {}",
         crate::human::rate(last.prompt_tps),
         crate::human::rate(last.gen_tps),
     );
+    let mut tail = String::new();
     if last.spec_rounds > 0 {
         let mean = (last.spec_rounds + last.spec_accepted) as f64 / last.spec_rounds as f64;
         let rate = if last.spec_drafted > 0 {
@@ -641,27 +734,51 @@ fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
         } else {
             0.0
         };
-        line.push_str(&format!(" | Spec: {mean:.2} tok/step ({rate:.1}%)"));
+        tail.push_str(&format!(" | Spec: {mean:.2} tok/step ({rate:.1}%)"));
     }
     if last.stop != "eos" {
-        line.push_str(&format!(" | Stopped: {}", last.stop));
+        tail.push_str(&format!(" | Stopped: {}", last.stop));
     }
-    line
+    let right = format!("Ctx: {context}");
+    if let Some(cols) = cols {
+        let left_full = format!("{left}{tail}");
+        let target = cols.saturating_sub(1);
+        let l_cells = visible_cells(&left_full);
+        let r_cells = visible_cells(&right);
+        if target >= l_cells + 2 + r_cells {
+            return format!(
+                "{left_full}{}{right}",
+                " ".repeat(target - l_cells - r_cells)
+            );
+        }
+    }
+    left.push_str(&format!(" | {right}{tail}"));
+    left
 }
 
+#[cfg(test)]
 fn render_prompt_header(clock: &str, last: Option<&LastReply>, colour: bool) -> String {
+    render_prompt_header_for_width(clock, last, colour, None)
+}
+
+fn render_prompt_header_for_width(
+    clock: &str,
+    last: Option<&LastReply>,
+    colour: bool,
+    cols: Option<usize>,
+) -> String {
     if !colour {
-        return prompt_header(clock, last);
+        return prompt_header_for_width(clock, last, cols);
     }
     let Some(last) = last else {
         return format!("\x1b[2m[{clock}]\x1b[0m");
     };
-    let mut line = format!(
+    let mut left = format!(
         "\x1b[2m[{clock}]\x1b[0m  prefill \x1b[1m{}\x1b[0m \x1b[2m·\x1b[0m gen \x1b[1m{}\x1b[0m",
         crate::human::rate(last.prompt_tps),
         crate::human::rate(last.gen_tps),
     );
-    if last.context_limit > 0 {
+    let right = if last.context_limit > 0 {
         let (bar, pct) = style::context_bar(last.context, last.context_limit, 10);
         let bar_colour = if pct > 90 {
             "\x1b[31m"
@@ -670,13 +787,14 @@ fn render_prompt_header(clock: &str, last: Option<&LastReply>, colour: bool) -> 
         } else {
             "\x1b[32m"
         };
-        line.push_str(&format!(
-            " \x1b[2m·\x1b[0m ctx {}/{} {bar_colour}[{bar} {pct}%]\x1b[0m",
+        format!(
+            "ctx {}/{} {bar_colour}[{bar} {pct}%]\x1b[0m",
             last.context, last.context_limit
-        ));
+        )
     } else {
-        line.push_str(&format!(" \x1b[2m·\x1b[0m ctx {}", last.context));
-    }
+        format!("ctx {}", last.context)
+    };
+    let mut tail = String::new();
     if last.spec_rounds > 0 {
         let mean = (last.spec_rounds + last.spec_accepted) as f64 / last.spec_rounds as f64;
         let rate = if last.spec_drafted > 0 {
@@ -684,17 +802,30 @@ fn render_prompt_header(clock: &str, last: Option<&LastReply>, colour: bool) -> 
         } else {
             0.0
         };
-        line.push_str(&format!(
+        tail.push_str(&format!(
             " \x1b[2m·\x1b[0m \x1b[36mspec {mean:.2} tok/step ({rate:.1}%)\x1b[0m"
         ));
     }
     if last.stop != "eos" {
-        line.push_str(&format!(
+        tail.push_str(&format!(
             " \x1b[2m·\x1b[0m \x1b[33mstopped: {}\x1b[0m",
             last.stop
         ));
     }
-    line
+    if let Some(cols) = cols {
+        let left_full = format!("{left}{tail}");
+        let target = cols.saturating_sub(1);
+        let l_cells = visible_cells(&left_full);
+        let r_cells = visible_cells(&right);
+        if target >= l_cells + 2 + r_cells {
+            return format!(
+                "{left_full}{}{right}",
+                " ".repeat(target - l_cells - r_cells)
+            );
+        }
+    }
+    left.push_str(&format!(" \x1b[2m·\x1b[0m {right}{tail}"));
+    left
 }
 
 /// The local time as `HH:MM:SS`.
@@ -725,7 +856,7 @@ fn utc_clock() -> String {
 }
 
 /// The conversation loop, reading from any [`Lines`].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn converse(
     lines: &mut dyn Lines,
     model: &Path,
@@ -736,13 +867,17 @@ pub fn converse(
     media: MediaInput,
     agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let empty_flags = std::collections::BTreeSet::new();
     let (loaded, elapsed) = load_announced(model, cli, cfg, seed)?;
     converse_loaded_timed(
         lines,
         loaded,
         Some(elapsed),
         cli,
+        cli,
+        &empty_flags,
         cfg,
+        None,
         seed,
         start,
         media,
@@ -762,7 +897,21 @@ fn converse_loaded(
     media: MediaInput,
     agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    converse_loaded_timed(lines, loaded, None, cli, cfg, seed, start, media, agent)
+    let empty_flags = std::collections::BTreeSet::new();
+    converse_loaded_timed(
+        lines,
+        loaded,
+        None,
+        cli,
+        cli,
+        &empty_flags,
+        cfg,
+        None,
+        seed,
+        start,
+        media,
+        agent,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,16 +919,37 @@ fn converse_loaded_timed(
     lines: &mut dyn Lines,
     loaded: Loaded,
     load_elapsed: Option<std::time::Duration>,
-    cli: &RunArgs,
-    cfg: &config::Config,
+    initial_cli: &RunArgs,
+    base_cli: &RunArgs,
+    set_flags: &std::collections::BTreeSet<&'static str>,
+    initial_cfg: &config::Config,
+    config_dir: Option<&Path>,
     seed: i64,
     start: (Option<PathBuf>, Vec<Message>),
     mut media: MediaInput,
     mut agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut active_cli = initial_cli.clone();
+    let mut active_cfg = config::Config {
+        min_p: initial_cfg.min_p,
+        models_dir: initial_cfg.models_dir.clone(),
+        backend: initial_cfg.backend.clone(),
+        remote: initial_cfg.remote.clone(),
+        default_model: initial_cfg.default_model.clone(),
+        temperature: initial_cfg.temperature,
+        top_k: initial_cfg.top_k,
+        top_p: initial_cfg.top_p,
+        repeat_penalty: initial_cfg.repeat_penalty,
+        max_context: initial_cfg.max_context,
+        steps: initial_cfg.steps,
+        seed: initial_cfg.seed,
+        auto_update: initial_cfg.auto_update,
+        min_release_age: initial_cfg.min_release_age.clone(),
+        models: initial_cfg.models.clone(),
+    };
     let mut loaded = Some(loaded);
     let (mut file, mut messages) = start;
-    add_system(&mut messages, cli.system.as_deref());
+    add_system(&mut messages, active_cli.system.as_deref());
     let current = |loaded: &Option<Loaded>| -> String {
         loaded.as_ref().map(|l| l.name.clone()).unwrap_or_default()
     };
@@ -824,9 +994,10 @@ fn converse_loaded_timed(
         }
         if show_header {
             let clock = local_clock();
+            let cols = keys::prompt_cols();
             style::styled_notice(
-                &render_prompt_header(&clock, last.as_ref(), true),
-                &render_prompt_header(&clock, last.as_ref(), false),
+                &render_prompt_header_for_width(&clock, last.as_ref(), true, cols),
+                &render_prompt_header_for_width(&clock, last.as_ref(), false, cols),
             );
             show_header = false;
         }
@@ -883,7 +1054,7 @@ fn converse_loaded_timed(
                     file = new_chat_path(&current(&loaded));
                     if let Some(loaded) = loaded.as_mut() {
                         loaded.turns.reset();
-                        if cli.profile {
+                        if active_cli.profile {
                             loaded.reset_profile();
                         }
                     }
@@ -927,7 +1098,7 @@ fn converse_loaded_timed(
                             style::notice("tools off; `/tools on` enables read, grep, find, ls");
                         }
                     }
-                    Some(raw) => match apply_tools_command(raw, cli, &mut agent) {
+                    Some(raw) => match apply_tools_command(raw, &active_cli, &mut agent) {
                         Ok(enabled) => {
                             if let Some(loaded) = loaded.as_mut() {
                                 loaded.turns.reset();
@@ -952,36 +1123,132 @@ fn converse_loaded_timed(
                     }
                 }
                 Command::Model(name) => {
-                    let dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
+                    let dir = paths::models_dir(
+                        active_cli.models_path.as_deref(),
+                        &active_cfg.models_dir,
+                    );
                     let lookup = paths::Lookup {
                         name,
                         dir,
-                        default_model: cfg.default_model.as_deref(),
+                        default_model: active_cfg.default_model.as_deref(),
                         allow_all: false,
-                        context: crate::fit::picker_context(cli.max_context),
+                        context: crate::fit::picker_context(active_cli.max_context),
                         exclude_drafters: true,
+                        allow_drafter: true,
+                        initial_drafter: None,
                     };
-                    let chosen = paths::resolve_models(&lookup, Some(&mut paths::Terminal));
+                    let chosen =
+                        paths::resolve_models_with_drafter(&lookup, Some(&mut paths::Terminal));
                     match chosen {
-                        Ok(paths) => {
-                            // Free the old weights first: two large models may
-                            // not fit at once.
-                            let previous = loaded.take().map(|l| l.path);
-                            match load_announced(&paths[0], cli, cfg, seed) {
-                                Ok((next, elapsed)) => {
-                                    style::styled_notice(
-                                        &render_banner(&next, &agent, Some(elapsed), true),
-                                        &render_banner(&next, &agent, Some(elapsed), false),
-                                    );
-                                    loaded = Some(next);
-                                    last = None;
-                                    show_header = true;
+                        Ok(picked) => {
+                            let next_path = &picked.paths[0];
+                            match crate::configure_single_run_target(
+                                next_path,
+                                None,
+                                picked.drafter,
+                                base_cli,
+                                set_flags,
+                                initial_cfg,
+                                config_dir,
+                            ) {
+                                Ok((next_cli, next_cfg)) => {
+                                    // Free the old weights first: two large models may
+                                    // not fit at once.
+                                    let previous = loaded.take().map(|l| {
+                                        (
+                                            l.path,
+                                            active_cli.clone(),
+                                            active_cfg_snapshot(&active_cfg),
+                                        )
+                                    });
+                                    match load_announced(next_path, &next_cli, &next_cfg, seed) {
+                                        Ok((next, elapsed)) => {
+                                            active_cli = next_cli;
+                                            active_cfg = next_cfg;
+                                            style::styled_notice(
+                                                &render_banner(&next, &agent, Some(elapsed), true),
+                                                &render_banner(&next, &agent, Some(elapsed), false),
+                                            );
+                                            loaded = Some(next);
+                                            last = None;
+                                            show_header = true;
+                                        }
+                                        Err(err) => {
+                                            style::warning(&format!("could not load it: {err}"));
+                                            if let Some((prev_path, prev_cli, prev_cfg)) = previous
+                                            {
+                                                let (prev_loaded, _) = load_announced(
+                                                    &prev_path, &prev_cli, &prev_cfg, seed,
+                                                )?;
+                                                active_cli = prev_cli;
+                                                active_cfg = prev_cfg;
+                                                loaded = Some(prev_loaded);
+                                            }
+                                        }
+                                    }
                                 }
-                                Err(err) => {
-                                    style::warning(&format!("could not load it: {err}"));
-                                    if let Some(previous) = previous {
-                                        let (prev_loaded, _) =
-                                            load_announced(&previous, cli, cfg, seed)?;
+                                Err(err) => style::warning(&err.to_string()),
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg == "no model chosen" {
+                                style::notice("kept current model");
+                            } else {
+                                style::warning(&msg);
+                            }
+                        }
+                    }
+                }
+                Command::Draft(name) => {
+                    let Some(current_path) = loaded.as_ref().map(|l| l.path.clone()) else {
+                        style::warning("no model loaded; /model to pick one");
+                        show_rule = true;
+                        continue;
+                    };
+                    let dir = paths::models_dir(
+                        active_cli.models_path.as_deref(),
+                        &active_cfg.models_dir,
+                    );
+                    let target_family = crate::catalog::describe(&current_path).family;
+                    let resolved = paths::resolve_drafter(
+                        name,
+                        dir.as_deref(),
+                        active_cli.draft_model.as_deref(),
+                        Some(&target_family),
+                    );
+                    match resolved {
+                        Ok(next_drafter) => {
+                            if next_drafter == active_cli.draft_model {
+                                if next_drafter.is_none() {
+                                    style::notice("no speculative drafter active");
+                                } else {
+                                    style::notice("drafter already active");
+                                }
+                            } else {
+                                let prev_cli = active_cli.clone();
+                                crate::apply_drafter_choice(&mut active_cli, Some(next_drafter));
+                                let _ = loaded.take();
+                                match load_announced(&current_path, &active_cli, &active_cfg, seed)
+                                {
+                                    Ok((next, elapsed)) => {
+                                        style::styled_notice(
+                                            &render_banner(&next, &agent, Some(elapsed), true),
+                                            &render_banner(&next, &agent, Some(elapsed), false),
+                                        );
+                                        loaded = Some(next);
+                                        last = None;
+                                        show_header = true;
+                                    }
+                                    Err(err) => {
+                                        style::warning(&format!("could not load drafter: {err}"));
+                                        active_cli = prev_cli;
+                                        let (prev_loaded, _) = load_announced(
+                                            &current_path,
+                                            &active_cli,
+                                            &active_cfg,
+                                            seed,
+                                        )?;
                                         loaded = Some(prev_loaded);
                                     }
                                 }
@@ -989,8 +1256,8 @@ fn converse_loaded_timed(
                         }
                         Err(err) => {
                             let msg = err.to_string();
-                            if msg == "no model chosen" {
-                                style::notice("kept current model");
+                            if msg == "no drafter chosen" {
+                                style::notice("kept current drafter");
                             } else {
                                 style::warning(&msg);
                             }
@@ -1035,11 +1302,11 @@ fn converse_loaded_timed(
             active,
             &mut messages,
             &media,
-            cli,
+            &active_cli,
             seed,
             &agent,
             // The prompt's first line shows the speeds and context instead.
-            stats_form(cli, Stats::Off),
+            stats_form(&active_cli, Stats::Off),
         ) {
             Ok(outcome) => {
                 last = Some(LastReply::from(&outcome.summary));
@@ -1050,7 +1317,7 @@ fn converse_loaded_timed(
                         .last()
                         .is_some_and(|m| m.role.eq_ignore_ascii_case("assistant"))
                 {
-                    if cli.profile {
+                    if active_cli.profile {
                         crate::print_profile(active.profile.as_deref(), outcome.summary.gen_tokens);
                         active.reset_profile();
                     }
@@ -1077,7 +1344,7 @@ fn converse_loaded_timed(
         }
         // A failed, cancelled or unanswered turn must not break alternation.
         active.turns.reset();
-        if cli.profile {
+        if active_cli.profile {
             active.reset_profile();
         }
         messages.truncate(checkpoint);
@@ -1088,6 +1355,26 @@ fn converse_loaded_timed(
         active.leak_for_process_exit();
     }
     Ok(())
+}
+
+fn active_cfg_snapshot(cfg: &config::Config) -> config::Config {
+    config::Config {
+        min_p: cfg.min_p,
+        models_dir: cfg.models_dir.clone(),
+        backend: cfg.backend.clone(),
+        remote: cfg.remote.clone(),
+        default_model: cfg.default_model.clone(),
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        repeat_penalty: cfg.repeat_penalty,
+        max_context: cfg.max_context,
+        steps: cfg.steps,
+        seed: cfg.seed,
+        auto_update: cfg.auto_update,
+        min_release_age: cfg.min_release_age.clone(),
+        models: cfg.models.clone(),
+    }
 }
 
 /// One prompt to each model in turn, same seed, then a table to compare them.
@@ -1207,6 +1494,7 @@ mod tests {
         assert!(!plain.contains('\x1b'));
         let commands = "\
 /model [name]       load a different model
+/draft [name]       attach or clear a speculative drafter (`off` to disable)
 /retry              retry the last agent response
 /system [text]      set the system message
 /tools [list]       built-in tools (`on`, `off`, or `read, grep, find, ls`)
@@ -1237,6 +1525,10 @@ mod tests {
         );
         assert_eq!(
             styled_lines[1],
+            "\x1b[1;33m/draft\x1b[0m \x1b[33m[name]\x1b[0m       attach or clear a speculative drafter (`off` to disable)"
+        );
+        assert_eq!(
+            styled_lines[2],
             "\x1b[1;33m/retry\x1b[0m              retry the last agent response"
         );
     }
@@ -1256,6 +1548,15 @@ mod tests {
         assert_eq!(
             parse_command("/model granite"),
             Some(Command::Model(Some("granite")))
+        );
+        assert_eq!(parse_command("/draft"), Some(Command::Draft(None)));
+        assert_eq!(
+            parse_command("/draft off"),
+            Some(Command::Draft(Some("off")))
+        );
+        assert_eq!(
+            parse_command("/draft DFlash2"),
+            Some(Command::Draft(Some("DFlash2")))
         );
         assert_eq!(parse_command("/save"), Some(Command::Save(None)));
         assert_eq!(
@@ -1447,10 +1748,19 @@ mod tests {
 
         loaded.residency =
             Some("moe 1 gpu / 23 cpu (12.28GiB pinned) · vram 2.98GiB · 278.3MiB free".into());
+        loaded.draft_model = Some(PathBuf::from("/models/Inkling-2-Mini-DFlash2.nq4-32.mcf"));
         let plain_res = render_banner(&loaded, &agent, None, false);
         assert!(plain_res.contains("moe 1 gpu / 23 cpu"), "{plain_res}");
+        assert!(
+            plain_res.contains("draft Inkling-2-Mini-DFlash2.nq4-32"),
+            "{plain_res}"
+        );
         let styled_res = render_banner(&loaded, &agent, None, true);
         assert!(styled_res.contains("│  moe 1 gpu / 23 cpu"), "{styled_res}");
+        assert!(
+            styled_res.contains("\x1b[33mdraft Inkling-2-Mini-DFlash2.nq4-32\x1b[0m"),
+            "{styled_res}"
+        );
 
         let mut last = LastReply {
             prompt_tps: 100.0,
@@ -1464,6 +1774,29 @@ mod tests {
         };
         let ok = render_prompt_header("10:00:00", Some(&last), true);
         assert!(ok.contains("\x1b[32m[█████░░░░░ 50%]"), "{ok}");
+
+        // Wide terminals right-align the context bar flush with keys::rule_line(cols, ...).
+        for cols in [80usize, 120, 191] {
+            let wide_styled =
+                render_prompt_header_for_width("01:22:17", Some(&last), true, Some(cols));
+            let wide_plain =
+                render_prompt_header_for_width("01:22:17", Some(&last), false, Some(cols));
+            let rule_width = visible_cells(&keys::rule_line(cols, 0, true));
+            assert_eq!(
+                visible_cells(&wide_styled),
+                rule_width,
+                "cols={cols}: {wide_styled}"
+            );
+            assert_eq!(
+                visible_cells(&wide_plain),
+                rule_width,
+                "cols={cols}: {wide_plain}"
+            );
+            assert!(wide_plain.ends_with("Ctx: 500/1000"), "{wide_plain}");
+        }
+        // Narrow terminals fall back cleanly without wrapping past single-separator join.
+        let narrow = render_prompt_header_for_width("01:22:17", Some(&last), false, Some(50));
+        assert!(narrow.contains(" | Ctx: 500/1000"), "{narrow}");
 
         last.context = 800;
         let warn = render_prompt_header("10:00:00", Some(&last), true);

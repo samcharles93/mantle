@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 
 use crate::catalog::{self, Choice, Menu, ModelInfo};
-use crate::picker::{PickOutcome, PickRequest};
+use crate::picker::{DrafterChoice, PickOutcome, PickRequest};
 
 /// `MANTLE_MODELS_DIR`: the default model directory.
 pub const MODELS_DIR_ENV: &str = "MANTLE_MODELS_DIR";
@@ -90,6 +90,17 @@ pub struct Lookup<'a> {
     pub context: usize,
     /// Hide drafter models by default in interactive pickers.
     pub exclude_drafters: bool,
+    /// Offer `Ctrl-O` in the interactive picker to attach a speculative drafter.
+    pub allow_drafter: bool,
+    /// Pre-configured drafter path highlighted when opening `Ctrl-O`.
+    pub initial_drafter: Option<&'a Path>,
+}
+
+/// Resolved target model paths plus any drafter attached inside the interactive picker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedModels {
+    pub paths: Vec<PathBuf>,
+    pub drafter: DrafterChoice,
 }
 
 fn menu_pick_catalog<C: Chooser + ?Sized>(
@@ -130,12 +141,16 @@ fn menu_pick_catalog<C: Chooser + ?Sized>(
         title: &variants[0].family,
         base_dir: req.base_dir,
         models: variants,
+        drafters: req.drafters,
         default_model: req.default_model,
         allow_all: req.allow_all,
         context: req.context,
         available_memory: req.available_memory,
         hide_drafters: false,
         start_in_variants: true,
+        allow_drafter: req.allow_drafter,
+        initial_drafter: req.initial_drafter,
+        drafter_only: false,
     };
     chooser.pick_variants(&variant_req)
 }
@@ -176,10 +191,51 @@ pub trait Chooser {
     fn pick_variants(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
         menu_pick_variants(self, req)
     }
+
+    fn pick_catalog_with_drafter(
+        &mut self,
+        req: &PickRequest<'_>,
+    ) -> Result<ResolvedModels, String> {
+        Ok(ResolvedModels {
+            paths: self.pick_catalog(req)?,
+            drafter: None,
+        })
+    }
+
+    fn pick_variants_with_drafter(
+        &mut self,
+        req: &PickRequest<'_>,
+    ) -> Result<ResolvedModels, String> {
+        Ok(ResolvedModels {
+            paths: self.pick_variants(req)?,
+            drafter: None,
+        })
+    }
 }
 
 /// Asks on the terminal: inline TUI picker when supported, else menu on stderr.
 pub struct Terminal;
+
+impl Terminal {
+    fn run_with_fallback(
+        &mut self,
+        req: &PickRequest<'_>,
+        fallback: fn(&mut Self, &PickRequest<'_>) -> Result<Vec<PathBuf>, String>,
+    ) -> Result<ResolvedModels, String> {
+        match crate::picker::run_picker(req) {
+            PickOutcome::One { path, drafter } => Ok(ResolvedModels {
+                paths: vec![path],
+                drafter,
+            }),
+            PickOutcome::All { paths, drafter } => Ok(ResolvedModels { paths, drafter }),
+            PickOutcome::NoDrafter | PickOutcome::Cancelled => Err("no model chosen".to_string()),
+            PickOutcome::Fallback => Ok(ResolvedModels {
+                paths: fallback(self, req)?,
+                drafter: None,
+            }),
+        }
+    }
+}
 
 impl Chooser for Terminal {
     fn choose(&mut self, menu: &Menu<'_>) -> Result<Choice, String> {
@@ -187,21 +243,25 @@ impl Chooser for Terminal {
     }
 
     fn pick_catalog(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
-        match crate::picker::run_picker(req) {
-            PickOutcome::One(path) => Ok(vec![path]),
-            PickOutcome::All(paths) => Ok(paths),
-            PickOutcome::Cancelled => Err("no model chosen".to_string()),
-            PickOutcome::Fallback => menu_pick_catalog(self, req),
-        }
+        Ok(self.pick_catalog_with_drafter(req)?.paths)
     }
 
     fn pick_variants(&mut self, req: &PickRequest<'_>) -> Result<Vec<PathBuf>, String> {
-        match crate::picker::run_picker(req) {
-            PickOutcome::One(path) => Ok(vec![path]),
-            PickOutcome::All(paths) => Ok(paths),
-            PickOutcome::Cancelled => Err("no model chosen".to_string()),
-            PickOutcome::Fallback => menu_pick_variants(self, req),
-        }
+        Ok(self.pick_variants_with_drafter(req)?.paths)
+    }
+
+    fn pick_catalog_with_drafter(
+        &mut self,
+        req: &PickRequest<'_>,
+    ) -> Result<ResolvedModels, String> {
+        self.run_with_fallback(req, menu_pick_catalog)
+    }
+
+    fn pick_variants_with_drafter(
+        &mut self,
+        req: &PickRequest<'_>,
+    ) -> Result<ResolvedModels, String> {
+        self.run_with_fallback(req, menu_pick_variants)
     }
 }
 
@@ -235,7 +295,20 @@ pub fn resolve_model_arg(
         allow_all: false,
         context: 0,
         exclude_drafters: false,
+        allow_drafter: false,
+        initial_drafter: None,
     })
+}
+
+fn file_stem_without_mcf(path: &Path) -> Option<String> {
+    let raw = path.file_name()?.to_string_lossy();
+    if let Some((primary, _, _)) = mcf::parse_split_shard_name(&raw) {
+        return Some(primary.to_string());
+    }
+    match raw.len().checked_sub(4) {
+        Some(cut) if raw[cut..].eq_ignore_ascii_case(".mcf") => Some(raw[..cut].to_string()),
+        _ => Some(raw.into_owned()),
+    }
 }
 
 /// Resolves a model argument to one or more files. Several come back only
@@ -244,13 +317,25 @@ pub fn resolve_models(
     lookup: &Lookup<'_>,
     chooser: Option<&mut dyn Chooser>,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    Ok(resolve_models_with_drafter(lookup, chooser)?.paths)
+}
+
+/// Like [`resolve_models`], returning any speculative drafter attached inside
+/// the interactive picker alongside the chosen target paths.
+pub fn resolve_models_with_drafter(
+    lookup: &Lookup<'_>,
+    chooser: Option<&mut dyn Chooser>,
+) -> Result<ResolvedModels, Box<dyn std::error::Error>> {
     let name = lookup.name.map(str::trim).filter(|name| !name.is_empty());
     let Some(name) = name else {
         return resolve_unnamed(lookup, chooser);
     };
     let direct = clean(expand_home(name, home_dir().as_deref()));
     if direct.is_file() {
-        return Ok(vec![direct]);
+        return Ok(ResolvedModels {
+            paths: vec![direct],
+            drafter: None,
+        });
     }
     if direct.is_dir() {
         return Err(Usage(format!("{name} is a directory, not an .mcf file")).into());
@@ -273,22 +358,48 @@ pub fn resolve_models(
     let exact = files.iter().zip(&names).find(|(path, stem)| {
         stem.eq_ignore_ascii_case(name)
             || file_name(path).is_some_and(|file| file.eq_ignore_ascii_case(name))
+            || file_stem_without_mcf(path).is_some_and(|fstem| fstem.eq_ignore_ascii_case(name))
     });
     if let Some((path, _)) = exact {
-        return Ok(vec![path.clone()]);
+        return Ok(ResolvedModels {
+            paths: vec![path.clone()],
+            drafter: None,
+        });
     }
     let wanted = name.to_lowercase();
     let mut matches: Vec<&PathBuf> = files
         .iter()
         .zip(&names)
-        .filter(|(_, stem)| stem.to_lowercase().starts_with(&wanted))
+        .filter(|(path, stem)| {
+            (!lookup.exclude_drafters || !catalog::is_drafter_file(path))
+                && (stem.to_lowercase().starts_with(&wanted)
+                    || file_stem_without_mcf(path)
+                        .is_some_and(|fstem| fstem.to_lowercase().starts_with(&wanted)))
+        })
         .map(|(path, _)| path)
         .collect();
     if matches.is_empty() {
         matches = files
             .iter()
             .zip(&names)
-            .filter(|(_, stem)| stem.to_lowercase().contains(&wanted))
+            .filter(|(path, stem)| {
+                (!lookup.exclude_drafters || !catalog::is_drafter_file(path))
+                    && (stem.to_lowercase().contains(&wanted)
+                        || file_stem_without_mcf(path)
+                            .is_some_and(|fstem| fstem.to_lowercase().contains(&wanted)))
+            })
+            .map(|(path, _)| path)
+            .collect();
+    }
+    if matches.is_empty() && lookup.exclude_drafters {
+        matches = files
+            .iter()
+            .zip(&names)
+            .filter(|(path, stem)| {
+                stem.to_lowercase().contains(&wanted)
+                    || file_stem_without_mcf(path)
+                        .is_some_and(|fstem| fstem.to_lowercase().contains(&wanted))
+            })
             .map(|(path, _)| path)
             .collect();
     }
@@ -298,12 +409,192 @@ pub fn resolve_models(
             dir.display()
         ))
         .into()),
-        1 => Ok(vec![matches[0].clone()]),
+        1 => Ok(ResolvedModels {
+            paths: vec![matches[0].clone()],
+            drafter: None,
+        }),
         _ => {
             let mut variants: Vec<ModelInfo> =
                 matches.iter().map(|path| catalog::describe(path)).collect();
             variants.sort_by_cached_key(|v| v.name.to_lowercase());
-            pick_variant(&variants, lookup, chooser, name)
+            let drafters: Vec<ModelInfo> = if lookup.allow_drafter {
+                files
+                    .iter()
+                    .filter(|p| catalog::is_drafter_file(p))
+                    .map(|p| catalog::describe(p))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            pick_variant(&variants, &drafters, lookup, chooser, name)
+        }
+    }
+}
+
+/// Resolves a speculative drafter for `/draft [name|off]`.
+/// Returns `Ok(None)` when `name` is `off`/`none`/`clear` or the user picks
+/// `"none"` in the interactive drafter picker.
+pub fn resolve_drafter(
+    name: Option<&str>,
+    dir: Option<&Path>,
+    initial_drafter: Option<&Path>,
+    target_family: Option<&str>,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let trimmed = name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed {
+        if matches!(raw.to_ascii_lowercase().as_str(), "off" | "none" | "clear") {
+            return Ok(None);
+        }
+        let direct = clean(expand_home(raw, home_dir().as_deref()));
+        if direct.is_file() {
+            return Ok(Some(direct));
+        }
+        if direct.is_dir() {
+            return Err(Usage(format!("{raw} is a directory, not an .mcf file")).into());
+        }
+        if raw.contains(std::path::is_separator) || direct.is_absolute() {
+            return Err(Usage(format!("no drafter file at {raw}")).into());
+        }
+        let Some(dir) = dir else {
+            return Err(Usage(format!(
+                "no drafter file named {raw}, and no models directory is set"
+            ))
+            .into());
+        };
+        let files: Vec<PathBuf> = discover_mcf_models(dir)
+            .map_err(Usage)?
+            .into_iter()
+            .filter(|p| catalog::is_drafter_file(p))
+            .collect();
+        let names: Vec<String> = files.iter().map(|p| catalog::model_name(p)).collect();
+        if let Some((found, _)) = files.iter().zip(&names).find(|(path, stem)| {
+            stem.eq_ignore_ascii_case(raw)
+                || path
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(raw))
+                || file_stem_without_mcf(path).is_some_and(|fs| fs.eq_ignore_ascii_case(raw))
+        }) {
+            return Ok(Some(found.clone()));
+        }
+        let wanted = raw.to_lowercase();
+        let mut matches: Vec<&PathBuf> = files
+            .iter()
+            .zip(&names)
+            .filter(|(path, stem)| {
+                stem.to_lowercase().starts_with(&wanted)
+                    || file_stem_without_mcf(path)
+                        .is_some_and(|fs| fs.to_lowercase().starts_with(&wanted))
+            })
+            .map(|(p, _)| p)
+            .collect();
+        if matches.is_empty() {
+            matches = files
+                .iter()
+                .zip(&names)
+                .filter(|(path, stem)| {
+                    stem.to_lowercase().contains(&wanted)
+                        || file_stem_without_mcf(path)
+                            .is_some_and(|fs| fs.to_lowercase().contains(&wanted))
+                })
+                .map(|(p, _)| p)
+                .collect();
+        }
+        return match matches.len() {
+            0 => Err(Usage(format!(
+                "no drafter matches {raw} in {}; `mantle ls` lists discovered models",
+                dir.display()
+            ))
+            .into()),
+            1 => Ok(Some(matches[0].clone())),
+            _ if !interactive() => {
+                let labels: Vec<String> = matches.iter().map(|p| catalog::model_name(p)).collect();
+                Err(Usage(format!(
+                    "{raw} matches {} drafters; name one of: {}",
+                    matches.len(),
+                    labels.join(", ")
+                ))
+                .into())
+            }
+            _ => {
+                let infos: Vec<ModelInfo> = matches.iter().map(|p| catalog::describe(p)).collect();
+                pick_drafter_interactive(&infos, Some(dir), initial_drafter, target_family)
+            }
+        };
+    }
+
+    if !interactive() {
+        return Err(Usage("pass a drafter name or `off`: /draft <name|off>".to_string()).into());
+    }
+    let Some(dir) = dir else {
+        return Err(Usage(format!(
+            "no models directory is set; pass a .mcf path or set models_dir in {}",
+            config_hint()
+        ))
+        .into());
+    };
+    let infos: Vec<ModelInfo> = discover_mcf_models(dir)
+        .map_err(Usage)?
+        .iter()
+        .map(|p| catalog::describe(p))
+        .filter(|m| m.is_drafter)
+        .collect();
+    if infos.is_empty() {
+        return Err(Usage(format!("no drafter .mcf models found in {}", dir.display())).into());
+    }
+    pick_drafter_interactive(&infos, Some(dir), initial_drafter, target_family)
+}
+
+fn pick_drafter_interactive(
+    drafters: &[ModelInfo],
+    base_dir: Option<&Path>,
+    initial_drafter: Option<&Path>,
+    target_family: Option<&str>,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let title = target_family.unwrap_or("drafter");
+    let req = PickRequest {
+        title,
+        base_dir,
+        models: drafters,
+        drafters,
+        default_model: None,
+        allow_all: false,
+        context: 0,
+        available_memory: catalog::available_memory(),
+        hide_drafters: false,
+        start_in_variants: false,
+        allow_drafter: false,
+        initial_drafter,
+        drafter_only: true,
+    };
+    match crate::picker::run_picker(&req) {
+        PickOutcome::One { path, .. } => Ok(Some(path)),
+        PickOutcome::NoDrafter => Ok(None),
+        PickOutcome::All { mut paths, .. } => Ok(paths.drain(..).next()),
+        PickOutcome::Cancelled => Err(Usage("no drafter chosen".to_string()).into()),
+        PickOutcome::Fallback => {
+            let mut rows = vec!["none (disable speculative drafter)".to_string()];
+            rows.extend(catalog::variant_rows(drafters, 0, req.available_memory));
+            let mut names = vec!["none".to_string()];
+            names.extend(drafters.iter().map(|d| d.name.clone()));
+            let default = initial_drafter
+                .and_then(|cur| drafters.iter().position(|d| d.path == cur).map(|i| i + 1))
+                .or(Some(0));
+            let menu_title = format!("Drafters for {title}:");
+            let menu = Menu {
+                title: &menu_title,
+                rows: &rows,
+                names: &names,
+                default,
+                allow_all: false,
+            };
+            match menu
+                .choose(&mut std::io::stdin().lock(), &mut std::io::stderr())
+                .map_err(Usage)?
+            {
+                Choice::One(0) => Ok(None),
+                Choice::One(idx) => Ok(Some(drafters[idx - 1].path.clone())),
+                Choice::All => unreachable!("drafter menu does not offer all"),
+            }
         }
     }
 }
@@ -318,10 +609,11 @@ fn config_hint() -> String {
 /// Picks among several variants, or fails listing them when nobody can choose.
 fn pick_variant(
     variants: &[ModelInfo],
+    drafters: &[ModelInfo],
     lookup: &Lookup<'_>,
     chooser: Option<&mut dyn Chooser>,
     asked: &str,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<ResolvedModels, Box<dyn std::error::Error>> {
     let Some(chooser) = chooser else {
         let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
         return Err(Usage(format!(
@@ -335,28 +627,34 @@ fn pick_variant(
         title: asked,
         base_dir: lookup.dir.as_deref(),
         models: variants,
+        drafters,
         default_model: lookup.default_model,
         allow_all: lookup.allow_all,
         context: lookup.context,
         available_memory: catalog::available_memory(),
         hide_drafters: lookup.exclude_drafters,
         start_in_variants: true,
+        allow_drafter: lookup.allow_drafter,
+        initial_drafter: lookup.initial_drafter,
+        drafter_only: false,
     };
-    chooser.pick_variants(&req).map_err(|e| Usage(e).into())
+    chooser
+        .pick_variants_with_drafter(&req)
+        .map_err(|e| Usage(e).into())
 }
 
 /// No model argument: the family menu on a terminal, else `default_model`.
 fn resolve_unnamed(
     lookup: &Lookup<'_>,
     chooser: Option<&mut dyn Chooser>,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+) -> Result<ResolvedModels, Box<dyn std::error::Error>> {
     let Some(chooser) = chooser else {
         if let Some(default) = lookup.default_model.filter(|d| !d.trim().is_empty()) {
             let named = Lookup {
                 name: Some(default),
                 ..lookup.clone()
             };
-            return resolve_models(&named, None);
+            return resolve_models_with_drafter(&named, None);
         }
         return Err(Usage(
             "no model given; name one (`mantle ls` lists them) or set default_model in the config file"
@@ -381,14 +679,20 @@ fn resolve_unnamed(
         title: &title,
         base_dir: Some(dir.as_path()),
         models: &infos,
+        drafters: &[],
         default_model: lookup.default_model,
         allow_all: lookup.allow_all,
         context: lookup.context,
         available_memory: catalog::available_memory(),
         hide_drafters: lookup.exclude_drafters,
         start_in_variants: false,
+        allow_drafter: lookup.allow_drafter,
+        initial_drafter: lookup.initial_drafter,
+        drafter_only: false,
     };
-    chooser.pick_catalog(&req).map_err(|e| Usage(e).into())
+    chooser
+        .pick_catalog_with_drafter(&req)
+        .map_err(|e| Usage(e).into())
 }
 
 /// Maximum directory depth below `models_dir` scanned for `.mcf` files
@@ -606,6 +910,8 @@ mod tests {
             allow_all: true,
             context: 0,
             exclude_drafters: false,
+            allow_drafter: false,
+            initial_drafter: None,
         }
     }
 
@@ -621,6 +927,14 @@ mod tests {
         assert_eq!(one("granite-3b.k4.mcf"), ["granite-3b.k4"], "the file name");
         assert_eq!(one("qwen3"), ["Qwen3-0.6B.k4"], "a unique prefix, any case");
         assert_eq!(one("0.6B"), ["Qwen3-0.6B.k4"], "a unique substring");
+        assert_eq!(
+            resolve_drafter(Some("off"), Some(&dir), None, None).expect("off"),
+            None
+        );
+        assert_eq!(
+            resolve_drafter(Some("none"), Some(&dir), None, None).expect("none"),
+            None
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

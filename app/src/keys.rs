@@ -71,13 +71,19 @@ pub fn seed_for_test(queued: Vec<String>, draft: &str) {
     editor.draft = draft.to_string();
 }
 
+/// Returns the terminal column count used by the prompt divider rule when the
+/// interactive chat bar is active on a terminal.
+pub fn prompt_cols() -> Option<usize> {
+    if !BAR.load(Ordering::SeqCst) {
+        return None;
+    }
+    bar_cols()
+}
+
 /// Prints the prompt divider rule matching the streaming input bar when the
 /// interactive chat bar is active on a terminal.
 pub fn print_prompt_rule() {
-    if !BAR.load(Ordering::SeqCst) {
-        return;
-    }
-    let Some(cols) = bar_cols() else {
+    let Some(cols) = prompt_cols() else {
         return;
     };
     let styled = rule_line(cols, 0, true);

@@ -539,6 +539,21 @@ impl Config {
             .map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Looks up a profile under `models:` for a resolved `.mcf` file path,
+    /// matching either its container-derived catalog name or its filename stem
+    /// (stripping `.mcf` and any split-shard suffix).
+    pub fn find_model_profile_for_path(&self, path: &Path) -> Option<(&str, &ModelProfile)> {
+        if let Some(found) = self.find_model_profile(&crate::catalog::model_name(path)) {
+            return Some(found);
+        }
+        let file_name = path.file_name()?.to_str()?;
+        let stem = match mcf::parse_split_shard_name(file_name) {
+            Some((primary, _, _)) => primary,
+            None => strip_mcf_ext(file_name),
+        };
+        self.find_model_profile(stem)
+    }
+
     /// Global sampling overrides parsed from the top-level `config.yaml` keys.
     pub(crate) fn global_sampler_overrides(&self) -> SamplerOverrides {
         SamplerOverrides {
@@ -1133,6 +1148,39 @@ pub fn run(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Collects the CLI/env argument identifiers explicitly provided on `matches`
+/// that take precedence over per-model `models:` profile values.
+pub fn profile_set_flags(matches: &ArgMatches) -> std::collections::BTreeSet<&'static str> {
+    const PROFILE_IDS: &[&str] = &[
+        "backend",
+        "cache_type",
+        "max_context",
+        "loops",
+        "draft_verify_rollback",
+        "draft_tokens",
+        "draft_confidence",
+        "draft_model",
+        "mtp",
+        "mtp_steps",
+        "lookup",
+        "lookup_index",
+        "specache",
+        "specache_k",
+        "specache_cache",
+        "specache_bits",
+        "temperature",
+        "top_k",
+        "top_p",
+        "repeat_penalty",
+        "seed",
+    ];
+    PROFILE_IDS
+        .iter()
+        .copied()
+        .filter(|id| was_set(matches, id))
+        .collect()
+}
+
 /// True when the argument came from the command line or its environment
 /// variable, not its default.
 pub fn was_set(matches: &ArgMatches, id: &str) -> bool {
@@ -1517,5 +1565,47 @@ models:
         assert!(cfg.find_model_profile("qwen4-35b-a3b.nq4-32.mcf").is_some());
         assert!(cfg.find_model_profile("QWEN4-35B-A3B.NQ4-32").is_some());
         assert!(cfg.find_model_profile("other").is_none());
+
+        // Mixed-quant containers whose catalog::model_name differs from their
+        // filename stem still match a profile keyed by filename stem.
+        let dir = std::env::temp_dir().join(format!("mantle-cfg-stem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mcf_path = dir.join("Inkling-2-Mini.nq4-32-q8-gptq.mcf");
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&mcf_path).expect("create")).expect("writer");
+        let model_info = mcf::encode_model_info(&mcf::ModelInfo {
+            model_name: "Inkling-2-Mini".to_string(),
+            ..mcf::ModelInfo::default()
+        })
+        .expect("model info");
+        writer
+            .write_section(mcf::SectionType::MODEL_INFO, 1, &model_info)
+            .expect("write model info");
+        let quant_info = mcf::encode_quant_info_section(&[mcf::QuantRecord {
+            tensor_index: 0,
+            method: mcf::DType::K4.0 as u8,
+            domain: 0,
+            block_size: mcf::QUANT_BLOCK_SIZE as u16,
+            super_size: mcf::QUANT_SUPER_SIZE as u16,
+            min_clip: 0.0,
+            max_clip: 0.0,
+        }])
+        .expect("quant info");
+        writer
+            .write_section(mcf::SectionType::QUANT_INFO, 1, &quant_info)
+            .expect("write quant info");
+        writer.finalise().expect("finalise");
+
+        cfg.models.insert(
+            "Inkling-2-Mini.nq4-32-q8-gptq".into(),
+            ModelProfile {
+                draft_model: Some("Inkling-2-Mini-DFlash2.nq4-32.mcf".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::catalog::model_name(&mcf_path), "Inkling-2-Mini.k4");
+        assert!(cfg.find_model_profile_for_path(&mcf_path).is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

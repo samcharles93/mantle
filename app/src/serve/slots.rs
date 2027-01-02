@@ -2914,6 +2914,8 @@ pub(crate) fn resolve_startup_path(
         allow_all: false,
         context: 0,
         exclude_drafters: false,
+        allow_drafter: false,
+        initial_drafter: None,
     };
     let mut paths = crate::paths::resolve_models(&lookup, None)?;
     Ok(paths.remove(0))
@@ -3806,6 +3808,7 @@ pub(crate) mod tests {
             name: "tiny".to_string(),
             backend: "cpu",
             stop_tokens: stop,
+            draft_model: None,
             specache: None,
             residency: None,
             d1: None,

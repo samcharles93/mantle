@@ -1614,6 +1614,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         }
     }
 
+    let set_flags = config::profile_set_flags(matches);
     let resolved = resolve_run_models(
         &cli,
         &cfg,
@@ -1621,7 +1622,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         &names,
         matches!(mode, Mode::Once(_)),
     )?;
-    let models = configure_run_targets(resolved, &cli, matches, &cfg, config_dir.as_deref())?;
+    let models = configure_run_targets(resolved, &cli, &set_flags, &cfg, config_dir.as_deref())?;
     let media = load_media(&cli)?;
     if cli.no_template && !media.is_empty() {
         return Err(paths::Usage(
@@ -1652,7 +1653,18 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 (false, Some(path)) => (None, load_messages_json(path)?),
                 (false, None) => (None, Vec::new()),
             };
-            chat::run(model, model_cli, model_cfg, seed, start, media, agent_cfg)
+            chat::run_with_profile_context(
+                model,
+                model_cli,
+                &cli,
+                &set_flags,
+                model_cfg,
+                config_dir.as_deref(),
+                seed,
+                start,
+                media,
+                agent_cfg,
+            )
         }
         Mode::Once(prompt) if models.len() > 1 => {
             if agent_cfg.enabled() {
@@ -1672,55 +1684,92 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     }
 }
 
-type ResolvedModelSpec = (PathBuf, Option<String>);
+type ResolvedModelSpec = (PathBuf, Option<String>, picker::DrafterChoice);
 type ResolvedRunTarget = (PathBuf, RunArgs, config::Config);
+
+pub(crate) fn apply_drafter_choice(cli: &mut RunArgs, choice: picker::DrafterChoice) {
+    match choice {
+        Some(Some(draft_path)) => {
+            cli.draft_model = Some(draft_path);
+            cli.mtp = false;
+            cli.mtp_steps = None;
+            cli.lookup = 0;
+            cli.lookup_index = None;
+        }
+        Some(None) => {
+            cli.draft_model = None;
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn configure_single_run_target(
+    path: &Path,
+    profile_key: Option<&str>,
+    drafter_choice: picker::DrafterChoice,
+    base_cli: &RunArgs,
+    set_flags: &std::collections::BTreeSet<&'static str>,
+    cfg: &config::Config,
+    config_dir: Option<&Path>,
+) -> Result<(RunArgs, config::Config), Box<dyn std::error::Error>> {
+    let models_dir = paths::models_dir(base_cli.models_path.as_deref(), &cfg.models_dir);
+    let mut model_cli = base_cli.clone();
+    let mut model_cfg = config::Config {
+        min_p: cfg.min_p,
+        models_dir: cfg.models_dir.clone(),
+        backend: cfg.backend.clone(),
+        remote: cfg.remote.clone(),
+        default_model: cfg.default_model.clone(),
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        repeat_penalty: cfg.repeat_penalty,
+        max_context: cfg.max_context,
+        steps: cfg.steps,
+        seed: cfg.seed,
+        auto_update: cfg.auto_update,
+        min_release_age: cfg.min_release_age.clone(),
+        models: cfg.models.clone(),
+    };
+    let matched = profile_key
+        .and_then(|key| cfg.find_model_profile(key))
+        .or_else(|| cfg.find_model_profile_for_path(path));
+    if let Some((prof_name, profile)) = matched {
+        profile.validate(prof_name).map_err(paths::Usage)?;
+        config::apply_model_profile_to_run(
+            &mut model_cli,
+            profile,
+            models_dir.as_deref(),
+            config_dir,
+            |id| set_flags.contains(id),
+        )
+        .map_err(paths::Usage)?;
+        if profile.min_p.is_some() {
+            model_cfg.min_p = profile.min_p;
+        }
+    }
+    apply_drafter_choice(&mut model_cli, drafter_choice);
+    Ok((model_cli, model_cfg))
+}
 
 fn configure_run_targets(
     resolved: Vec<ResolvedModelSpec>,
     cli: &RunArgs,
-    matches: &ArgMatches,
+    set_flags: &std::collections::BTreeSet<&'static str>,
     cfg: &config::Config,
     config_dir: Option<&Path>,
 ) -> Result<Vec<ResolvedRunTarget>, Box<dyn std::error::Error>> {
-    let models_dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
     let mut out = Vec::with_capacity(resolved.len());
-    for (path, profile_key) in resolved {
-        let mut model_cli = cli.clone();
-        let mut model_cfg = config::Config {
-            min_p: cfg.min_p,
-            models_dir: cfg.models_dir.clone(),
-            backend: cfg.backend.clone(),
-            remote: cfg.remote.clone(),
-            default_model: cfg.default_model.clone(),
-            temperature: cfg.temperature,
-            top_k: cfg.top_k,
-            top_p: cfg.top_p,
-            repeat_penalty: cfg.repeat_penalty,
-            max_context: cfg.max_context,
-            steps: cfg.steps,
-            seed: cfg.seed,
-            auto_update: cfg.auto_update,
-            min_release_age: cfg.min_release_age.clone(),
-            models: Default::default(),
-        };
-        let matched = profile_key
-            .as_deref()
-            .and_then(|key| cfg.find_model_profile(key))
-            .or_else(|| cfg.find_model_profile(&catalog::model_name(&path)));
-        if let Some((prof_name, profile)) = matched {
-            profile.validate(prof_name).map_err(paths::Usage)?;
-            config::apply_model_profile_to_run(
-                &mut model_cli,
-                profile,
-                models_dir.as_deref(),
-                config_dir,
-                |id| config::was_set(matches, id),
-            )
-            .map_err(paths::Usage)?;
-            if profile.min_p.is_some() {
-                model_cfg.min_p = profile.min_p;
-            }
-        }
+    for (path, profile_key, drafter_choice) in resolved {
+        let (model_cli, model_cfg) = configure_single_run_target(
+            &path,
+            profile_key.as_deref(),
+            drafter_choice,
+            cli,
+            set_flags,
+            cfg,
+            config_dir,
+        )?;
         out.push((path, model_cli, model_cfg));
     }
     Ok(out)
@@ -1744,6 +1793,8 @@ fn resolve_run_models(
         allow_all,
         context: crate::fit::picker_context(cli.max_context),
         exclude_drafters: true,
+        allow_drafter: true,
+        initial_drafter: cli.draft_model.as_deref(),
     };
     if names.is_empty() {
         if let Some(default_name) = cfg.default_model.as_deref()
@@ -1752,13 +1803,15 @@ fn resolve_run_models(
         {
             let resolved = config::resolve_profile_path(target, dir.as_deref(), config_dir, true);
             if resolved.is_file() {
-                return Ok(vec![(resolved, Some(key.to_string()))]);
+                return Ok(vec![(resolved, Some(key.to_string()), None)]);
             }
         }
         let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
-        return Ok(paths::resolve_models(&lookup, chooser)?
+        let picked = paths::resolve_models_with_drafter(&lookup, chooser)?;
+        return Ok(picked
+            .paths
             .into_iter()
-            .map(|p| (p, None))
+            .map(|p| (p, None, picked.drafter.clone()))
             .collect());
     }
     let mut models = Vec::new();
@@ -1768,21 +1821,23 @@ fn resolve_run_models(
         {
             let direct = config::resolve_profile_path(target, dir.as_deref(), config_dir, true);
             if direct.is_file() {
-                models.push((direct, Some(key.to_string())));
+                models.push((direct, Some(key.to_string()), None));
                 continue;
             }
             lookup.name = Some(target);
             let chooser: Option<&mut dyn paths::Chooser> =
                 interactive.then_some(&mut terminal as _);
-            for path in paths::resolve_models(&lookup, chooser)? {
-                models.push((path, Some(key.to_string())));
+            let picked = paths::resolve_models_with_drafter(&lookup, chooser)?;
+            for path in picked.paths {
+                models.push((path, Some(key.to_string()), picked.drafter.clone()));
             }
             continue;
         }
         lookup.name = Some(name);
         let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
-        for path in paths::resolve_models(&lookup, chooser)? {
-            models.push((path, None));
+        let picked = paths::resolve_models_with_drafter(&lookup, chooser)?;
+        for path in picked.paths {
+            models.push((path, None, picked.drafter.clone()));
         }
     }
     Ok(models)
