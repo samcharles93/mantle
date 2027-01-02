@@ -49,8 +49,19 @@ pub(crate) fn grid_for_bits(bits: u32) -> ScaleGrid {
     }
 }
 
-/// Scale minimising `sum(x^2 * (x - s*q)^2)`, where `q = clamp(round(x/s))`.
+/// Scale minimising `sum(w_i * (x_i - s*q_i)^2)`, where `q = clamp(round(x/s))`.
 pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleGrid) -> f32 {
+    best_scale_weighted(x, None, lo, hi, signed, grid)
+}
+
+pub(crate) fn best_scale_weighted(
+    x: &[f32],
+    weights: Option<&[f64]>,
+    lo: i32,
+    hi: i32,
+    signed: bool,
+    grid: ScaleGrid,
+) -> f32 {
     let mut amax = 0f32;
     let mut xm = 0f32;
     for &value in x {
@@ -71,8 +82,9 @@ pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleG
     let mut best_score = -1.0f64;
     let mut best_s = 0.0f64;
 
-    try_scale(
+    try_scale_weighted(
         x,
+        weights,
         f64::from(hi),
         sign,
         amax,
@@ -81,11 +93,22 @@ pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleG
         &mut best_score,
         &mut best_s,
     );
-    try_scale(x, nmax, sign, amax, lo, hi, &mut best_score, &mut best_s);
+    try_scale_weighted(
+        x,
+        weights,
+        nmax,
+        sign,
+        amax,
+        lo,
+        hi,
+        &mut best_score,
+        &mut best_s,
+    );
     for step in 0..=grid.steps {
         let factor = grid.from + (grid.to - grid.from) * f64::from(step) / f64::from(grid.steps);
-        try_scale(
+        try_scale_weighted(
             x,
+            weights,
             nmax * factor,
             sign,
             amax,
@@ -99,7 +122,7 @@ pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleG
         if best_s == 0.0 {
             break;
         }
-        let (score, s) = fit_score(x, 1.0 / best_s, lo, hi);
+        let (score, s) = fit_score_weighted(x, weights, 1.0 / best_s, lo, hi);
         if score <= best_score {
             break;
         }
@@ -110,8 +133,9 @@ pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleG
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_scale(
+fn try_scale_weighted(
     x: &[f32],
+    weights: Option<&[f64]>,
     target: f64,
     sign: f64,
     amax: f32,
@@ -120,22 +144,28 @@ fn try_scale(
     best_score: &mut f64,
     best_s: &mut f64,
 ) {
-    let (score, s) = fit_score(x, sign * target / f64::from(amax), lo, hi);
+    let (score, s) = fit_score_weighted(x, weights, sign * target / f64::from(amax), lo, hi);
     if score > *best_score {
         *best_score = score;
         *best_s = s;
     }
 }
 
-/// Quantizes with the inverse scale and returns the x^2-weighted least-squares
+/// Quantizes with the inverse scale and returns the weighted least-squares
 /// scale for the resulting codes plus its score.
-fn fit_score(x: &[f32], iscale: f64, lo: i32, hi: i32) -> (f64, f64) {
+fn fit_score_weighted(
+    x: &[f32],
+    weights: Option<&[f64]>,
+    iscale: f64,
+    lo: i32,
+    hi: i32,
+) -> (f64, f64) {
     let mut sxq = 0f64;
     let mut sqq = 0f64;
-    for &value in x {
+    for (i, &value) in x.iter().enumerate() {
         let v = f64::from(value);
         let q = f64::from(clamp_code((v * iscale).round(), lo, hi));
-        let weight = v * v;
+        let weight = weights.and_then(|w| w.get(i).copied()).unwrap_or(v * v);
         sxq += weight * v * q;
         sqq += weight * q * q;
     }
@@ -158,24 +188,36 @@ fn clamp_code(value: f64, lo: i32, hi: i32) -> i32 {
 /// Fills `q` with the nearest codes under scale `s` and returns the
 /// x^2-weighted squared reconstruction error.
 pub(crate) fn quantize_with_scale(x: &[f32], q: &mut [i8], s: f32, lo: i32, hi: i32) -> f64 {
+    quantize_with_scale_weighted(x, None, q, s, lo, hi)
+}
+
+pub(crate) fn quantize_with_scale_weighted(
+    x: &[f32],
+    weights: Option<&[f64]>,
+    q: &mut [i8],
+    s: f32,
+    lo: i32,
+    hi: i32,
+) -> f64 {
     q.fill(0);
     if s == 0.0 {
         let mut error = 0f64;
-        for &value in x {
+        for (i, &value) in x.iter().enumerate() {
             let v = f64::from(value);
-            let sq = v * v;
-            error += sq * sq;
+            let w = weights.and_then(|w| w.get(i).copied()).unwrap_or(v * v);
+            error += w * v * v;
         }
         return error;
     }
     let inv = 1.0 / f64::from(s);
     let mut error = 0f64;
-    for (slot, &value) in q.iter_mut().zip(x.iter()) {
+    for (i, (slot, &value)) in q.iter_mut().zip(x.iter()).enumerate() {
         let v = f64::from(value);
         let code = clamp_code((v * inv).round(), lo, hi);
         *slot = code as i8;
         let delta = v - f64::from(s) * f64::from(code);
-        error += v * v * delta * delta;
+        let w = weights.and_then(|w| w.get(i).copied()).unwrap_or(v * v);
+        error += w * delta * delta;
     }
     error
 }
@@ -386,8 +428,25 @@ pub fn pack_q8_packed(
 
 /// Encodes a row-major rank-2 tensor as a k4 or k6 payload.
 pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
+    encode_k_tensor_weighted(src, rows, cols, bits, None)
+}
+
+/// Encodes a row-major rank-2 tensor as a k4 or k6 payload with optional
+/// per-column activation importance weights.
+pub fn encode_k_tensor_weighted(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    importance: Option<&[f32]>,
+) -> Result<Vec<u8>> {
     let dtype = k_dtype_for_bits(bits)?;
     check_encode_shape(src, rows, cols)?;
+    if importance.is_some_and(|imp| imp.len() != cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: k* importance length does not match cols",
+        ));
+    }
     let shape = [rows as u64, cols as u64];
     let size = crate::quant_payload::quant_payload_size(&shape, dtype)?;
 
@@ -426,6 +485,15 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
         .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
     let (lo, hi) = quant_code_range(bits);
     let grid = grid_for_bits(bits);
+    let search_grid = if importance.is_some() {
+        ScaleGrid {
+            from: 0.70,
+            to: 1.25,
+            steps: 28,
+        }
+    } else {
+        grid
+    };
 
     let chunk = parallel::chunk_len(rows);
     let super_chunk = chunk * super_per_row * 2;
@@ -443,11 +511,32 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
                 let mut q = [0i8; 32];
                 let mut best_q = [0i8; 32];
                 let mut block_scales = [0f32; 8];
+                let mut super_weights = [0f64; 256];
                 for local_row in 0..chunk_rows {
                     let row = row0 + local_row;
                     for super_block in 0..super_per_row {
                         let b0 = super_block * 8;
                         let b1 = (b0 + 8).min(blocks_per_row);
+                        let sb_start = b0 * 32;
+                        let sb_end = (b1 * 32).min(cols);
+                        let sb_len = sb_end - sb_start;
+                        if let Some(imp) = importance {
+                            let sb_x = &src[row * cols + sb_start..row * cols + sb_end];
+                            let sigma2 = if sb_len == 0 {
+                                0.0
+                            } else {
+                                2.0 * sb_x
+                                    .iter()
+                                    .map(|&v| f64::from(v) * f64::from(v))
+                                    .sum::<f64>()
+                                    / sb_len as f64
+                            };
+                            for (j, (&v, &m)) in sb_x.iter().zip(&imp[sb_start..sb_end]).enumerate()
+                            {
+                                super_weights[j] =
+                                    f64::from(m) * (sigma2 + f64::from(v) * f64::from(v)).sqrt();
+                            }
+                        }
                         let mut smax = 0f32;
                         for block in b0..b1 {
                             let start = block * 32;
@@ -455,7 +544,9 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
                             let x = src.get(row * cols + start..row * cols + end).ok_or(
                                 McfError::InvalidInput("mcf: quant tensor source length mismatch"),
                             )?;
-                            let scale = best_scale(x, lo, hi, false, grid);
+                            let blk_w = importance
+                                .map(|_| &super_weights[start - sb_start..end - sb_start]);
+                            let scale = best_scale_weighted(x, blk_w, lo, hi, false, search_grid);
                             block_scales[block - b0] = scale;
                             smax = smax.max(scale);
                         }
@@ -473,8 +564,11 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
                             let x = src.get(row * cols + start..row * cols + end).ok_or(
                                 McfError::InvalidInput("mcf: quant tensor source length mismatch"),
                             )?;
-                            let sub = fit_sub_scale(
+                            let blk_w = importance
+                                .map(|_| &super_weights[start - sb_start..end - sb_start]);
+                            let sub = fit_sub_scale_weighted(
                                 x,
+                                blk_w,
                                 &mut q,
                                 &mut best_q,
                                 block_scales[block - b0],
@@ -501,8 +595,10 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
     Ok(payload)
 }
 
-fn fit_sub_scale(
+#[allow(clippy::too_many_arguments)]
+fn fit_sub_scale_weighted(
     x: &[f32],
+    weights: Option<&[f64]>,
     q: &mut [i8; 32],
     best_q: &mut [i8; 32],
     scale: f32,
@@ -522,7 +618,7 @@ fn fit_sub_scale(
     let mut u = start;
     while u <= end {
         let candidate = super_scale * u as f32 / 32.0;
-        let error = quantize_with_scale(x, &mut q[..x.len()], candidate, lo, hi);
+        let error = quantize_with_scale_weighted(x, weights, &mut q[..x.len()], candidate, lo, hi);
         if error < best_error {
             best_error = error;
             best = u as u8;
@@ -696,5 +792,45 @@ mod tests {
         }
         assert!(pack_q8_packed(0, cols, &[], &[]).is_err());
         assert!(pack_q8_packed(rows, cols, &codes[..1], &scales).is_err());
+    }
+
+    #[test]
+    fn weighted_k_encode_matches_unweighted_on_none_and_protects_hot_columns() {
+        let mut src = vec![0.01f32; 32];
+        src[0] = 0.025;
+        src[1] = 0.60;
+        let mut imp = vec![1.0f32; 32];
+        imp[0] = 300.0;
+        imp[1] = 0.01;
+
+        let plain = encode_k_tensor(&src, 1, 32, 4).unwrap();
+        assert_eq!(
+            plain,
+            encode_k_tensor_weighted(&src, 1, 32, 4, None).unwrap()
+        );
+        let weighted = encode_k_tensor_weighted(&src, 1, 32, 4, Some(&imp)).unwrap();
+        let sub_off = align64(2).unwrap() as usize;
+        let data_off = align64((sub_off + 1) as u64).unwrap() as usize;
+        let decode = |payload: &[u8]| -> Vec<f32> {
+            let sup = fp16_to_f32(u16::from_le_bytes([payload[0], payload[1]]));
+            let sub = payload[sub_off];
+            let s = sup * f32::from(sub) / 32.0;
+            let codes = unpack_codes(&payload[data_off..], 4);
+            codes.iter().map(|&c| f32::from(c) * s).collect()
+        };
+        let (dec_plain, dec_w) = (decode(&plain), decode(&weighted));
+        let act_err = |dec: &[f32]| -> f64 {
+            src.iter()
+                .zip(dec)
+                .zip(&imp)
+                .map(|((&x, &y), &w)| f64::from(w) * f64::from(x - y).powi(2))
+                .sum()
+        };
+        assert!(
+            act_err(&dec_w) < act_err(&dec_plain),
+            "weighted k4 act_err {} not below unweighted {}",
+            act_err(&dec_w),
+            act_err(&dec_plain)
+        );
     }
 }

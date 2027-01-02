@@ -197,16 +197,28 @@ fn round(value: f32, s: f32) -> (u8, f32) {
     (i, s * f32::from(NQ4_LEVELS[usize::from(i)]))
 }
 
-/// Per-element error weights: `x^2`, the objective every scalar encoder here
-/// uses, times the column importance when one is given.
+/// Per-element error weights: `x^2` when uncalibrated, or
+/// `importance[i] * sqrt(sigma^2 + x_i^2)` (with `sigma^2 = 2 * mean(x^2)`)
+/// when activation importance is supplied, preventing small weights on
+/// high-activation outlier channels from losing their activation weight.
 fn weights(x: &[f32], importance: Option<&[f32]>, w: &mut Vec<f64>) {
     w.clear();
-    w.extend(x.iter().enumerate().map(|(i, &v)| {
-        let imp = importance
-            .and_then(|m| m.get(i))
-            .map_or(1.0, |&m| f64::from(m));
-        imp * f64::from(v) * f64::from(v)
-    }));
+    match importance {
+        Some(imp) => {
+            let sigma2 = if x.is_empty() {
+                0.0
+            } else {
+                2.0 * x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64
+            };
+            w.extend(x.iter().enumerate().map(|(i, &v)| {
+                let m = imp.get(i).map_or(1.0, |&m| f64::from(m));
+                m * (sigma2 + f64::from(v) * f64::from(v)).sqrt()
+            }));
+        }
+        None => {
+            w.extend(x.iter().map(|&v| f64::from(v) * f64::from(v)));
+        }
+    }
 }
 
 /// Assigns every value its nearest level under scale `s` and returns the
@@ -256,8 +268,8 @@ fn fit_group(x: &[f32], importance: Option<&[f32]>, idx: &mut [u8]) -> u16 {
     let mut best_error = f64::INFINITY;
     for anchor in [NQ4_LEVELS[0], NQ4_LEVELS[15]] {
         let base = xm / f32::from(anchor);
-        for step in 0..=25 {
-            let s = base * (0.8 + 0.02 * step as f32);
+        for step in 0..=30 {
+            let s = base * (0.7 + 0.02 * step as f32);
             assign(x, &w, &mut tmp, s);
             let fitted = refit(x, &w, &tmp);
             for candidate in [s, fitted] {
@@ -790,5 +802,40 @@ mod tests {
             }
         }
         assert!(changed, "different factor changed no row of expert 1");
+    }
+
+    #[test]
+    fn high_importance_small_weights_are_not_drowned_out_by_quiet_outliers() {
+        // Column 0 is a massive-activation channel (imp = 250) with moderate
+        // weight 0.015; column 1 is a near-silent channel (imp = 0.01) with a
+        // large weight 0.45. Importance-weighted fitting must preserve column 0
+        // relative to uncalibrated fitting.
+        let mut src = vec![0.008f32; 32];
+        src[0] = 0.015;
+        src[1] = 0.45;
+        let mut imp = vec![1.0f32; 32];
+        imp[0] = 250.0;
+        imp[1] = 0.01;
+
+        let (dt, uncal) = encode_nq_tensor(&src, 1, 32, 32).unwrap();
+        let (_, cal) = encode_nq_tensor_weighted(&src, 1, 32, 32, Some(&imp)).unwrap();
+        let layout = nq_payload_layout_for(&[1, 32], dt).unwrap();
+        let (mut dec_uncal, mut dec_cal) = (vec![0f32; 32], vec![0f32; 32]);
+        decode_nq_row(&uncal, &layout, 0, 32, &mut dec_uncal).unwrap();
+        decode_nq_row(&cal, &layout, 0, 32, &mut dec_cal).unwrap();
+
+        let act_mse = |dec: &[f32]| -> f64 {
+            src.iter()
+                .zip(dec)
+                .zip(&imp)
+                .map(|((&x, &y), &w)| f64::from(w) * f64::from(x - y).powi(2))
+                .sum()
+        };
+        assert!(
+            act_mse(&dec_cal) < act_mse(&dec_uncal),
+            "calibrated act_mse {} not below uncalibrated {}",
+            act_mse(&dec_cal),
+            act_mse(&dec_uncal)
+        );
     }
 }
