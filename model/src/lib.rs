@@ -26,8 +26,7 @@ pub use arch::{
     Mistral5VisionConfig, MtpHFConfig, RopeParams, RopeScalingConfig, SingleForwardHFConfig,
     SliceHFConfig, SlidingWindowPatternConfig, VisionHFConfig, WhisperAudioHFConfig, detect_arch,
     has_moe, is_agnes_moe_config, is_inkling2_loop_config, is_qwen4_config, is_zaya_config,
-    load_hf_config_bytes,
-    round_float32_to_bf16,
+    load_hf_config_bytes, round_float32_to_bf16,
 };
 pub use dory2::is_dory2_config;
 pub use error::ModelError;

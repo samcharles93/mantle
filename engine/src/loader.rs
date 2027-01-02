@@ -5777,7 +5777,47 @@ pub(crate) fn load_moe_layer(
         }
     };
 
-    let experts = match spec.moe_expert_layout {
+    let layout = if spec.name == "minicpmo" {
+        let stacked = names
+            .moe_experts_gate_up
+            .as_ref()
+            .is_some_and(|f| model.tensor(&f(i)).is_some())
+            || names
+                .moe_experts_down
+                .as_ref()
+                .is_some_and(|f| model.tensor(&f(i)).is_some());
+        let separate = names
+            .moe_expert_gate
+            .as_ref()
+            .is_some_and(|f| model.tensor(&f(i, 0)).is_some())
+            || names
+                .moe_expert_up
+                .as_ref()
+                .is_some_and(|f| model.tensor(&f(i, 0)).is_some())
+            || names
+                .moe_expert_down
+                .as_ref()
+                .is_some_and(|f| model.tensor(&f(i, 0)).is_some());
+        match (stacked, separate) {
+            (true, false) => MoEExpertLayout::StackedHalves,
+            (false, true) => MoEExpertLayout::Separate,
+            (true, true) => {
+                return Err(LoadError::Unsupported(format!(
+                    "layer {layer}: MiniCPM-o carries both stacked and per-expert MoE tensors"
+                )));
+            }
+            (false, false) => {
+                return Err(LoadError::MissingTensor {
+                    name: format!(
+                        "layer {layer}: llm.model.layers.{layer}.mlp.experts.gate_up_proj or experts.0.gate_proj.weight"
+                    ),
+                });
+            }
+        }
+    } else {
+        spec.moe_expert_layout
+    };
+    let experts = match layout {
         MoEExpertLayout::Separate => {
             let (Some(up_fn), Some(gate_fn), Some(down_fn)) = (
                 &names.moe_expert_up,

@@ -724,7 +724,7 @@ pub(crate) fn qwen35_moe_spec_prefixed(P: &str) -> ArchSpec {
 /// `llm.` prefix, with one weight per expert and projection rather than the
 /// stacked tensors `Qwen3_5MoeForConditionalGeneration` ships. The published
 /// checkpoint carries compressed-tensors W4A16 weights, which
-/// `mantle pack` imports as `gq4-128` under these per-expert names.
+/// `mantle pack` imports as GPU-native `aq4m-32` under these per-expert names.
 pub fn minicpmo_spec() -> ArchSpec {
     let mut spec = qwen35_moe_spec_prefixed("llm.model.");
     spec.name = "minicpmo".to_string();
@@ -733,8 +733,11 @@ pub fn minicpmo_spec() -> ArchSpec {
         "llm.model.lm_head.weight",
         "llm.model.embed_tokens.weight",
     ]);
-    spec.names.moe_experts_gate_up = None;
-    spec.names.moe_experts_down = None;
+    // The BF16 release stores the experts as stacked tensors; the compressed-tensors
+    // int4 release stores one weight per expert. The loader resolves which naming
+    // family a container carries and rejects a mixed layer.
+    spec.names.moe_experts_gate_up = n("llm.model.layers.%d.mlp.experts.gate_up_proj");
+    spec.names.moe_experts_down = n("llm.model.layers.%d.mlp.experts.down_proj");
     spec.names.moe_expert_gate = n2("llm.model.layers.%d.mlp.experts.%d.gate_proj.weight");
     spec.names.moe_expert_up = n2("llm.model.layers.%d.mlp.experts.%d.up_proj.weight");
     spec.names.moe_expert_down = n2("llm.model.layers.%d.mlp.experts.%d.down_proj.weight");

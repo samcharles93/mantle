@@ -50,6 +50,11 @@ fn map_weights<M, V>(
     mut matrix: impl FnMut(&Weight) -> Result<M, DeviceError>,
     mut vector: impl FnMut(&[f32]) -> Result<V, DeviceError>,
 ) -> Result<Weights<M, V>, DeviceError> {
+    if !tower.is_lfm3() {
+        return Err(unsupported(
+            "MiniCPM-o Whisper audio tower uses the host fallback",
+        ));
+    }
     let d = tower.downsampler();
     let p = tower.projector();
     let mut layers = Vec::with_capacity(tower.layers().len());
